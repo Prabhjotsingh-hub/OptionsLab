@@ -1,0 +1,96 @@
+"""Core enumerations for the OptionsLab domain and configuration layers."""
+
+from __future__ import annotations
+
+from enum import StrEnum
+
+
+class AssetCategory(StrEnum):
+    """Classification of underlying financial assets."""
+
+    EQUITY = "EQUITY"
+    INDEX = "INDEX"
+    ETF = "ETF"
+    FUTURE = "FUTURE"
+    FX = "FX"
+    COMMODITY = "COMMODITY"
+
+
+class OptionType(StrEnum):
+    """Option contract payoff right (Call or Put)."""
+
+    CALL = "CALL"
+    PUT = "PUT"
+
+
+class ExerciseStyle(StrEnum):
+    """Option contract exercise style."""
+
+    EUROPEAN = "EUROPEAN"
+    AMERICAN = "AMERICAN"
+    BERMUDAN = "BERMUDAN"
+
+
+class SettlementType(StrEnum):
+    """Option settlement convention at exercise or expiration."""
+
+    PHYSICAL = "PHYSICAL"
+    CASH = "CASH"
+
+
+class PositionDirection(StrEnum):
+    """Directional exposure of an option position or strategy leg."""
+
+    LONG = "LONG"
+    SHORT = "SHORT"
+
+
+class DataQualityStatus(StrEnum):
+    """Quality classification for ingested or observed market quotes."""
+
+    VALID = "VALID"
+    STALE = "STALE"
+    INDICATIVE = "INDICATIVE"
+    PARTIAL = "PARTIAL"
+    SUSPECT = "SUSPECT"
+
+
+class CalculationType(StrEnum):
+    """Category of quantitative calculation performed by the analytics engine."""
+
+    PAYOFF = "PAYOFF"
+    THEORETICAL_PRICE = "THEORETICAL_PRICE"
+    GREEKS = "GREEKS"
+    IMPLIED_VOLATILITY = "IMPLIED_VOLATILITY"
+    HISTORICAL_VOLATILITY = "HISTORICAL_VOLATILITY"
+    STRATEGY_ANALYSIS = "STRATEGY_ANALYSIS"
+    MONTE_CARLO = "MONTE_CARLO"
+    RISK_METRICS = "RISK_METRICS"
+
+
+class CalculationStatus(StrEnum):
+    """Outcome state of a quantitative calculation."""
+
+    SUCCESS = "SUCCESS"
+    WARNING = "WARNING"
+    FAILED = "FAILED"
+
+
+class Environment(StrEnum):
+    """Runtime execution environment classification."""
+
+    LOCAL = "local"
+    DEVELOPMENT = "development"
+    TESTING = "testing"
+    STAGING = "staging"
+    PRODUCTION = "production"
+
+
+class LogLevel(StrEnum):
+    """Supported application logging severity levels."""
+
+    DEBUG = "DEBUG"
+    INFO = "INFO"
+    WARNING = "WARNING"
+    ERROR = "ERROR"
+    CRITICAL = "CRITICAL"

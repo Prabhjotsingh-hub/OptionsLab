@@ -1,0 +1,139 @@
+"""Centralized environment-driven application settings for OptionsLab."""
+
+from __future__ import annotations
+
+import re
+
+from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from core.enums import Environment, LogLevel
+from core.exceptions import ConfigurationError, DomainValidationError
+from core.validators import validate_non_blank_text
+
+_SEMVER_PATTERN = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
+
+
+class AppSettings(BaseSettings):
+    """Validated application and infrastructure settings loaded from environment variables.
+
+    All environment variables use the `OPTIONSLAB_` prefix.
+    Secrets (such as `db_password`) are stored as `SecretStr` and are strictly excluded
+    from display summaries, string representations, and log outputs.
+    """
+
+    model_config = SettingsConfigDict(
+        env_prefix="OPTIONSLAB_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+        frozen=True,
+    )
+
+    app_name: str = "OptionsLab"
+    app_version: str = "0.1.0"
+    environment: Environment = Environment.LOCAL
+    debug: bool = False
+    log_level: LogLevel = LogLevel.INFO
+
+    # Database connection settings (configuration boundary only; no DB server required in Phase 1)
+    db_host: str = "localhost"
+    db_port: int = Field(default=5432, ge=1, le=65535)
+    db_name: str = "optionslab_local"
+    db_user: str = "optionslab_user"
+    db_password: SecretStr | None = None
+
+    # Optional runtime bind configuration
+    host: str = "127.0.0.1"
+    port: int = Field(default=8501, ge=1, le=65535)
+
+    @field_validator("app_name", mode="before")
+    @classmethod
+    def _validate_app_name(cls, value: object) -> str:
+        return validate_non_blank_text(value, "app_name")
+
+    @field_validator("app_version", mode="before")
+    @classmethod
+    def _validate_app_version(cls, value: object) -> str:
+        cleaned = validate_non_blank_text(value, "app_version")
+        if not _SEMVER_PATTERN.match(cleaned):
+            raise DomainValidationError(
+                "app_version must follow semantic versioning (e.g., '0.1.0')."
+            )
+        return cleaned
+
+    @field_validator("environment", mode="before")
+    @classmethod
+    def _normalize_environment(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @field_validator("log_level", mode="before")
+    @classmethod
+    def _normalize_log_level(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().upper()
+        return value
+
+    @field_validator("db_host", mode="before")
+    @classmethod
+    def _validate_db_host(cls, value: object) -> str:
+        return validate_non_blank_text(value, "db_host")
+
+    @field_validator("db_name", mode="before")
+    @classmethod
+    def _validate_db_name(cls, value: object) -> str:
+        return validate_non_blank_text(value, "db_name")
+
+    @field_validator("db_user", mode="before")
+    @classmethod
+    def _validate_db_user(cls, value: object) -> str:
+        return validate_non_blank_text(value, "db_user")
+
+    @field_validator("host", mode="before")
+    @classmethod
+    def _validate_host(cls, value: object) -> str:
+        return validate_non_blank_text(value, "host")
+
+    @model_validator(mode="after")
+    def _validate_environment_safety(self) -> AppSettings:
+        if self.environment == Environment.PRODUCTION and self.debug:
+            raise DomainValidationError(
+                "Debug mode cannot be enabled when environment is 'production'."
+            )
+        return self
+
+    def safe_display_summary(self) -> dict[str, str | bool]:
+        """Return a sanitized dictionary of settings safe for UI health display and logs.
+
+        Explicitly excludes database hosts, ports, usernames, passwords, and connection strings.
+        """
+        return {
+            "app_name": self.app_name,
+            "app_version": self.app_version,
+            "environment": self.environment.value,
+            "debug": self.debug,
+            "log_level": self.log_level.value,
+        }
+
+
+def load_settings() -> AppSettings:
+    """Load and validate application settings, raising ConfigurationError on failure.
+
+    Suppresses the raw Pydantic `ValidationError` traceback context (`from None`) so that
+    raw `input_value` payloads from environment variables are never leaked in stack traces.
+    """
+    try:
+        return AppSettings()
+    except ValidationError as exc:
+        field_diagnostics: list[str] = []
+        for err in exc.errors():
+            field_path = ".".join(str(part) for part in err["loc"]) or "settings"
+            err_type = str(err.get("type", "validation_error"))
+            field_diagnostics.append(f"{field_path} ({err_type})")
+        summary = ", ".join(field_diagnostics)
+        raise ConfigurationError(
+            f"Invalid application configuration for field(s): {summary}."
+        ) from None
