@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 from core.enums import DataQualityStatus
 from core.exceptions import QuoteConsistencyError
 from core.validators import (
+    calculation_decimal_context,
     validate_currency_code,
     validate_non_blank_text,
     validate_optional_non_negative_decimal,
@@ -122,11 +123,13 @@ class MarketQuote(BaseModel):
         """Compute exact arithmetic mid-price when both `bid` and `ask` are present."""
         if self.bid is None or self.ask is None:
             return None
-        return (self.bid + self.ask) / Decimal("2")
+        with calculation_decimal_context():
+            return (self.bid + self.ask) / Decimal("2")
 
     @property
     def spread(self) -> Decimal | None:
         """Compute bid-ask spread (`ask - bid`) when both `bid` and `ask` are present."""
         if self.bid is None or self.ask is None:
             return None
-        return self.ask - self.bid
+        with calculation_decimal_context():
+            return self.ask - self.bid

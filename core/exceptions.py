@@ -32,5 +32,13 @@ class QuoteConsistencyError(DomainValidationError):
     """Raised when a market quote violates price or market data invariants."""
 
 
+class PayoffCalculationError(DomainError):
+    """Base exception for errors during option expiry payoff or P&L evaluation."""
+
+
+class UnsupportedContractError(DomainValidationError, PayoffCalculationError):
+    """Raised when an option contract uses an unsupported feature (e.g., non-European exercise)."""
+
+
 class ConfigurationError(OptionsLabError):
     """Raised when application settings or environment configuration are invalid."""

@@ -20,6 +20,7 @@ from core.enums import PositionDirection
 from core.exceptions import CurrencyMismatchError, DomainValidationError, StrategyConsistencyError
 from core.models.option import OptionContract
 from core.validators import (
+    calculation_decimal_context,
     validate_non_blank_text,
     validate_non_negative_decimal,
     validate_positive_decimal,
@@ -79,12 +80,14 @@ class StrategyLeg(BaseModel):
     @property
     def premium_per_contract(self) -> Decimal:
         """Return unsigned gross entry premium for 1 contract (`entry_premium * multiplier`)."""
-        return self.entry_premium * self.contract.multiplier
+        with calculation_decimal_context():
+            return self.entry_premium * self.contract.multiplier
 
     @property
     def total_entry_premium(self) -> Decimal:
         """Return unsigned total gross premium (`entry_premium * multiplier * quantity`)."""
-        return self.entry_premium * self.contract.multiplier * self.quantity
+        with calculation_decimal_context():
+            return self.entry_premium * self.contract.multiplier * self.quantity
 
     @property
     def signed_premium_cash_flow(self) -> Decimal:
@@ -92,12 +95,13 @@ class StrategyLeg(BaseModel):
         gross = self.total_entry_premium
         if gross == Decimal("0"):
             return gross
-        return -gross if self.direction == PositionDirection.LONG else gross
+        return gross.copy_negate() if self.direction == PositionDirection.LONG else gross
 
     @property
     def net_initial_cash_flow(self) -> Decimal:
         """Return net initial cash flow for this leg after subtracting transaction costs."""
-        return self.signed_premium_cash_flow - self.transaction_cost
+        with calculation_decimal_context():
+            return self.signed_premium_cash_flow - self.transaction_cost
 
 
 class Strategy(BaseModel):
@@ -202,14 +206,17 @@ class Strategy(BaseModel):
     @property
     def total_transaction_cost(self) -> Decimal:
         """Return the sum of transaction costs across all strategy legs (always >= 0)."""
-        return sum((leg.transaction_cost for leg in self.legs), start=Decimal("0.00"))
+        with calculation_decimal_context():
+            return sum((leg.transaction_cost for leg in self.legs), start=Decimal("0.00"))
 
     @property
     def net_premium_cash_flow(self) -> Decimal:
         """Return aggregate signed entry premium cash flow across all legs (before fees)."""
-        return sum((leg.signed_premium_cash_flow for leg in self.legs), start=Decimal("0.00"))
+        with calculation_decimal_context():
+            return sum((leg.signed_premium_cash_flow for leg in self.legs), start=Decimal("0.00"))
 
     @property
     def net_initial_cash_flow(self) -> Decimal:
         """Return aggregate net initial cash flow across all legs (after transaction costs)."""
-        return sum((leg.net_initial_cash_flow for leg in self.legs), start=Decimal("0.00"))
+        with calculation_decimal_context():
+            return sum((leg.net_initial_cash_flow for leg in self.legs), start=Decimal("0.00"))

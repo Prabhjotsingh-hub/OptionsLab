@@ -10,14 +10,15 @@ OptionsLab is an institutional-grade quantitative options analytics and risk int
 
 OptionsLab is designed to support multi-phase quantitative derivative analytics:
 - Validated financial domain modeling for underlyings, option contracts, directional positions, multi-leg strategies, market quotes, and reproducible calculation results.
+- Deterministic Core Options Payoff Engine for individual European-style option contracts and positions (expiry payoffs, net P&L with transaction costs, analytical break-even detection, maximum profit/loss bounds, unlimited exposure classification, and price-grid evaluation).
 - Environment-driven configuration with secret isolation and structured credential-redacting logging.
-- Future phases will layer expiry payoff analysis, Black-Scholes-Merton theoretical pricing, analytical and numerical Greeks, implied volatility root-finding, volatility surface modeling, Monte Carlo simulation, Value at Risk (VaR) / Expected Shortfall (ES), stress testing, and institutional reporting.
+- Future phases will layer multi-leg strategy payoff aggregation, Black-Scholes-Merton theoretical pricing, analytical and numerical Greeks, implied volatility root-finding, volatility surface modeling, Monte Carlo simulation, Value at Risk (VaR) / Expected Shortfall (ES), stress testing, and institutional reporting.
 
 ---
 
 ## 2. Technology Stack
 
-### Active in Phase 1 (Installed & Verified)
+### Active in Phases 1–2 (Installed & Verified)
 - **Language**: Python 3.12 (`3.12.10`)
 - **Domain & Data Contracts**: Pydantic v2 (`pydantic`)
 - **Configuration Management**: Pydantic Settings (`pydantic-settings`)
@@ -27,8 +28,8 @@ OptionsLab is designed to support multi-phase quantitative derivative analytics:
 - **Static Type Checking**: MyPy (`mypy` with `pydantic.mypy` plugin in `--strict` mode)
 
 ### Planned for Subsequent Authorized Phases
-- **Scientific & Numerical Computing**: `numpy`, `scipy`, `pandas` (Phases 2+)
-- **Interactive Financial Visualization**: `plotly` (Phases 2+)
+- **Scientific & Numerical Computing**: `numpy`, `scipy`, `pandas` (Phases 3+)
+- **Interactive Financial Visualization**: `plotly`
 - **Persistence & Database Access**: `sqlalchemy`, `psycopg`, PostgreSQL
 - **Containerization & CI/CD**: Docker, GitHub Actions
 
@@ -38,12 +39,12 @@ OptionsLab is designed to support multi-phase quantitative derivative analytics:
 
 OptionsLab enforces strict inward dependency direction across four primary layers:
 
-1. **Domain Layer (`core/`)**: Pure financial entities (`UnderlyingAsset`, `OptionContract`, `OptionPosition`, `StrategyLeg`, `Strategy`, `MarketQuote`, `CalculationResult`), domain enumerations (`core/enums.py`), domain exceptions (`core/exceptions.py`), and shared deterministic validators (`core/validators.py`). Has **zero** dependencies on Streamlit, databases, or environment state.
+1. **Domain Layer (`core/`)**: Pure financial entities (`UnderlyingAsset`, `OptionContract`, `OptionPosition`, `StrategyLeg`, `Strategy`, `MarketQuote`, `CalculationResult`), payoff domain models (`PayoffPoint`, `BreakEvenResult`, `PayoffBound`, `PositionPayoffReport`), Core Options Payoff Engine (`core/payoff.py`), domain enumerations (`core/enums.py`), domain exceptions (`core/exceptions.py`), and shared deterministic validators (`core/validators.py`). Has **zero** dependencies on Streamlit, databases, or environment state.
 2. **Configuration & Infrastructure Layer (`config/`)**: Centralized `AppSettings` (`config/settings.py`) and reusable structured logging (`config/logging_config.py`) with UTC ISO-8601 timestamps, duplicate-handler prevention, and automatic credential redaction.
 3. **Presentation Layer (`app/`)**: Minimal Streamlit system health entry point (`app/main.py`) consuming `config/` without embedding business logic or exposing sensitive configuration.
 4. **Quality Layer (`tests/`)**: Isolated unit tests (`tests/unit/`) and cross-layer integration tests (`tests/integration/`), including AST-enforced dependency boundary verification and headless Streamlit `AppTest` smoke verification.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/DOMAIN_MODEL.md](docs/DOMAIN_MODEL.md) for detailed specifications.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/DOMAIN_MODEL.md](docs/DOMAIN_MODEL.md), and [docs/FINANCIAL_ASSUMPTIONS.md](docs/FINANCIAL_ASSUMPTIONS.md) for detailed specifications.
 
 ---
 
@@ -55,7 +56,7 @@ Use the existing repository virtual environment (`.venv`):
 # 1. Verify Python version in the virtual environment
 .\.venv\Scripts\python.exe --version
 
-# 2. Install synchronized Phase 1 dependencies
+# 2. Install synchronized requirements
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 
 # 3. (Optional) Create a local .env file from .env.example
@@ -72,12 +73,6 @@ Start the minimal Streamlit health application from the repository root:
 .\.venv\Scripts\python.exe -m streamlit run app/main.py
 ```
 
-Or when `.venv` is activated in your PowerShell session:
-
-```powershell
-python -m streamlit run app/main.py
-```
-
 ---
 
 ## 6. Testing & Quality Commands
@@ -89,7 +84,7 @@ Execute the verification suite from the workspace root:
 .\.venv\Scripts\python.exe -m pytest -v
 
 # Run test suite with branch coverage on core/
-.\.venv\Scripts\python.exe -m pytest --cov=core --cov-report=term-missing
+.\.venv\Scripts\python.exe -m pytest --cov=core --cov-branch --cov-report=term-missing
 
 # Run Ruff linter
 .\.venv\Scripts\ruff.exe check .
@@ -103,32 +98,24 @@ Execute the verification suite from the workspace root:
 
 ---
 
-## 7. Current Implementation Status (Phase 1)
+## 7. Current Implementation Status (Phase 2)
 
-### Implemented and Verified in Phase 1
-- Core domain exception hierarchy (`core/exceptions.py`) and enumerations (`core/enums.py`).
-- Shared deterministic domain validators (`core/validators.py`).
-- Immutable, validated Pydantic v2 domain models (`core/models/`):
-  - `UnderlyingAsset`
-  - `OptionContract`
-  - `OptionPosition`
-  - `StrategyLeg` and `Strategy`
-  - `MarketQuote`
-  - `CalculationResult` (`CalculationAssumptions`, `CalculationInputReference`, `CalculationWarning`, `CalculationErrorDetail`, `CalculationPayload`, `MetricValue`)
-- Centralized environment-driven settings (`config/settings.py`) and `.env.example`.
-- Structured UTC logging with secret redaction and idempotent handler initialization (`config/logging_config.py`).
-- Minimal Streamlit foundation health view (`app/main.py`).
-- Comprehensive unit and integration test suites (`tests/`).
-- Architecture, setup, domain model, financial assumptions documentation, and ADRs (`docs/`).
+### Implemented and Verified
+- **Phase 1 — Engineering Foundation**:
+  - Core domain exception hierarchy (`core/exceptions.py`), enumerations (`core/enums.py`), and deterministic validators (`core/validators.py`).
+  - Deeply immutable Pydantic v2 domain models (`UnderlyingAsset`, `OptionContract`, `OptionPosition`, `StrategyLeg`, `Strategy`, `MarketQuote`, `CalculationResult`).
+  - Centralized environment settings (`config/settings.py`) and structured UTC logging with credential redaction (`config/logging_config.py`).
+  - Minimal Streamlit foundation health view (`app/main.py`).
+- **Phase 2 — Core Options Payoff Engine**:
+  - Payoff domain models (`PayoffPoint`, `BreakEvenResult`, `PayoffBound`, `PositionPayoffReport` in `core/models/payoff.py`).
+  - Individual European option expiry payoff and net P&L engine (`core/payoff.py`) supporting `CALL`/`PUT`, `LONG`/`SHORT`, arbitrary contract quantities and multipliers, entry premiums, transaction costs, configurable expiry price grids, analytical break-even detection, maximum profit/loss bounds, and unlimited exposure classification.
 
 ### Explicitly Unimplemented Capabilities (Deferred to Future Phases)
-In compliance with the strict Phase 1 boundary, the following capabilities are **not** implemented in Phase 1:
-- Expiry payoff calculations and break-even detection.
-- Combined multi-leg strategy payoff or risk aggregation.
+- Multi-leg strategy payoff aggregation and multi-break-even detection.
 - Black-Scholes-Merton theoretical option pricing.
 - Analytical or numerical option Greeks ($\Delta, \Gamma, \mathcal{V}, \Theta, \rho$).
 - Implied volatility numerical solvers and historical volatility estimators.
 - Volatility surface interpolation and arbitrage checks.
 - Live or historical external market data ingestion and database persistence.
 - Portfolio-level aggregation, Monte Carlo simulation, VaR, Expected Shortfall, and stress testing.
-- Interactive payoff/Greek charts and Excel/PDF export engines.
+- Interactive Streamlit payoff/Greek charts and Excel/PDF export engines.

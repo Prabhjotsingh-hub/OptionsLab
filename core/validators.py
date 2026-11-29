@@ -8,12 +8,29 @@ duplicated business logic across domain models.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from datetime import UTC, date, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_EVEN, Decimal, InvalidOperation, localcontext
 from types import MappingProxyType
 
 from core.exceptions import DomainValidationError
+
+CALCULATION_DECIMAL_PRECISION: int = 28
+
+
+@contextmanager
+def calculation_decimal_context() -> Iterator[None]:
+    """Execute Decimal arithmetic inside an isolated local context with fixed precision.
+
+    Prevents external changes to `decimal.getcontext().prec` from altering domain or
+    payoff calculations, and never mutates the caller's thread-local Decimal context.
+    """
+    with localcontext() as ctx:
+        ctx.prec = CALCULATION_DECIMAL_PRECISION
+        ctx.rounding = ROUND_HALF_EVEN
+        yield
+
 
 _SYMBOL_PATTERN = re.compile(r"^[A-Z0-9][A-Z0-9._/\-]{0,31}$")
 _CURRENCY_PATTERN = re.compile(r"^[A-Z]{3}$")

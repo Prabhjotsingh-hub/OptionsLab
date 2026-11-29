@@ -45,6 +45,29 @@ class PositionDirection(StrEnum):
     SHORT = "SHORT"
 
 
+class Moneyness(StrEnum):
+    """Option moneyness classification relative to an underlying price."""
+
+    ITM = "ITM"
+    ATM = "ATM"
+    OTM = "OTM"
+
+
+class BoundStatus(StrEnum):
+    """Classification of whether a profit or loss extremum is finite or unlimited."""
+
+    FINITE = "FINITE"
+    UNLIMITED = "UNLIMITED"
+
+
+class BreakEvenStatus(StrEnum):
+    """Classification of the break-even underlying price set at expiration."""
+
+    UNIQUE = "UNIQUE"
+    RANGE = "RANGE"
+    UNREACHABLE = "UNREACHABLE"
+
+
 class DataQualityStatus(StrEnum):
     """Quality classification for ingested or observed market quotes."""
 

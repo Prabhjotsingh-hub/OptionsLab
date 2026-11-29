@@ -11,6 +11,7 @@ from core.enums import PositionDirection
 from core.exceptions import CurrencyMismatchError
 from core.models.option import OptionContract
 from core.validators import (
+    calculation_decimal_context,
     validate_currency_code,
     validate_non_blank_text,
     validate_non_negative_decimal,
@@ -97,12 +98,14 @@ class OptionPosition(BaseModel):
     @property
     def premium_per_contract(self) -> Decimal:
         """Return unsigned gross entry premium for 1 contract (`entry_premium * multiplier`)."""
-        return self.entry_premium * self.contract.multiplier
+        with calculation_decimal_context():
+            return self.entry_premium * self.contract.multiplier
 
     @property
     def total_entry_premium(self) -> Decimal:
         """Return unsigned total gross premium (`entry_premium * multiplier * quantity`)."""
-        return self.entry_premium * self.contract.multiplier * self.quantity
+        with calculation_decimal_context():
+            return self.entry_premium * self.contract.multiplier * self.quantity
 
     @property
     def signed_premium_cash_flow(self) -> Decimal:
@@ -110,9 +113,10 @@ class OptionPosition(BaseModel):
         gross = self.total_entry_premium
         if gross == Decimal("0"):
             return gross
-        return -gross if self.direction == PositionDirection.LONG else gross
+        return gross.copy_negate() if self.direction == PositionDirection.LONG else gross
 
     @property
     def net_initial_cash_flow(self) -> Decimal:
         """Return net initial cash flow after subtracting transaction costs."""
-        return self.signed_premium_cash_flow - self.transaction_cost
+        with calculation_decimal_context():
+            return self.signed_premium_cash_flow - self.transaction_cost

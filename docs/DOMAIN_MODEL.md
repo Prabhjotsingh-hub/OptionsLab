@@ -44,63 +44,50 @@ classDiagram
         +net_initial_cash_flow() Decimal
     }
 
-    class StrategyLeg {
-        +OptionContract contract
+    class PayoffPoint {
+        +Decimal expiry_price
+        +Decimal intrinsic_value_per_unit
+        +Decimal gross_payoff
+        +Decimal expiry_payoff
+        +Decimal net_pnl
+        +Moneyness moneyness
+    }
+
+    class BreakEvenResult {
+        +BreakEvenStatus status
+        +Decimal? break_even_price
+        +Decimal? lower_bound
+        +Decimal? upper_bound
+        +bool upper_unbounded
+        +str? reason
+    }
+
+    class PayoffBound {
+        +BoundStatus status
+        +Decimal? net_pnl
+        +is_unlimited() bool
+    }
+
+    class PositionPayoffReport {
+        +str position_id
+        +str contract_id
+        +OptionType option_type
         +PositionDirection direction
-        +Decimal quantity
-        +Decimal entry_premium
-        +Decimal transaction_cost
-        +direction_sign() int
-        +premium_per_contract() Decimal
-        +total_entry_premium() Decimal
-        +signed_premium_cash_flow() Decimal
-        +net_initial_cash_flow() Decimal
-    }
-
-    class Strategy {
-        +str strategy_id
-        +str name
-        +str description
-        +tuple~StrategyLeg~ legs
-        +datetime created_at
-        +Mapping~str,str~ metadata
-        +has_uniform_multiplier() bool
-        +total_transaction_cost() Decimal
-        +net_premium_cash_flow() Decimal
-        +net_initial_cash_flow() Decimal
-    }
-
-    class MarketQuote {
-        +str instrument_id
-        +Decimal? bid
-        +Decimal? ask
-        +Decimal? last_price
-        +Decimal? bid_size
-        +Decimal? ask_size
-        +datetime quote_timestamp
-        +str source
         +str currency
-        +DataQualityStatus quality_status
-        +mid_price() Decimal?
-        +spread() Decimal?
-    }
-
-    class CalculationResult {
-        +str calculation_id
-        +CalculationType calculation_type
-        +CalculationStatus status
-        +datetime calculated_at
-        +CalculationAssumptions assumptions
-        +tuple~CalculationInputReference~ input_references
-        +CalculationPayload? payload
-        +tuple~CalculationWarning~ warnings
-        +CalculationErrorDetail? error
+        +Decimal net_initial_cash_flow
+        +BreakEvenResult break_even
+        +PayoffBound max_profit
+        +PayoffBound max_loss
+        +tuple~PayoffPoint~ series
+        +has_unlimited_profit() bool
+        +has_unlimited_loss() bool
     }
 
     OptionContract ..> UnderlyingAsset : references underlying_asset_id
     OptionPosition *-- OptionContract : holds contract
-    Strategy *-- "1..*" StrategyLeg : contains legs
-    StrategyLeg *-- OptionContract : references contract
+    PositionPayoffReport *-- BreakEvenResult : break_even
+    PositionPayoffReport *-- PayoffBound : max_profit / max_loss
+    PositionPayoffReport *-- "0..*" PayoffPoint : series
 ```
 
 ---
@@ -109,100 +96,83 @@ classDiagram
 
 - `OptionsLabError(Exception)`
   - `DomainError(OptionsLabError)`
-    - `DomainValidationError(DomainError, ValueError)`: Dual inheritance allows direct callers of `core.validators` to catch `DomainValidationError` while Pydantic v2 validators aggregate raised errors into `pydantic.ValidationError` (preserving the exact domain exception instance in `err["ctx"]["error"]`).
+    - `DomainValidationError(DomainError, ValueError)`: Dual inheritance allows direct callers of `core.validators` and `core.payoff` to catch `DomainValidationError` while Pydantic v2 validators aggregate raised errors into `pydantic.ValidationError`.
       - `CurrencyMismatchError(DomainValidationError)`
       - `StrategyConsistencyError(DomainValidationError)`
       - `QuoteConsistencyError(DomainValidationError)`
+      - `UnsupportedContractError(DomainValidationError, PayoffCalculationError)`
+    - `PayoffCalculationError(DomainError)`
   - `ConfigurationError(OptionsLabError)`
 
 ---
 
-## 3. Entity Specifications & Validation Rules
+## 3. Core Entities (`core/models/`)
 
 ### 3.1 `UnderlyingAsset` (`core/models/asset.py`)
-Represents the underlying instrument (equity, index, ETF, future, FX pair, or commodity).
-- `asset_id: str`: Unique internal identifier (trimmed, non-blank, printable characters only).
-- `symbol: str`: Trading symbol normalized to uppercase (`^[A-Z0-9][A-Z0-9._/\-]{0,31}$`).
-- `display_name: str`: Human-readable name (trimmed, case preserved, non-blank, printable).
-- `category: AssetCategory`: Explicit asset classification (`EQUITY`, `INDEX`, `ETF`, `FUTURE`, `FX`, `COMMODITY`).
-- `currency: str`: Validated 3-letter ISO 4217 currency code.
-- `exchange: str | None`: Optional exchange / MIC identifier (normalized to uppercase when present; blank strings rejected).
+- `asset_id: str`, `symbol: str`, `display_name: str`, `category: AssetCategory`, `currency: str`, `exchange: str | None`.
 
 ### 3.2 `OptionContract` (`core/models/option.py`)
-Represents a specific option contract specification.
-- `contract_id: str`: Unique contract identifier (non-blank, printable).
-- `underlying_asset_id: str`: Identifier of the underlying asset (non-blank, printable).
-- `option_type: OptionType`: `CALL` or `PUT` (required).
-- `strike_price: Decimal`: Strictly positive (`> 0`), finite `Decimal` per unit of underlying (raw `float` rejected).
-- `expiration_date: date`: Calendar `date` (`datetime` instances and timestamps are rejected).
-- `exercise_style: ExerciseStyle`: `EUROPEAN`, `AMERICAN`, or `BERMUDAN` (required; never silently defaulted).
-- `multiplier: Decimal`: Strictly positive (`> 0`), finite `Decimal` contract multiplier (required; never silently defaulted to `100`).
-- `currency: str`: Validated 3-letter ISO 4217 currency code.
-- `settlement_type: SettlementType | None`: Optional `PHYSICAL` or `CASH` settlement indicator.
-- `metadata: Mapping[str, str]`: Deeply immutable `MappingProxyType` mapping of non-blank printable string keys to string values; serializes to a plain `dict[str, str]` in `model_dump()` and `model_dump(mode="json")`.
+- `contract_id: str`, `underlying_asset_id: str`, `option_type: OptionType`, `strike_price: Decimal` (`> 0`), `expiration_date: date`, `exercise_style: ExerciseStyle`, `multiplier: Decimal` (`> 0`), `currency: str`, `settlement_type: SettlementType | None`, `metadata: Mapping[str, str]` (immutable `MappingProxyType`).
 
 ### 3.3 `OptionPosition` (`core/models/position.py`)
-Represents a long or short holding in an `OptionContract`.
-- `position_id: str`: Unique position identifier (non-blank).
-- `contract: OptionContract`: Embedded validated contract reference.
-- `direction: PositionDirection`: `LONG` or `SHORT`.
-- `quantity: Decimal`: Strictly positive (`> 0`), finite `Decimal` number of contracts. Short positions must use `direction=PositionDirection.SHORT`, never negative quantity.
-- `entry_premium: Decimal`: Non-negative (`>= 0`), finite `Decimal` option premium per single underlying unit.
-- `transaction_cost: Decimal`: Non-negative (`>= 0`), finite `Decimal` total transaction cost for the position in `currency` (default `Decimal("0.00")`), always treated as a cash outflow.
-- `currency: str`: Validated ISO 4217 currency code; **must equal `contract.currency`** (`CurrencyMismatchError`).
-- `created_at: datetime`: Timezone-aware timestamp normalized to `UTC`.
-- **Computed Properties**:
-  - `direction_sign: int`: `+1` for `LONG`, `-1` for `SHORT`.
-  - `premium_per_contract: Decimal`: `entry_premium * contract.multiplier` (unsigned gross magnitude `>= 0`).
-  - `total_entry_premium: Decimal`: `entry_premium * contract.multiplier * quantity` (unsigned gross magnitude `>= 0`).
-  - `signed_premium_cash_flow: Decimal`: `-total_entry_premium` for `LONG` (cash outflow / debit) and `+total_entry_premium` for `SHORT` (cash inflow / credit).
-  - `net_initial_cash_flow: Decimal`: `signed_premium_cash_flow - transaction_cost`.
+- `position_id: str`, `contract: OptionContract`, `direction: PositionDirection`, `quantity: Decimal` (`> 0`), `entry_premium: Decimal` (`>= 0`, per unit), `transaction_cost: Decimal` (`>= 0`, total), `currency: str` (must match `contract.currency`), `created_at: datetime` (UTC).
+- Computed properties: `direction_sign`, `premium_per_contract`, `total_entry_premium`, `signed_premium_cash_flow`, and `net_initial_cash_flow`.
 
 ### 3.4 `StrategyLeg` & `Strategy` (`core/models/strategy.py`)
-Represents a single-leg or multi-leg options strategy on a shared underlying asset.
-- `StrategyLeg`:
-  - `contract: OptionContract`
-  - `direction: PositionDirection`
-  - `quantity: Decimal` (`> 0`)
-  - `entry_premium: Decimal` (`>= 0`, per option unit)
-  - `transaction_cost: Decimal` (`>= 0`, total cost for the leg in `contract.currency`)
-  - Computed properties: `direction_sign`, `premium_per_contract`, `total_entry_premium`, `signed_premium_cash_flow`, and `net_initial_cash_flow`.
-- `Strategy`:
-  - `strategy_id: str` (non-blank)
-  - `name: str` (non-blank)
-  - `description: str` (optional, defaults to `""`)
-  - `legs: tuple[StrategyLeg, ...]` (non-empty immutable tuple; empty sequence rejected with `StrategyConsistencyError`)
-  - `created_at: datetime` (timezone-aware UTC)
-  - `metadata: Mapping[str, str]` (deeply immutable `MappingProxyType`)
-  - **Cross-Leg Invariants**:
-    1. At least one `StrategyLeg` is required (`StrategyConsistencyError`).
-    2. Every leg's `contract.underlying_asset_id` must match the first leg's `underlying_asset_id` (`StrategyConsistencyError`).
-    3. Every leg's `contract.currency` must match the first leg's `currency` (`CurrencyMismatchError`).
-    4. Each leg uses its own `leg.contract.multiplier`; heterogeneous multipliers across legs on the same underlying and currency are supported.
-  - **Computed Properties**:
-    - `has_uniform_multiplier: bool`: `True` if all legs share the exact same `contract.multiplier`, `False` otherwise.
-    - `total_transaction_cost: Decimal`: Sum of `leg.transaction_cost` across all legs (`>= 0`).
-    - `net_premium_cash_flow: Decimal`: Sum of `leg.signed_premium_cash_flow` across all legs.
-    - `net_initial_cash_flow: Decimal`: Sum of `leg.net_initial_cash_flow` across all legs.
+- `StrategyLeg`: Single leg with `contract`, `direction`, `quantity`, `entry_premium`, `transaction_cost`, and cash-flow properties.
+- `Strategy`: Multi-leg container enforcing non-empty legs, identical `underlying_asset_id`, and identical `currency` across legs, with `has_uniform_multiplier`, `total_transaction_cost`, `net_premium_cash_flow`, and `net_initial_cash_flow` properties.
 
 ### 3.5 `MarketQuote` (`core/models/market.py`)
-Represents an observed market quote snapshot.
-- `instrument_id: str`: Quoted asset or contract identifier (non-blank).
-- `bid`, `ask`, `last_price`, `bid_size`, `ask_size`: Optional `Decimal >= 0` or `None`.
-- `quote_timestamp: datetime`: Timezone-aware UTC quote timestamp.
-- `source: str`: Data source identifier (non-blank).
-- `currency: str`: ISO 4217 currency code.
-- `quality_status: DataQualityStatus`: `VALID`, `STALE`, `INDICATIVE`, `PARTIAL`, or `SUSPECT`.
-- **Cross-Field Invariants (`QuoteConsistencyError`)**:
-  1. If both `bid` and `ask` are present (`not None`), `bid <= ask` is enforced.
-  2. If `bid is None`, `bid_size` must be `None`.
-  3. If `ask is None`, `ask_size` must be `None`.
-  4. If `quality_status == DataQualityStatus.VALID`, at least one price (`bid`, `ask`, or `last_price`) must be non-null.
-- **Computed Properties**: `mid_price` and `spread` return exact `Decimal` values when both `bid` and `ask` are present, or `None` when either side is missing.
+- Observed quote snapshot enforcing `bid <= ask`, non-orphaned `bid_size`/`ask_size`, and at least one non-null price when `quality_status == DataQualityStatus.VALID`.
 
 ### 3.6 `CalculationResult` (`core/models/result.py`)
-Represents the strongly typed outcome and reproducibility envelope of any quantitative calculation.
-- **State Machine Invariants**:
-  - `CalculationStatus.SUCCESS`: `payload` must be present (`not None`), `error` must be `None`, and `warnings` must be empty.
-  - `CalculationStatus.WARNING`: `payload` must be present (`not None`), `error` must be `None`, and `warnings` must contain at least one `CalculationWarning`.
-  - `CalculationStatus.FAILED`: `payload` must be `None`, and `error` must be present (`not None`).
+- Reproducibility envelope enforcing `SUCCESS`, `WARNING`, and `FAILED` payload/warning/error invariants.
+
+---
+
+## 4. Phase 2 Payoff Models (`core/models/payoff.py`)
+
+### 4.1 `PayoffPoint`
+Immutable evaluation of an `OptionPosition` at a single expiration spot price `expiry_price` ($S_T \ge 0$):
+- `expiry_price: Decimal` ($\ge 0$)
+- `intrinsic_value_per_unit: Decimal` ($\ge 0$)
+- `gross_payoff: Decimal` ($\ge 0$, `intrinsic_value_per_unit * quantity * multiplier`)
+- `expiry_payoff: Decimal` (`+gross_payoff` for `LONG`, `-gross_payoff` for `SHORT`)
+- `net_pnl: Decimal` (`expiry_payoff + net_initial_cash_flow`)
+- `moneyness: Moneyness` (`ITM`, `ATM`, or `OTM`)
+- **Cross-Field Invariants**:
+  1. `abs(expiry_payoff) == gross_payoff`.
+  2. `intrinsic_value_per_unit == 0` $\iff$ `gross_payoff == 0` and `moneyness in {ATM, OTM}`.
+  3. `intrinsic_value_per_unit > 0` $\iff$ `gross_payoff > 0` and `moneyness == ITM`.
+  4. `expiry_price == 0` $\implies$ `moneyness != ATM` (since `strike_price > 0`).
+  *(Design Note: `PayoffPoint` intentionally omits redundant `strike_price` and `option_type` fields on every grid point; position-level direction, option type, and cash-flow consistency across `series` are enforced by `PositionPayoffReport`).*
+
+### 4.2 `BreakEvenResult`
+Explicit representation of break-even analysis over $S_T \in [0, \infty)$:
+- `status: BreakEvenStatus` (`UNIQUE`, `RANGE`, or `UNREACHABLE`)
+- `break_even_price: Decimal | None` (required $\ge 0$ when `UNIQUE`; must be `None` when `RANGE` or `UNREACHABLE`)
+- `lower_bound: Decimal | None` (required $\ge 0$ when `RANGE`; must be `None` otherwise)
+- `upper_bound: Decimal | None` (required $\ge \text{lower\_bound}$ when `RANGE` and `upper_unbounded=False`; must be `None` otherwise)
+- `upper_unbounded: bool` (`True` for $[K, \infty)$ put ranges; `False` otherwise)
+- `reason: str | None` (required when `UNREACHABLE`, optional when `RANGE`, `None` when `UNIQUE`)
+
+### 4.3 `PayoffBound`
+Explicit representation of maximum profit ($\sup_{S_T \ge 0} \text{net\_pnl}(S_T)$) or maximum loss ($\inf_{S_T \ge 0} \text{net\_pnl}(S_T)$):
+- `status: BoundStatus` (`FINITE` or `UNLIMITED`)
+- `net_pnl: Decimal | None` (single authoritative signed net P&L extremum when `FINITE`; must be `None` when `UNLIMITED`)
+- `is_unlimited: bool` property.
+
+### 4.4 `PositionPayoffReport`
+Complete summary returned by `analyze_position_payoff`:
+- `position_id: str`, `contract_id: str`, `option_type: OptionType`, `direction: PositionDirection`, `currency: str`, `net_initial_cash_flow: Decimal`
+- `break_even: BreakEvenResult`
+- `max_profit: PayoffBound`
+- `max_loss: PayoffBound`
+- `series: tuple[PayoffPoint, ...]`
+- `has_unlimited_profit: bool` and `has_unlimited_loss: bool` properties.
+- **Cross-Field Invariants**:
+  1. `LONG CALL` must have `UNLIMITED` `max_profit` and `FINITE` `max_loss`.
+  2. `SHORT CALL` must have `FINITE` `max_profit` and `UNLIMITED` `max_loss`.
+  3. `LONG PUT` and `SHORT PUT` must have `FINITE` `max_profit` and `FINITE` `max_loss`.
+  4. When both bounds are `FINITE`, `max_loss.net_pnl <= max_profit.net_pnl`.
+  5. Every point in `series` must satisfy direction sign consistency on `expiry_payoff` and `net_pnl == expiry_payoff + net_initial_cash_flow`.

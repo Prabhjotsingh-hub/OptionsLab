@@ -1,19 +1,23 @@
 """Core domain package for OptionsLab.
 
-Contains pure domain enumerations, exceptions, validators, and Pydantic domain models.
-This package has zero dependencies on UI frameworks, databases, or infrastructure.
+Contains pure domain enumerations, exceptions, validators, Pydantic domain models,
+and the Core Options Payoff Engine. This package has zero dependencies on UI
+frameworks, databases, or infrastructure.
 """
 
 from __future__ import annotations
 
 from core.enums import (
     AssetCategory,
+    BoundStatus,
+    BreakEvenStatus,
     CalculationStatus,
     CalculationType,
     DataQualityStatus,
     Environment,
     ExerciseStyle,
     LogLevel,
+    Moneyness,
     OptionType,
     PositionDirection,
     SettlementType,
@@ -24,10 +28,13 @@ from core.exceptions import (
     DomainError,
     DomainValidationError,
     OptionsLabError,
+    PayoffCalculationError,
     QuoteConsistencyError,
     StrategyConsistencyError,
+    UnsupportedContractError,
 )
 from core.models import (
+    BreakEvenResult,
     CalculationAssumptions,
     CalculationErrorDetail,
     CalculationInputReference,
@@ -38,13 +45,35 @@ from core.models import (
     MetricValue,
     OptionContract,
     OptionPosition,
+    PayoffBound,
+    PayoffPoint,
+    PositionPayoffReport,
     Strategy,
     StrategyLeg,
     UnderlyingAsset,
 )
+from core.payoff import (
+    CALCULATION_DECIMAL_PRECISION,
+    analyze_position_payoff,
+    calculate_break_even,
+    calculate_contract_expiry_payoff,
+    calculate_intrinsic_value_per_unit,
+    calculate_max_loss,
+    calculate_max_profit,
+    calculate_payoff_range,
+    calculate_payoff_series,
+    calculate_position_payoff_at_price,
+    classify_expiry_moneyness,
+    generate_price_grid,
+    validate_european_contract,
+)
 
 __all__ = [
+    "CALCULATION_DECIMAL_PRECISION",
     "AssetCategory",
+    "BoundStatus",
+    "BreakEvenResult",
+    "BreakEvenStatus",
     "CalculationAssumptions",
     "CalculationErrorDetail",
     "CalculationInputReference",
@@ -63,15 +92,33 @@ __all__ = [
     "LogLevel",
     "MarketQuote",
     "MetricValue",
+    "Moneyness",
     "OptionContract",
     "OptionPosition",
     "OptionType",
     "OptionsLabError",
+    "PayoffBound",
+    "PayoffCalculationError",
+    "PayoffPoint",
     "PositionDirection",
+    "PositionPayoffReport",
     "QuoteConsistencyError",
     "SettlementType",
     "Strategy",
     "StrategyConsistencyError",
     "StrategyLeg",
     "UnderlyingAsset",
+    "UnsupportedContractError",
+    "analyze_position_payoff",
+    "calculate_break_even",
+    "calculate_contract_expiry_payoff",
+    "calculate_intrinsic_value_per_unit",
+    "calculate_max_loss",
+    "calculate_max_profit",
+    "calculate_payoff_range",
+    "calculate_payoff_series",
+    "calculate_position_payoff_at_price",
+    "classify_expiry_moneyness",
+    "generate_price_grid",
+    "validate_european_contract",
 ]
