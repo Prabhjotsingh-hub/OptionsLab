@@ -176,3 +176,28 @@ Complete summary returned by `analyze_position_payoff`:
   3. `LONG PUT` and `SHORT PUT` must have `FINITE` `max_profit` and `FINITE` `max_loss`.
   4. When both bounds are `FINITE`, `max_loss.net_pnl <= max_profit.net_pnl`.
   5. Every point in `series` must satisfy direction sign consistency on `expiry_payoff` and `net_pnl == expiry_payoff + net_initial_cash_flow`.
+
+---
+
+## 5. Phase 3 Strategy Payoff Models (`core/models/strategy_payoff.py`)
+
+### 5.1 `LegPayoffPoint` & `StrategyPayoffPoint`
+- `LegPayoffPoint`: Per-leg public `Decimal` evaluation (`leg_index >= 0`, `contract_id`, `expiry_price >= 0`, `expiry_payoff`, `net_pnl`) following Phase 2 conventions.
+- `StrategyPayoffPoint`: Aggregated strategy evaluation (`expiry_price >= 0`, `expiry_payoff`, `net_pnl`, `leg_payoffs: tuple[LegPayoffPoint, ...]`). When `leg_payoffs` is populated, validators enforce sequential `leg_index` (`0..n-1`), matching `expiry_price`, and deterministic left-to-right `Decimal` summation (`expiry_payoff == sum(lp.expiry_payoff)` and `net_pnl == sum(lp.net_pnl)`) inside `calculation_decimal_context()`.
+
+### 5.2 `StrategyBreakEvenSegment` & `StrategyBreakEvenResult`
+- `StrategyBreakEvenSegment`: Connected break-even component (`BreakEvenStructureKind.POINT` or `INTERVAL`, bounded `[lower_bound, upper_bound]` or unbounded `[lower_bound, infinity)` with `upper_unbounded=True`, plus `is_exact: bool`).
+- `StrategyBreakEvenResult`: Complete break-even root structure (`StrategyBreakEvenStatus`: `NONE`, `SINGLE_POINT`, `MULTIPLE_POINTS`, `INTERVAL`) enforcing strict ascending disjointness across `segments`.
+
+### 5.3 `StrategyPayoffReport`
+Immutable summary of a multi-leg strategy's expiry payoff analysis:
+- Analytical summary fields (`net_premium_cash_flow`, `total_transaction_cost`, `net_initial_cash_flow`, `asymptotic_upside_slope`, `break_even`, `max_profit`, `max_loss`) represent independent 28-digit `ROUND_HALF_EVEN` conversions from exact `Fraction` totals, while `series` stores deterministic Phase 2 per-leg public `Decimal` sums.
+- **Cross-Field Invariants**:
+  1. `asymptotic_upside_slope` sign (`> 0`, `< 0`, `== 0`) matches `UNLIMITED` vs. `FINITE` states on `max_profit` and `max_loss`.
+  2. When both `max_profit` and `max_loss` are `FINITE`, `max_loss.net_pnl <= max_profit.net_pnl`.
+  3. Intermediate Value Theorem consistency: `break_even.status == NONE` iff `max_profit.net_pnl < 0` or `max_loss.net_pnl > 0`.
+  4. `series` points have strictly ascending `expiry_price` without duplicates, and any populated `pt.leg_payoffs` has length `leg_count`.
+  *(Independently rounded cash-flow totals and public `Decimal` series points are intentionally not forced to satisfy exact arithmetic identities or lie inside exact rational extrema bounds on extreme-precision inputs.)*
+
+### 5.4 `ExactStrategyCashFlows` (`core/strategy_payoff.py`)
+Frozen dataclass exposing the exact `Fraction` cash-flow decomposition derived from validated leg inputs (`leg_premium_cash_flows`, `leg_transaction_costs`, `leg_net_initial_cash_flows`, `net_premium_cash_flow`, `total_transaction_cost`, `net_initial_cash_flow`) prior to 28-digit `Decimal` conversion.

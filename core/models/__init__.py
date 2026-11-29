@@ -22,6 +22,13 @@ from core.models.result import (
     MetricValue,
 )
 from core.models.strategy import Strategy, StrategyLeg
+from core.models.strategy_payoff import (
+    LegPayoffPoint,
+    StrategyBreakEvenResult,
+    StrategyBreakEvenSegment,
+    StrategyPayoffPoint,
+    StrategyPayoffReport,
+)
 
 __all__ = [
     "BreakEvenResult",
@@ -31,6 +38,7 @@ __all__ = [
     "CalculationPayload",
     "CalculationResult",
     "CalculationWarning",
+    "LegPayoffPoint",
     "MarketQuote",
     "MetricValue",
     "OptionContract",
@@ -39,6 +47,10 @@ __all__ = [
     "PayoffPoint",
     "PositionPayoffReport",
     "Strategy",
+    "StrategyBreakEvenResult",
+    "StrategyBreakEvenSegment",
     "StrategyLeg",
+    "StrategyPayoffPoint",
+    "StrategyPayoffReport",
     "UnderlyingAsset",
 ]

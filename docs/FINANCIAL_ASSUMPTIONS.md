@@ -26,6 +26,16 @@ This document defines the canonical financial precision rules, unit semantics, c
 - **Intermediate Calculations**: Never apply arbitrary currency rounding (e.g., 2 decimal places) to intermediate mathematical calculations or stored domain properties (`premium_per_contract`, `total_entry_premium`, `signed_premium_cash_flow`, `net_initial_cash_flow`, `gross_payoff`, `expiry_payoff`, `net_pnl`, `break_even_price`, `mid_price`, `spread`).
 - **Presentation & Reporting**: Rounding for display (e.g., 2 decimal places for currency values, 4 decimal places for option Greeks) must occur strictly at the presentation or export boundary.
 
+### D. Multi-Leg Strategy Exact-Rational vs. Public Decimal Contract (Phase 3)
+- **Authoritative Exact-Rational Analysis (`fractions.Fraction`)**:
+  - For multi-leg strategies, exact rational values derived from each `StrategyLeg`'s original validated `Decimal` inputs converted individually to `Fraction` (exact leg signed premium cash flow, exact leg transaction cost, exact leg net initial cash flow, and their exact strategy-level sums) are authoritative for analytical break-even solving, asymptotic upside slope, and `max_profit` / `max_loss` extrema.
+  - Each public `Decimal` summary field on `StrategyPayoffReport` (`net_premium_cash_flow`, `total_transaction_cost`, `net_initial_cash_flow`, `asymptotic_upside_slope`, finite `max_profit.net_pnl`, finite `max_loss.net_pnl`, and break-even segment coordinates) is converted independently from its corresponding exact rational total using `calculation_decimal_context()` (`28` significant digits, `ROUND_HALF_EVEN`).
+  - Because independently rounded `Decimal` totals are not closed under exact subtraction on extreme-precision inputs, `StrategyPayoffReport` does not enforce `net_initial_cash_flow == net_premium_cash_flow - total_transaction_cost`.
+  - Phase 1's existing `Decimal` properties on `StrategyLeg` and `Strategy` are preserved unchanged; on extreme-precision inputs they may differ by rounding residuals from the exact rational totals.
+- **Public Decimal Series & `StrategyPayoffPoint` Aggregation Contract**:
+  - Public `Decimal` `series` points are constructed separately from exact rational analysis: each leg's public `expiry_payoff` and `net_pnl` follow the established Phase 2 `Decimal` calculation convention (`leg_expiry_payoff + leg.net_initial_cash_flow`), and `StrategyPayoffPoint.expiry_payoff` and `StrategyPayoffPoint.net_pnl` sum those displayed leg-level public values in deterministic leg order (`0..n-1`) inside `calculation_decimal_context()`.
+  - Because of 28-digit `Decimal` rounding and operation-order differences, public `series` `net_pnl` values can differ slightly from exact break-even zeros, from independently rounded report cash flows, and from exact analytical `max_profit` / `max_loss` bounds. Exact extrema are never altered to accommodate rounded series values.
+
 ---
 
 ## 2. Explicit Financial Units & Cash-Flow Sign Conventions
@@ -116,10 +126,36 @@ Specifically:
 
 ---
 
-## 4. Explicitly Deferred Functionality (Phases 3+)
+## 4. Phase 3 Multi-Leg Strategy Expiry Payoff & Risk Analysis (`core/strategy_payoff.py`)
 
-The following capabilities remain deferred to subsequent authorized phases:
-- Multi-leg strategy payoff aggregation and multi-root break-even detection.
+### A. Compatibility Restrictions
+While the general `Strategy` domain entity permits multi-expiration or non-European legs for future valuation phases, every Phase 3 expiry payoff calculation calls `validate_strategy_for_expiry_payoff(strategy)` before any partial computation and rejects:
+- Non-empty violations (`StrategyConsistencyError`)
+- Different `underlying_asset_id` across legs (`StrategyConsistencyError`)
+- Different `currency` across legs (`CurrencyMismatchError`)
+- Different `expiration_date` across legs (`StrategyConsistencyError`)
+- Non-European `exercise_style` (`AMERICAN` or `BERMUDAN` $\implies$ `UnsupportedContractError`)
+
+### B. Exact Rational Cash-Flow & Piecewise-Linear Payoff Formulas
+For each leg $i \in \{0, \dots, n - 1\}$ with direction sign $d_i \in \{+1, -1\}$ (`+1` for `LONG`, `-1` for `SHORT`), strike $K_i^{\mathbb{Q}} > 0$, deliverable units $U_i^{\mathbb{Q}} = q_i^{\mathbb{Q}} m_i^{\mathbb{Q}} > 0$, entry premium $p_i^{\mathbb{Q}} \ge 0$, and transaction cost $c_i^{\mathbb{Q}} \ge 0$ converted individually from validated `Decimal` inputs to `Fraction`:
+1. **Exact Rational Cash Flows**:
+   $$\text{CF}_{\text{prem}, i}^{\mathbb{Q}} = -d_i p_i^{\mathbb{Q}} U_i^{\mathbb{Q}}, \qquad \text{CF}_{0, i}^{\mathbb{Q}} = \text{CF}_{\text{prem}, i}^{\mathbb{Q}} - c_i^{\mathbb{Q}}, \qquad \text{CF}_0^{\mathbb{Q}} = \sum_{i=0}^{n-1} \text{CF}_{0, i}^{\mathbb{Q}}$$
+2. **Exact Rational Strategy Net P&L on $S \in \mathbb{Q}_{\ge 0}$**:
+   $$\Pi_{\mathbb{Q}}(S) = \text{CF}_0^{\mathbb{Q}} + \sum_{i=0}^{n-1} d_i U_i^{\mathbb{Q}} I_i^{\mathbb{Q}}(S)$$
+3. **Strike-Induced Linear Regimes & Break-Even Coalescing**:
+   - Sorted unique strikes $0 = K_0^{\mathbb{Q}} < K_1^{\mathbb{Q}} < \dots < K_m^{\mathbb{Q}}$ partition $[0, \infty)$ into bounded affine intervals $[K_{j-1}^{\mathbb{Q}}, K_j^{\mathbb{Q}}]$ and the unbounded right ray $[K_m^{\mathbb{Q}}, \infty)$ with asymptotic slope $A_\infty^{\mathbb{Q}} = \sum_{i \in \text{CALL}} d_i U_i^{\mathbb{Q}}$.
+   - Zero-P&L intervals and interior/boundary point roots ($S_{\text{exact}}^* = K_{j-1}^{\mathbb{Q}} - Y_{j-1}^{\mathbb{Q}} / A_j^{\mathbb{Q}}$) are solved analytically in $\mathbb{Q}$ and coalesced across shared strike knots so adjacent zero intervals or shared boundary roots never produce duplicates or overlaps.
+   - Each segment is converted to 28-significant-digit `Decimal` (`ROUND_HALF_EVEN`), with `is_exact = True` iff every finite public `Decimal` coordinate equals its exact rational counterpart.
+4. **Signed Maximum Profit & Maximum Loss Classification**:
+   - `max_profit`: `BoundStatus.UNLIMITED` (`net_pnl=None`) iff $A_\infty^{\mathbb{Q}} > 0$; otherwise `BoundStatus.FINITE` with signed `net_pnl` converted from $\max_{0 \le j \le m} \Pi_{\mathbb{Q}}(K_j^{\mathbb{Q}})$ (negative on always-losing strategies).
+   - `max_loss`: `BoundStatus.UNLIMITED` (`net_pnl=None`) iff $A_\infty^{\mathbb{Q}} < 0$; otherwise `BoundStatus.FINITE` with signed `net_pnl` converted from $\min_{0 \le j \le m} \Pi_{\mathbb{Q}}(K_j^{\mathbb{Q}})$ (positive on always-profitable strategies).
+
+---
+
+## 5. Explicitly Deferred Functionality
+
+The following capabilities remain deferred to subsequent authorized steps/phases:
+- Strategy price-grid and payoff-series generation (Phase 3 Step 3).
 - Pre-expiry theoretical pricing (Black-Scholes-Merton, binomial trees, Monte Carlo).
 - Analytical and numerical option Greeks ($\Delta, \Gamma, \mathcal{V}, \Theta, \rho$).
 - Implied volatility solvers, historical volatility estimators, and volatility surface modeling.

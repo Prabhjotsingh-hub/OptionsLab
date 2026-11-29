@@ -19,6 +19,7 @@ from pydantic import (
 from core.enums import PositionDirection
 from core.exceptions import CurrencyMismatchError, DomainValidationError, StrategyConsistencyError
 from core.models.option import OptionContract
+from core.models.position import OptionPosition
 from core.validators import (
     calculation_decimal_context,
     validate_non_blank_text,
@@ -102,6 +103,19 @@ class StrategyLeg(BaseModel):
         """Return net initial cash flow for this leg after subtracting transaction costs."""
         with calculation_decimal_context():
             return self.signed_premium_cash_flow - self.transaction_cost
+
+    @classmethod
+    def from_position(cls, position: OptionPosition) -> StrategyLeg:
+        """Construct a StrategyLeg from an existing validated OptionPosition."""
+        if not isinstance(position, OptionPosition):
+            raise DomainValidationError("position must be an OptionPosition instance.")
+        return cls(
+            contract=position.contract,
+            direction=position.direction,
+            quantity=position.quantity,
+            entry_premium=position.entry_premium,
+            transaction_cost=position.transaction_cost,
+        )
 
 
 class Strategy(BaseModel):
@@ -198,10 +212,31 @@ class Strategy(BaseModel):
         return self
 
     @property
+    def underlying_asset_id(self) -> str:
+        """Return the common underlying_asset_id shared across all strategy legs."""
+        return self.legs[0].contract.underlying_asset_id
+
+    @property
+    def currency(self) -> str:
+        """Return the common ISO 4217 currency code shared across all strategy legs."""
+        return self.legs[0].contract.currency
+
+    @property
     def has_uniform_multiplier(self) -> bool:
         """Return True if all strategy legs share an identical contract multiplier."""
         first_multiplier = self.legs[0].contract.multiplier
         return all(leg.contract.multiplier == first_multiplier for leg in self.legs[1:])
+
+    @property
+    def has_uniform_expiration(self) -> bool:
+        """Return True if all strategy legs share an identical contract expiration_date."""
+        first_expiration = self.legs[0].contract.expiration_date
+        return all(leg.contract.expiration_date == first_expiration for leg in self.legs[1:])
+
+    @property
+    def unique_strikes(self) -> tuple[Decimal, ...]:
+        """Return the strictly ascending tuple of unique strike prices across all legs."""
+        return tuple(sorted({leg.contract.strike_price for leg in self.legs}))
 
     @property
     def total_transaction_cost(self) -> Decimal:

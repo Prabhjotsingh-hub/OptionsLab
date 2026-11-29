@@ -10,8 +10,9 @@ import pytest
 from pydantic import ValidationError
 
 from core.enums import ExerciseStyle, OptionType, PositionDirection
-from core.exceptions import CurrencyMismatchError, StrategyConsistencyError
+from core.exceptions import CurrencyMismatchError, DomainValidationError, StrategyConsistencyError
 from core.models.option import OptionContract
+from core.models.position import OptionPosition
 from core.models.strategy import Strategy, StrategyLeg
 
 
@@ -272,3 +273,81 @@ def test_strategy_rejects_invalid_description_or_non_sequence_legs(
                 "created_at": sample_utc_timestamp,
             }
         )
+
+
+def test_strategy_helper_properties_and_from_position(
+    sample_call_contract: OptionContract,
+    sample_put_contract: OptionContract,
+    sample_utc_timestamp: datetime,
+) -> None:
+    """Verify StrategyLeg.from_position and Strategy Phase 3 helper properties."""
+    pos = OptionPosition(
+        position_id="pos-001",
+        contract=sample_call_contract,
+        direction=PositionDirection.LONG,
+        quantity=Decimal("2"),
+        entry_premium=Decimal("5.20"),
+        transaction_cost=Decimal("1.10"),
+        currency="USD",
+        created_at=sample_utc_timestamp,
+    )
+    leg_from_pos = StrategyLeg.from_position(pos)
+    assert leg_from_pos.contract == sample_call_contract
+    assert leg_from_pos.direction == PositionDirection.LONG
+    assert leg_from_pos.quantity == Decimal("2")
+    assert leg_from_pos.entry_premium == Decimal("5.20")
+    assert leg_from_pos.transaction_cost == Decimal("1.10")
+    assert leg_from_pos.net_initial_cash_flow == pos.net_initial_cash_flow
+
+    with pytest.raises(DomainValidationError, match="position must be an OptionPosition"):
+        StrategyLeg.from_position("invalid-position")  # type: ignore[arg-type]
+
+    # Same expiration strategy with duplicate strike + lower strike
+    dup_strike_leg = StrategyLeg(
+        contract=sample_call_contract,
+        direction=PositionDirection.SHORT,
+        quantity=Decimal("1"),
+        entry_premium=Decimal("5.00"),
+    )
+    put_leg = StrategyLeg(
+        contract=sample_put_contract,
+        direction=PositionDirection.LONG,
+        quantity=Decimal("1"),
+        entry_premium=Decimal("3.10"),
+    )
+    same_exp_strategy = Strategy(
+        strategy_id="strat-helpers-001",
+        name="Helper Test Strategy",
+        legs=(leg_from_pos, put_leg, dup_strike_leg),
+        created_at=sample_utc_timestamp,
+    )
+    assert same_exp_strategy.underlying_asset_id == "asset-aapl-001"
+    assert same_exp_strategy.currency == "USD"
+    assert same_exp_strategy.has_uniform_expiration is True
+    assert same_exp_strategy.unique_strikes == (Decimal("180.00"), Decimal("200.00"))
+
+    # Different expiration strategy (valid general Strategy, has_uniform_expiration is False)
+    later_exp_contract = OptionContract(
+        contract_id="opt-aapl-20260918-c210",
+        underlying_asset_id="asset-aapl-001",
+        option_type=OptionType.CALL,
+        strike_price=Decimal("210.00"),
+        expiration_date=date(2026, 9, 18),
+        exercise_style=ExerciseStyle.EUROPEAN,
+        multiplier=Decimal("100"),
+        currency="USD",
+    )
+    later_leg = StrategyLeg(
+        contract=later_exp_contract,
+        direction=PositionDirection.SHORT,
+        quantity=Decimal("1"),
+        entry_premium=Decimal("6.50"),
+    )
+    calendar_strategy = Strategy(
+        strategy_id="strat-cal-001",
+        name="Calendar Spread Strategy",
+        legs=(leg_from_pos, later_leg),
+        created_at=sample_utc_timestamp,
+    )
+    assert calendar_strategy.has_uniform_expiration is False
+    assert calendar_strategy.unique_strikes == (Decimal("200.00"), Decimal("210.00"))

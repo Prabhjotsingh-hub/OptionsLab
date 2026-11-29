@@ -68,6 +68,22 @@ class BreakEvenStatus(StrEnum):
     UNREACHABLE = "UNREACHABLE"
 
 
+class BreakEvenStructureKind(StrEnum):
+    """Classification of an individual connected break-even root segment."""
+
+    POINT = "POINT"
+    INTERVAL = "INTERVAL"
+
+
+class StrategyBreakEvenStatus(StrEnum):
+    """Classification of a multi-leg strategy's break-even root structure at expiration."""
+
+    NONE = "NONE"
+    SINGLE_POINT = "SINGLE_POINT"
+    MULTIPLE_POINTS = "MULTIPLE_POINTS"
+    INTERVAL = "INTERVAL"
+
+
 class DataQualityStatus(StrEnum):
     """Quality classification for ingested or observed market quotes."""
 
