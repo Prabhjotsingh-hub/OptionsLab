@@ -41,8 +41,10 @@ from core.validators import (
 )
 
 __all__ = [
+    "ExactPublicBreakEvenCoordinate",
     "ExactStrategyCashFlows",
     "analyze_strategy_payoff",
+    "calculate_exact_strategy_break_even_coordinates",
     "calculate_exact_strategy_cash_flows",
     "calculate_exact_strategy_pnl_at_price",
     "calculate_strategy_break_even",
@@ -79,6 +81,15 @@ class _RationalLeg:
     signed_premium: Fraction
     transaction_cost: Fraction
     net_initial_cash_flow: Fraction
+
+
+@dataclass(frozen=True, slots=True)
+class ExactPublicBreakEvenCoordinate:
+    """Validated mapping from an exact rational BE coordinate to its 28-digit Decimal."""
+
+    exact_value: Fraction
+    public_decimal: Decimal
+    is_exact: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,13 +342,13 @@ def calculate_strategy_payoff_at_price(
         )
 
 
-def _solve_break_even_from_rational(
+def _coalesce_rational_break_even_segments(
     rlegs: tuple[_RationalLeg, ...],
     knots: tuple[Fraction, ...],
     knot_pnls: tuple[Fraction, ...],
     slope_inf: Fraction,
-) -> StrategyBreakEvenResult:
-    """Solve all exact break-even roots and intervals over [0, +infinity) in Q."""
+) -> tuple[_RawRationalSegment, ...]:
+    """Extract and coalesce exact rational zero-P&L components over [0, +infinity)."""
     raw_segments: list[_RawRationalSegment] = []
 
     for idx in range(1, len(knots)):
@@ -386,19 +397,32 @@ def _solve_break_even_from_rational(
         else:
             coalesced.append(seg)
 
+    return tuple(coalesced)
+
+
+def _solve_break_even_with_coordinates(
+    coalesced: tuple[_RawRationalSegment, ...],
+    knot_pnls: tuple[Fraction, ...],
+) -> tuple[StrategyBreakEvenResult, tuple[ExactPublicBreakEvenCoordinate, ...]]:
+    """Convert coalesced rational BE segments into public Decimals and check collisions."""
     if len(coalesced) == 0:
         reason = (
             "Strategy net P&L is strictly negative across all non-negative underlying prices."
             if knot_pnls[0] < 0
             else "Strategy net P&L is strictly positive across all non-negative underlying prices."
         )
-        return StrategyBreakEvenResult(
-            status=StrategyBreakEvenStatus.NONE,
-            segments=(),
-            reason=reason,
+        return (
+            StrategyBreakEvenResult(
+                status=StrategyBreakEvenStatus.NONE,
+                segments=(),
+                reason=reason,
+            ),
+            (),
         )
 
     public_segments: list[StrategyBreakEvenSegment] = []
+    coordinates: list[ExactPublicBreakEvenCoordinate] = []
+
     for seg in coalesced:
         if seg.upper_unbounded:
             low_dec = _fraction_to_decimal(seg.lower)
@@ -412,6 +436,13 @@ def _solve_break_even_from_rational(
                     is_exact=is_exact,
                 )
             )
+            coordinates.append(
+                ExactPublicBreakEvenCoordinate(
+                    exact_value=seg.lower,
+                    public_decimal=low_dec,
+                    is_exact=is_exact,
+                )
+            )
         elif seg.upper == seg.lower:
             price_dec = _fraction_to_decimal(seg.lower)
             is_exact = Fraction(price_dec) == seg.lower
@@ -419,6 +450,13 @@ def _solve_break_even_from_rational(
                 StrategyBreakEvenSegment(
                     kind=BreakEvenStructureKind.POINT,
                     price=price_dec,
+                    is_exact=is_exact,
+                )
+            )
+            coordinates.append(
+                ExactPublicBreakEvenCoordinate(
+                    exact_value=seg.lower,
+                    public_decimal=price_dec,
                     is_exact=is_exact,
                 )
             )
@@ -431,14 +469,29 @@ def _solve_break_even_from_rational(
                     "Analytical break-even interval endpoints collapse at "
                     "28-digit Decimal precision."
                 )
-            is_exact = (Fraction(low_dec) == seg.lower) and (Fraction(high_dec) == seg.upper)
+            low_exact = Fraction(low_dec) == seg.lower
+            high_exact = Fraction(high_dec) == seg.upper
             public_segments.append(
                 StrategyBreakEvenSegment(
                     kind=BreakEvenStructureKind.INTERVAL,
                     lower_bound=low_dec,
                     upper_bound=high_dec,
                     upper_unbounded=False,
-                    is_exact=is_exact,
+                    is_exact=low_exact and high_exact,
+                )
+            )
+            coordinates.append(
+                ExactPublicBreakEvenCoordinate(
+                    exact_value=seg.lower,
+                    public_decimal=low_dec,
+                    is_exact=low_exact,
+                )
+            )
+            coordinates.append(
+                ExactPublicBreakEvenCoordinate(
+                    exact_value=seg.upper,
+                    public_decimal=high_dec,
+                    is_exact=high_exact,
                 )
             )
 
@@ -456,24 +509,61 @@ def _solve_break_even_from_rational(
             )
 
     segments_tuple = tuple(public_segments)
+    coords_tuple = tuple(coordinates)
     if any(s.kind == BreakEvenStructureKind.INTERVAL for s in segments_tuple):
-        return StrategyBreakEvenResult(
-            status=StrategyBreakEvenStatus.INTERVAL,
-            segments=segments_tuple,
-            reason=(
-                "Strategy net P&L equals zero across at least one continuous "
-                "underlying price interval."
+        return (
+            StrategyBreakEvenResult(
+                status=StrategyBreakEvenStatus.INTERVAL,
+                segments=segments_tuple,
+                reason=(
+                    "Strategy net P&L equals zero across at least one continuous "
+                    "underlying price interval."
+                ),
             ),
+            coords_tuple,
         )
     if len(segments_tuple) == 1:
-        return StrategyBreakEvenResult(
-            status=StrategyBreakEvenStatus.SINGLE_POINT,
-            segments=segments_tuple,
+        return (
+            StrategyBreakEvenResult(
+                status=StrategyBreakEvenStatus.SINGLE_POINT,
+                segments=segments_tuple,
+            ),
+            coords_tuple,
         )
-    return StrategyBreakEvenResult(
-        status=StrategyBreakEvenStatus.MULTIPLE_POINTS,
-        segments=segments_tuple,
+    return (
+        StrategyBreakEvenResult(
+            status=StrategyBreakEvenStatus.MULTIPLE_POINTS,
+            segments=segments_tuple,
+        ),
+        coords_tuple,
     )
+
+
+def _solve_break_even_from_rational(
+    rlegs: tuple[_RationalLeg, ...],
+    knots: tuple[Fraction, ...],
+    knot_pnls: tuple[Fraction, ...],
+    slope_inf: Fraction,
+) -> StrategyBreakEvenResult:
+    """Solve all exact break-even roots and intervals over [0, +infinity) in Q."""
+    coalesced = _coalesce_rational_break_even_segments(rlegs, knots, knot_pnls, slope_inf)
+    result, _ = _solve_break_even_with_coordinates(coalesced, knot_pnls)
+    return result
+
+
+def calculate_exact_strategy_break_even_coordinates(
+    strategy: Strategy,
+) -> tuple[ExactPublicBreakEvenCoordinate, ...]:
+    """Return collision-checked finite break-even coordinates with exactness provenance."""
+    validate_strategy_for_expiry_payoff(strategy)
+    rlegs = _build_rational_legs(strategy)
+    cf0_q = sum((rleg.net_initial_cash_flow for rleg in rlegs), start=Fraction(0))
+    knots = (Fraction(0), *sorted({rleg.strike for rleg in rlegs}))
+    knot_pnls = tuple(_evaluate_exact_pnl(rlegs, cf0_q, k) for k in knots)
+    slope_inf = _asymptotic_upside_slope(rlegs)
+    coalesced = _coalesce_rational_break_even_segments(rlegs, knots, knot_pnls, slope_inf)
+    _, coordinates = _solve_break_even_with_coordinates(coalesced, knot_pnls)
+    return coordinates
 
 
 def calculate_strategy_break_even(strategy: Strategy) -> StrategyBreakEvenResult:

@@ -12,6 +12,13 @@ from core.models.payoff import (
     PositionPayoffReport,
 )
 from core.models.position import OptionPosition
+from core.models.price_grid import (
+    MAX_BASE_GRID_POINTS,
+    MAX_TOTAL_GRID_POINTS,
+    MIN_GRID_POINTS,
+    CriticalPricePoint,
+    PriceGrid,
+)
 from core.models.result import (
     CalculationAssumptions,
     CalculationErrorDetail,
@@ -31,6 +38,9 @@ from core.models.strategy_payoff import (
 )
 
 __all__ = [
+    "MAX_BASE_GRID_POINTS",
+    "MAX_TOTAL_GRID_POINTS",
+    "MIN_GRID_POINTS",
     "BreakEvenResult",
     "CalculationAssumptions",
     "CalculationErrorDetail",
@@ -38,6 +48,7 @@ __all__ = [
     "CalculationPayload",
     "CalculationResult",
     "CalculationWarning",
+    "CriticalPricePoint",
     "LegPayoffPoint",
     "MarketQuote",
     "MetricValue",
@@ -46,6 +57,7 @@ __all__ = [
     "PayoffBound",
     "PayoffPoint",
     "PositionPayoffReport",
+    "PriceGrid",
     "Strategy",
     "StrategyBreakEvenResult",
     "StrategyBreakEvenSegment",

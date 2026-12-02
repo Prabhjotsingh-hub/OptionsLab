@@ -45,6 +45,38 @@ Let $0 = K_0^{\mathbb{Q}} < K_1^{\mathbb{Q}} < \dots < K_m^{\mathbb{Q}}$ be the 
    - Opposite signs between $Y_m^{\mathbb{Q}}$ and $A_\infty^{\mathbb{Q}}$ $\implies$ unique interior tail root $S_{\text{exact}}^* = K_m^{\mathbb{Q}} - Y_m^{\mathbb{Q}} / A_\infty^{\mathbb{Q}} > K_m^{\mathbb{Q}}$.
 3. **Connected-Component Coalescing**:
    - Adjacent raw components sharing an endpoint (`prev.upper == curr.lower`) are merged into a single connected component before `Decimal` conversion, preventing duplicate boundary roots or split intervals (e.g., merging $[0, 90]$ and $\{90\}$ into `INTERVAL [0.00, 90.00]`).
-4. **Extrema Over $[0, \infty)$**:
-   - `max_profit`: `UNLIMITED` if $A_\infty^{\mathbb{Q}} > 0$, else `FINITE` at $\max_j Y_j^{\mathbb{Q}}$.
-   - `max_loss`: `UNLIMITED` if $A_\infty^{\mathbb{Q}} < 0$, else `FINITE` at $\min_j Y_j^{\mathbb{Q}}$.
+## 4. Phase 3 Step 3 — Strategy Price Grid & Payoff Series Engine (`core/price_grid.py`)
+
+### A. Deterministic Grid-Generation Contract & Resource Limits
+- **Base Grid Size Limits**: `MIN_GRID_POINTS = 1`, `MAX_BASE_GRID_POINTS = 10_000`.
+- **Merged / Total Grid Limit**: `MAX_TOTAL_GRID_POINTS = 10_500`. Merged grids exceeding this limit after inserting critical coordinates raise `DomainValidationError` rather than truncating or silently omitting critical points.
+- **Equal Bounds & Single-Point Grids (`generate_uniform_price_grid`)**:
+  - `min_price == max_price` is valid **if and only if** `steps == 1`, returning `(min_price,)`.
+  - `steps == 1` with `min_price < max_price`, or `steps >= 2` with `min_price == max_price`, is rejected with `DomainValidationError`.
+  - For `steps >= 2` and `min_price < max_price`, endpoints `[min_price, max_price]` are inclusive and interior points are computed inside `calculation_decimal_context()` (`28` significant digits, `ROUND_HALF_EVEN`); if bounds are so narrow relative to `steps` that 28-digit Decimal values collapse, `PayoffCalculationError` is raised.
+
+### B. Automatic Bounds Methodology (`compute_automatic_price_bounds` & `build_strategy_price_grid`)
+1. Validates strategy eligibility via `validate_strategy_for_expiry_payoff(strategy)` before computing bounds.
+2. Reference coordinate set $\mathcal{R}$ combines all `strategy.unique_strikes` ($> 0$) and all finite break-even coordinates from Step 2 (`POINT` roots, bounded `INTERVAL` endpoints, and the finite `lower` bound of any upper-unbounded `INTERVAL`, never inventing a finite coordinate for `+\infty`; strategies with `NONE` break-even use strikes only).
+3. Computes $P_{\min} = \min(\mathcal{R})$, $P_{\max} = \max(\mathcal{R}) > 0$, and deterministic margin:
+   $$M = \max\bigl((P_{\max} - P_{\min}) \times 0.25,\; P_{\max} \times 0.20\bigr) > 0$$
+4. Sets `min_price = max(Decimal("0.00"), P_min - M)` (clamping to `0.00` when negative prices would otherwise result) and `max_price = P_max + M`.
+5. `steps == 1` is disallowed in `AUTO` or one-sided modes (requiring explicit equal `min_price` and `max_price` with `steps=1`).
+
+### C. Explicit Sequence Contract (`validate_explicit_price_sequence`)
+- Caller-supplied sequences must already be **strictly ascending** ($p_k > p_{k-1}$) with **no duplicates** (`p_k == p_{k-1}`), length $1 \le N \le 10\_500$, and finite non-negative Decimal-coercible values (`bool`, `float`, `NaN`, `Infinity`, and negative values are rejected). Exact input `Decimal` values are preserved without silent sorting or deduplication.
+
+### D. Critical Coordinate Inclusion, Collision Protection & `is_exact` Preservation
+- Break-even coordinates for the grid are obtained through Step 2's shared public-Decimal resolver (`calculate_exact_strategy_break_even_coordinates`), guaranteeing identical precision-collapse checks: distinct exact break-even segments or bounded interval endpoints that collapse to the same 28-digit `Decimal` coordinate raise `PayoffCalculationError`.
+- Requested in-range coordinates (`include_strikes`, `include_break_evens`, `include_zero`) are merged into the base grid and deduplicated cleanly by exact `Fraction` identity; if two distinct exact rational critical coordinates (e.g., a strike and a slightly offset break-even root) map to the same 28-digit `Decimal`, `PayoffCalculationError` is raised rather than silently merging them. Genuinely equal exact rational coordinates (such as a strike that is also a break-even endpoint) merge cleanly into a single `CriticalPricePoint`.
+- Finite break-even coordinates retain `is_exact = (Fraction(public_decimal) == exact_fraction)` so rounded rational roots (such as `310/3`) or $>28$-digit interval endpoints are never misrepresented as exact.
+
+### E. Payoff Series & Atomic Failure Behavior (`calculate_strategy_payoff_series` & `calculate_strategy_payoff_range`)
+- Validates strategy compatibility (`validate_strategy_for_expiry_payoff`) and all prices/flags **before** evaluating any leg payoffs, failing atomically with zero partial output.
+- Evaluates each price via Step 2's `calculate_strategy_payoff_at_price`, preserving exact requested prices and deterministic leg ordering (`0..n-1`) without duplicating payoff formulas.
+
+---
+
+## 5. Extrema Over $[0, \infty)$ (Step 2 Analytical Bounds)
+- `max_profit`: `UNLIMITED` if $A_\infty^{\mathbb{Q}} > 0$, else `FINITE` at $\max_j Y_j^{\mathbb{Q}}$.
+- `max_loss`: `UNLIMITED` if $A_\infty^{\mathbb{Q}} < 0$, else `FINITE` at $\min_j Y_j^{\mathbb{Q}}$.

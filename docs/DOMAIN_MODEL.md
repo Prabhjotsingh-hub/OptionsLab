@@ -201,3 +201,7 @@ Immutable summary of a multi-leg strategy's expiry payoff analysis:
 
 ### 5.4 `ExactStrategyCashFlows` (`core/strategy_payoff.py`)
 Frozen dataclass exposing the exact `Fraction` cash-flow decomposition derived from validated leg inputs (`leg_premium_cash_flows`, `leg_transaction_costs`, `leg_net_initial_cash_flows`, `net_premium_cash_flow`, `total_transaction_cost`, `net_initial_cash_flow`) prior to 28-digit `Decimal` conversion.
+
+### 5.5 `CriticalPricePoint` & `PriceGrid` (`core/models/price_grid.py`)
+- `CriticalPricePoint`: Immutable metadata for a critical coordinate inside a `PriceGrid` (`price >= 0`, `is_strike`, `is_break_even`, `is_zero_bound`, `is_exact`). Enforces at least one classification flag and `price == 0` when `is_zero_bound=True`.
+- `PriceGrid`: Immutable underlying-price scenario container (`mode: GridGenerationMode`, `min_price`, `max_price`, `base_point_count`, `prices: tuple[Decimal, ...]`, `critical_points: tuple[CriticalPricePoint, ...]`) enforcing strict ascending ordering, zero duplicates, endpoint equality, equal-bounds single-point rules, `MAX_BASE_GRID_POINTS = 10_000` / `MAX_TOTAL_GRID_POINTS = 10_500`, and critical-point membership in `prices`.

@@ -150,12 +150,18 @@ For each leg $i \in \{0, \dots, n - 1\}$ with direction sign $d_i \in \{+1, -1\}
    - `max_profit`: `BoundStatus.UNLIMITED` (`net_pnl=None`) iff $A_\infty^{\mathbb{Q}} > 0$; otherwise `BoundStatus.FINITE` with signed `net_pnl` converted from $\max_{0 \le j \le m} \Pi_{\mathbb{Q}}(K_j^{\mathbb{Q}})$ (negative on always-losing strategies).
    - `max_loss`: `BoundStatus.UNLIMITED` (`net_pnl=None`) iff $A_\infty^{\mathbb{Q}} < 0$; otherwise `BoundStatus.FINITE` with signed `net_pnl` converted from $\min_{0 \le j \le m} \Pi_{\mathbb{Q}}(K_j^{\mathbb{Q}})$ (positive on always-profitable strategies).
 
+### C. Deterministic Price Grids & Payoff Series (Phase 3 Step 3)
+- **Resource Limits**: Generated base uniform grids support `1 <= steps <= 10_000`; merged grids (after inserting strikes, finite break-even coordinates, and zero bound) and explicit caller sequences support up to `MAX_TOTAL_GRID_POINTS = 10_500` points and raise `DomainValidationError` rather than dropping critical coordinates.
+- **Degenerate Single-Point Grids**: `steps == 1` is accepted only when `min_price == max_price` (returning `(min_price,)`). Multi-point grids (`steps >= 2`) require `0 <= min_price < max_price`.
+- **Automatic Bounds Margin**: `M = max((P_max - P_min) * 0.25, P_max * 0.20)` around reference extrema `[P_min, P_max]` formed from unique strikes and finite break-even coordinates (excluding $+\infty$ endpoints on upper-unbounded intervals), with lower bound clamped at `0.00`.
+- **Explicit Sequences**: Preserves exact caller `Decimal` values under a strict-ascending, duplicate-free contract without silent sorting or filtering.
+- **Exactness Provenance & Collision Protection**: Break-even coordinates merged into `PriceGrid` use Step 2's shared public-Decimal resolver and preserve `is_exact = (Fraction(public_decimal) == exact_rational)` via `CriticalPricePoint`. Any distinct exact rational break-even coordinates, bounded interval endpoints, or distinct critical coordinates that collapse into one 28-digit `Decimal` raise `PayoffCalculationError` rather than silently merging; genuinely equal exact rational coordinates merge cleanly.
+
 ---
 
 ## 5. Explicitly Deferred Functionality
 
-The following capabilities remain deferred to subsequent authorized steps/phases:
-- Strategy price-grid and payoff-series generation (Phase 3 Step 3).
+The following capabilities remain deferred to subsequent authorized phases:
 - Pre-expiry theoretical pricing (Black-Scholes-Merton, binomial trees, Monte Carlo).
 - Analytical and numerical option Greeks ($\Delta, \Gamma, \mathcal{V}, \Theta, \rho$).
 - Implied volatility solvers, historical volatility estimators, and volatility surface modeling.

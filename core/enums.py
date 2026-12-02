@@ -84,6 +84,14 @@ class StrategyBreakEvenStatus(StrEnum):
     INTERVAL = "INTERVAL"
 
 
+class GridGenerationMode(StrEnum):
+    """Mode used to construct an underlying-price scenario grid."""
+
+    AUTO = "AUTO"
+    CUSTOM = "CUSTOM"
+    EXPLICIT = "EXPLICIT"
+
+
 class DataQualityStatus(StrEnum):
     """Quality classification for ingested or observed market quotes."""
 
