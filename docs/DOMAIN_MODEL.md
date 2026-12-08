@@ -102,6 +102,7 @@ classDiagram
       - `QuoteConsistencyError(DomainValidationError)`
       - `UnsupportedContractError(DomainValidationError, PayoffCalculationError)`
     - `PayoffCalculationError(DomainError)`
+    - `PricingCalculationError(DomainError)`: Raised when theoretical pricing encounters numerical overflow or domain failure.
   - `ConfigurationError(OptionsLabError)`
 
 ---
@@ -205,3 +206,36 @@ Frozen dataclass exposing the exact `Fraction` cash-flow decomposition derived f
 ### 5.5 `CriticalPricePoint` & `PriceGrid` (`core/models/price_grid.py`)
 - `CriticalPricePoint`: Immutable metadata for a critical coordinate inside a `PriceGrid` (`price >= 0`, `is_strike`, `is_break_even`, `is_zero_bound`, `is_exact`). Enforces at least one classification flag and `price == 0` when `is_zero_bound=True`.
 - `PriceGrid`: Immutable underlying-price scenario container (`mode: GridGenerationMode`, `min_price`, `max_price`, `base_point_count`, `prices: tuple[Decimal, ...]`, `critical_points: tuple[CriticalPricePoint, ...]`) enforcing strict ascending ordering, zero duplicates, endpoint equality, equal-bounds single-point rules, `MAX_BASE_GRID_POINTS = 10_000` / `MAX_TOTAL_GRID_POINTS = 10_500`, and critical-point membership in `prices`.
+
+---
+
+## 6. Phase 4 Black-Scholes-Merton Pricing Models (`core/models/pricing.py`)
+
+### 6.1 `BsmInputs`
+Immutable input bundle for European non-dividend-paying BSM pricing:
+- `option_type: OptionType` (`CALL` or `PUT`)
+- `spot_price: Decimal` ($> 0$), `strike_price: Decimal` ($> 0$)
+- `time_to_expiration: Decimal` ($\ge 0$), `risk_free_rate: Decimal` (finite, positive/zero/negative), `volatility: Decimal` ($\ge 0$).
+
+### 6.2 `BsmD1D2`
+Immutable standard normal exponent and CDF decomposition when $T > 0$ and $\sigma > 0$ (rejected via `DomainValidationError` by `calculate_d1_d2` at $T = 0$ or $\sigma = 0$):
+- `d1: Decimal`, `d2: Decimal` (`d2 <= d1`)
+- `n_d1`, `n_d2`, `n_neg_d1`, `n_neg_d2` (all constrained to $[0, 1]$).
+
+### 6.3 `BsmPricingResult`
+Complete per-unit BSM valuation snapshot:
+- Echoed inputs (`option_type`, `spot_price`, `strike_price`, `time_to_expiration`, `risk_free_rate`, `volatility`) plus `theoretical_price` ($\ge 0$), `intrinsic_value` ($\ge 0$), signed `time_value` (finite `Decimal`, may be negative), `discount_factor` ($> 0$), `discounted_strike` ($> 0$), and optional `d1`/`d2` (`Decimal | None`).
+- **Zero-Volatility Limit ($\sigma = 0, T > 0$)**: Does not run the positive-volatility log-normal BSM probability formula; instead prices via the deterministic discounted-forward payoff ($\max(S - K e^{-rT}, 0)$ for calls and $\max(K e^{-rT} - S, 0)$ for puts) with `discount_factor = exp(-rT)`, `discounted_strike = K * exp(-rT)`, `d1 = None`, `d2 = None`, and potentially non-zero signed `time_value`.
+- **Cross-Field Invariants**:
+  1. **At Expiration ($T = 0$)**: `d1` and `d2` must both be `None`, `discount_factor == 1`, `discounted_strike == strike_price`, `theoretical_price == intrinsic_value`, and `time_value == 0`.
+  2. **Zero Volatility ($\sigma = 0, T > 0$)**: `d1` and `d2` must both be `None` (no positive-volatility `d1`/`d2` ratio exists when $\sigma = 0$), `discounted_strike` is consistent with `strike_price * discount_factor`, and `theoretical_price` is consistent with the deterministic discounted-forward payoff ($\max(S - K_{\text{disc}}, 0)$ for calls, $\max(K_{\text{disc}} - S, 0)$ for puts) within the analytical 50-to-28-digit `ROUND_HALF_EVEN` half-ULP bounds in `_invariant_validation_context`.
+  3. **Positive Time & Volatility ($T > 0, \sigma > 0$)**: `d1` and `d2` must both be populated (`not None`), enforcing `d2 <= d1`.
+  4. **Time-Value Rounding Consistency**: `|(theoretical_price - intrinsic_value) - time_value|` is bounded in `_invariant_validation_context` by the analytical 50-to-28-digit `ROUND_HALF_EVEN` half-ULP sum across `theoretical_price`, `intrinsic_value`, and `time_value`.
+
+### 6.4 `PutCallParityResult`
+Diagnostic report checking $C - P = S - K e^{-rT}$:
+- Stores `call_price` ($\ge 0$), `put_price` ($\ge 0$), `spot_price` ($> 0$), `strike_price` ($> 0$), `time_to_expiration` ($\ge 0$), `risk_free_rate` (finite), `discount_factor` ($> 0$), `discounted_strike` ($> 0$), `call_minus_put`, `forward_intrinsic_parity`, `residual`, `absolute_residual` ($\ge 0$), `tolerance` ($\ge 0$), and `is_satisfied: bool`.
+- **Cross-Field Invariants**:
+  1. `|(call_minus_put - forward_intrinsic_parity) - residual|` is bounded in `_invariant_validation_context` by the analytical 50-to-28-digit `ROUND_HALF_EVEN` half-ULP sum across `call_minus_put`, `forward_intrinsic_parity`, and `residual`.
+  2. `absolute_residual == abs(residual)` (`residual.copy_abs()`).
+  3. `is_satisfied == (absolute_residual <= tolerance)`.

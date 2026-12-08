@@ -16,8 +16,11 @@ flowchart TD
     end
 
     subgraph Domain["Core Domain Layer (core/)"]
+        GRID["core/price_grid.py (Strategy Price Grid & Series Engine)"]
+        STRAT["core/strategy_payoff.py (Multi-Leg Strategy Payoff Engine)"]
+        PRICE["core/pricing.py (Black-Scholes-Merton Pricing Engine)"]
         PAY["core/payoff.py (Core Options Payoff Engine)"]
-        MOD["core/models/* (Pydantic v2 Domain & Payoff Entities)"]
+        MOD["core/models/* (Pydantic v2 Domain, Strategy, Grid & Pricing Models)"]
         VAL["core/validators.py (Deterministic Validators)"]
         ENUM["core/enums.py (Domain Enumerations)"]
         EXC["core/exceptions.py (Exception Hierarchy)"]
@@ -31,6 +34,22 @@ flowchart TD
     CFG --> VAL
     LOG --> ENUM
     LOG --> EXC
+    GRID --> STRAT
+    GRID --> PAY
+    GRID --> MOD
+    GRID --> VAL
+    GRID --> ENUM
+    GRID --> EXC
+    STRAT --> PAY
+    STRAT --> MOD
+    STRAT --> VAL
+    STRAT --> ENUM
+    STRAT --> EXC
+    PRICE --> PAY
+    PRICE --> MOD
+    PRICE --> VAL
+    PRICE --> ENUM
+    PRICE --> EXC
     PAY --> MOD
     PAY --> VAL
     PAY --> ENUM
@@ -38,6 +57,7 @@ flowchart TD
     MOD --> VAL
     MOD --> ENUM
     MOD --> EXC
+    VAL --> EXC
 ```
 
 ---
@@ -45,11 +65,11 @@ flowchart TD
 ## 2. Layered Responsibilities
 
 ### A. Domain Layer (`core/`)
-- **Responsibility**: Defines the canonical financial vocabulary, data contracts, unit semantics, structural invariants, and pure deterministic quantitative payoff calculations of OptionsLab.
+- **Responsibility**: Defines the canonical financial vocabulary, data contracts, unit semantics, structural invariants, and pure deterministic quantitative payoff, strategy, grid, and theoretical pricing engines of OptionsLab.
 - **Modules**:
-  - `core/enums.py`: Domain enumerations (`AssetCategory`, `OptionType`, `ExerciseStyle`, `SettlementType`, `PositionDirection`, `Moneyness`, `BoundStatus`, `BreakEvenStatus`, `DataQualityStatus`, `CalculationType`, `CalculationStatus`, `Environment`, `LogLevel`).
-  - `core/exceptions.py`: Typed exception hierarchy rooted at `OptionsLabError` and `DomainError` (`DomainValidationError`, `CurrencyMismatchError`, `StrategyConsistencyError`, `QuoteConsistencyError`, `PayoffCalculationError`, `UnsupportedContractError`, `ConfigurationError`).
-  - `core/validators.py`: Deterministic validation primitives for identifiers, trading symbols, ISO 4217 currency codes, strict `Decimal` coercion (rejecting binary `float`), immutable `MappingProxyType` metadata wrapping, calendar `date` enforcement, and UTC timestamp normalization.
+  - `core/enums.py`: Domain enumerations (`AssetCategory`, `OptionType`, `ExerciseStyle`, `SettlementType`, `PositionDirection`, `Moneyness`, `BoundStatus`, `BreakEvenStatus`, `BreakEvenStructureKind`, `StrategyBreakEvenStatus`, `GridGenerationMode`, `DataQualityStatus`, `CalculationType`, `CalculationStatus`, `Environment`, `LogLevel`).
+  - `core/exceptions.py`: Typed exception hierarchy rooted at `OptionsLabError` and `DomainError` (`DomainValidationError`, `CurrencyMismatchError`, `StrategyConsistencyError`, `QuoteConsistencyError`, `PayoffCalculationError`, `UnsupportedContractError`, `PricingCalculationError`, `ConfigurationError`).
+  - `core/validators.py`: Deterministic validation primitives for identifiers, trading symbols, ISO 4217 currency codes, strict `Decimal` coercion (rejecting binary `float`), immutable `MappingProxyType` metadata wrapping, calendar `date` enforcement, UTC timestamp normalization, and `calculation_decimal_context()`.
   - `core/models/asset.py`: `UnderlyingAsset` entity.
   - `core/models/option.py`: `OptionContract` entity.
   - `core/models/position.py`: `OptionPosition` entity with unit/contract/total gross premium and signed cash-flow properties.
@@ -57,7 +77,13 @@ flowchart TD
   - `core/models/market.py`: `MarketQuote` entity with non-fabricated optional price handling, price/size consistency rules, and `mid_price` / `spread` properties.
   - `core/models/result.py`: `CalculationResult` envelope and strongly typed metadata/payload structures.
   - `core/models/payoff.py`: `PayoffPoint`, `BreakEvenResult`, `PayoffBound`, and `PositionPayoffReport` value objects.
+  - `core/models/strategy_payoff.py`: `LegPayoffPoint`, `StrategyPayoffPoint`, `StrategyBreakEvenSegment`, `StrategyBreakEvenResult`, and `StrategyPayoffReport` value objects.
+  - `core/models/price_grid.py`: `CriticalPricePoint` and `PriceGrid` container with grid resource limits (`MIN_GRID_POINTS`, `MAX_BASE_GRID_POINTS`, `MAX_TOTAL_GRID_POINTS`).
+  - `core/models/pricing.py`: Immutable BSM domain models (`BsmInputs`, `BsmD1D2`, `BsmPricingResult`, `PutCallParityResult`).
   - `core/payoff.py`: Core Options Payoff Engine for individual European-style options (`calculate_intrinsic_value_per_unit`, `classify_expiry_moneyness`, `calculate_contract_expiry_payoff`, `calculate_position_payoff_at_price`, `generate_price_grid`, `calculate_payoff_series`, `calculate_payoff_range`, `calculate_break_even`, `calculate_max_profit`, `calculate_max_loss`, `analyze_position_payoff`).
+  - `core/strategy_payoff.py`: Multi-Leg Strategy Payoff Engine (`ExactPublicBreakEvenCoordinate`, `ExactStrategyCashFlows`, `validate_strategy_for_expiry_payoff`, `calculate_exact_strategy_cash_flows`, `calculate_exact_strategy_pnl_at_price`, `calculate_exact_strategy_break_even_coordinates`, `calculate_strategy_expiry_payoff`, `calculate_strategy_payoff_at_price`, `calculate_strategy_break_even`, `calculate_strategy_max_profit`, `calculate_strategy_max_loss`, `analyze_strategy_payoff`).
+  - `core/price_grid.py`: Deterministic Strategy Price Grid & Payoff Series Engine (`generate_uniform_price_grid`, `validate_explicit_price_sequence`, `compute_automatic_price_bounds`, `build_strategy_price_grid`, `calculate_strategy_payoff_series`, `calculate_strategy_payoff_range`).
+  - `core/pricing.py`: Pure-`Decimal` Black-Scholes-Merton theoretical pricing engine (`standard_normal_cdf`, `calculate_discount_factor`, `calculate_d1_d2`, `calculate_bsm_price`, `calculate_bsm_call_price`, `calculate_bsm_put_price`, `calculate_bsm_contract_price`, `validate_put_call_parity`).
 
 ### B. Configuration & Infrastructure Layer (`config/`)
 - **Responsibility**: Manages environment variable loading, settings validation, secret isolation, and structured logging across the application.

@@ -1,13 +1,13 @@
 # OptionsLab — Financial Assumptions & Quantitative Conventions
 
-This document defines the canonical financial precision rules, unit semantics, cash-flow sign conventions, expiry payoff formulas, temporal conventions, and scope boundaries enforced by OptionsLab through Phase 2.
+This document defines the canonical financial precision rules, unit semantics, cash-flow sign conventions, expiry payoff formulas, strategy/grid conventions, Black-Scholes-Merton theoretical pricing rules, temporal conventions, and scope boundaries enforced by OptionsLab through Phase 4.
 
 ---
 
 ## 1. Monetary Precision & Numerical Computation Boundary
 
 ### A. Domain Monetary Values (`Decimal`)
-- All monetary quantities, prices, strikes, premiums, transaction costs, contract quantities, multipliers, expiry payoffs, and net P&L outputs in `core/` are stored and computed as exact `decimal.Decimal` objects.
+- All monetary quantities, prices, strikes, premiums, transaction costs, contract quantities, multipliers, expiry payoffs, and public net P&L outputs in `core/` use `decimal.Decimal` as their domain representation. Where exact analytical strategy calculations require rational arithmetic, Phase 3 converts validated Decimal inputs to `fractions.Fraction` internally; the corresponding public summary values are converted back to Decimal under the documented precision policy.
 - **Binary Floating-Point Rejection**: Domain validators explicitly reject raw Python `float` inputs (e.g., `150.5`) and `bool` values on `Decimal` fields. Callers must pass `Decimal("150.50")`, `int`, or an exact numeric string `"150.50"`.
 - **Negative-Zero Normalization**: Zero inputs and computed zero payoffs/P&Ls with a negative sign bit (e.g., `Decimal("-0.00")`) are normalized via `copy_abs()` to unsigned zero (`Decimal("0.00")`) while preserving decimal scale.
 - **Non-Finite Rejection**: `NaN`, `+Infinity`, and `-Infinity` are rejected across all domain numeric fields.
@@ -157,12 +157,25 @@ For each leg $i \in \{0, \dots, n - 1\}$ with direction sign $d_i \in \{+1, -1\}
 - **Explicit Sequences**: Preserves exact caller `Decimal` values under a strict-ascending, duplicate-free contract without silent sorting or filtering.
 - **Exactness Provenance & Collision Protection**: Break-even coordinates merged into `PriceGrid` use Step 2's shared public-Decimal resolver and preserve `is_exact = (Fraction(public_decimal) == exact_rational)` via `CriticalPricePoint`. Any distinct exact rational break-even coordinates, bounded interval endpoints, or distinct critical coordinates that collapse into one 28-digit `Decimal` raise `PayoffCalculationError` rather than silently merging; genuinely equal exact rational coordinates merge cleanly.
 
+### D. Black-Scholes-Merton Theoretical Pricing Engine (Phase 4)
+- **Scope & Style**: Non-dividend-paying ($q = 0$) Black-Scholes-Merton (BSM) European call and put option pricing with continuously compounded risk-free rate $r$ (positive, zero, or negative) and positive spot/strike ($S > 0, K > 0$). Contract integration strictly enforces `ExerciseStyle.EUROPEAN`.
+- **Standard Normal CDF ($N(x)$)**: Evaluated directly in pure `Decimal` using an isolated 50-digit working precision context (`Emin = -999,999`, `Emax = 999,999`, working subnormal floor `Etiny = -1,000,048`): positive-term Taylor series for $\operatorname{erf}(x/\sqrt{2})$ when $|x/\sqrt{2}| < 6$ and modified Lentz continued fraction for $\operatorname{erfc}(|x/\sqrt{2}|)$ when $|x/\sqrt{2}| \ge 6$ (with Machin-derived $\pi$ cached in module scope), rounded once to `CALCULATION_DECIMAL_PRECISION = 28` (`ROUND_HALF_EVEN`, public subnormal floor `Etiny = -1,000,026`). Inputs with $|x| > 2200$ short-circuit prior to division by $\sqrt{2}$ and squaring $u^2$ (returning `1` for $x > 0$ and `0.00` for $x < 0$) without raising `Overflow`, while every representable negative-tail probability down to the public subnormal threshold ($|x| \approx 2145.991$, including normal values through $|x| \approx 2145.96$ and subnormal values through `1E-1000026`) is preserved. No `float`, `math`, `scipy`, or `numpy` calls occur in production pricing calculations.
+- **Pinned Internal, Public, and Invariant `Decimal` Contexts & Trap Policy (Caller-Independent)**: All Phase 4 calculations and model invariant validators construct fresh isolated `Decimal` contexts (`ROUND_HALF_EVEN`, `Emin = -999,999`, `Emax = 999,999`) with explicit trap maps rather than inheriting caller context defaults:
+  - Internal BSM arithmetic (`_working_decimal_context()`, `prec = 50`), constant initialization (`_normal_constants_55()`, `prec = 65` / `55`), and public rounding (`_public_decimal_context()`, `prec = 28`) explicitly trap `[InvalidOperation, DivisionByZero, Overflow]` and disable `[Inexact, Rounded, Underflow, Subnormal, Clamped, FloatOperation]`. Genuine overflow/domain errors (including overflow of `rate * time_to_exp` inside `_discount_factor_working()`) are translated to `PricingCalculationError`, preserving the distinction for $T > 0$ between discount-factor overflow ($r < 0$) and underflow to zero ($r > 0$).
+  - Model invariant validation (`_invariant_validation_context()`, `prec >= 128`) explicitly traps `[InvalidOperation, DivisionByZero]` and disables `Overflow` plus rounding/underflow/precision traps so extreme manual inputs convert arithmetic overflow cleanly into `DomainValidationError` rather than leaking raw `decimal.Overflow`. Public Phase 4 outputs and validation behavior remain identical regardless of caller `prec`, `Emin`, `Emax`, rounding mode, or trap settings.
+- **Independent 50-to-28 Rounding Consistency Bounds**: Because public `Decimal` fields on `BsmPricingResult` and `PutCallParityResult` are computed in 50-digit arithmetic and rounded independently to 28 significant digits (`ROUND_HALF_EVEN`), cancellation can make `time_value` differ slightly from `theoretical_price - intrinsic_value` (or `residual` differ slightly from `call_minus_put - forward_intrinsic_parity`) by at most the sum of the analytical `ROUND_HALF_EVEN` half-ULP bounds across the participating fields. Model validators enforce those exact ULP-derived bounds rather than exact equality or arbitrary tolerances.
+- **Boundary Limits**:
+  - **At Expiration ($T = 0$)**: Discount factor $e^{-rT} = 1$, $d_1 = d_2 = \text{None}$, theoretical price equals immediate intrinsic value ($\max(S - K, 0)$ for calls, $\max(K - S, 0)$ for puts), and `time_value = 0`.
+  - **Zero Volatility ($\sigma = 0, T > 0$)**: Deterministic discounted forward payoff: $\max(S - K e^{-rT}, 0)$ for calls and $\max(K e^{-rT} - S, 0)$ for puts, with $d_1 = d_2 = \text{None}$. `calculate_d1_d2` explicitly rejects $T = 0$ or $\sigma = 0$ because $\sigma \sqrt{T} = 0$.
+- **Signed Time Value**: `time_value = theoretical_price - intrinsic_value` is stored signed without clamping at zero; deep-in-the-money European puts with $r > 0$ (and deep-ITM calls with $r < 0$) carry negative theoretical time value because early exercise is prohibited.
+- **Put-Call Parity**: Validated via $C - P = S - K e^{-rT}$ with configurable non-negative `tolerance` (default `Decimal("1e-12")`).
+
 ---
 
 ## 5. Explicitly Deferred Functionality
 
 The following capabilities remain deferred to subsequent authorized phases:
-- Pre-expiry theoretical pricing (Black-Scholes-Merton, binomial trees, Monte Carlo).
+- Alternative pre-expiry pricing models (dividend-adjusted BSM, binomial trees, Monte Carlo).
 - Analytical and numerical option Greeks ($\Delta, \Gamma, \mathcal{V}, \Theta, \rho$).
 - Implied volatility solvers, historical volatility estimators, and volatility surface modeling.
 - External market data ingestion, database persistence, portfolio VaR/Expected Shortfall, and Streamlit payoff charts.

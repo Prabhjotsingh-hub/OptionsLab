@@ -40,5 +40,9 @@ class UnsupportedContractError(DomainValidationError, PayoffCalculationError):
     """Raised when an option contract uses an unsupported feature (e.g., non-European exercise)."""
 
 
+class PricingCalculationError(DomainError):
+    """Raised when theoretical pricing encounters numerical overflow or domain failure."""
+
+
 class ConfigurationError(OptionsLabError):
     """Raised when application settings or environment configuration are invalid."""

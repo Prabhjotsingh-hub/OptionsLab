@@ -19,6 +19,12 @@ from core.models.price_grid import (
     CriticalPricePoint,
     PriceGrid,
 )
+from core.models.pricing import (
+    BsmD1D2,
+    BsmInputs,
+    BsmPricingResult,
+    PutCallParityResult,
+)
 from core.models.result import (
     CalculationAssumptions,
     CalculationErrorDetail,
@@ -42,6 +48,9 @@ __all__ = [
     "MAX_TOTAL_GRID_POINTS",
     "MIN_GRID_POINTS",
     "BreakEvenResult",
+    "BsmD1D2",
+    "BsmInputs",
+    "BsmPricingResult",
     "CalculationAssumptions",
     "CalculationErrorDetail",
     "CalculationInputReference",
@@ -58,6 +67,7 @@ __all__ = [
     "PayoffPoint",
     "PositionPayoffReport",
     "PriceGrid",
+    "PutCallParityResult",
     "Strategy",
     "StrategyBreakEvenResult",
     "StrategyBreakEvenSegment",
