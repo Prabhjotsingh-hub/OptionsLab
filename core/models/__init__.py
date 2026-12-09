@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from core.models.asset import UnderlyingAsset
+from core.models.greeks import BsmGreeksResult, PositionGreeksResult
 from core.models.market import MarketQuote
 from core.models.option import OptionContract
 from core.models.payoff import (
@@ -49,6 +50,7 @@ __all__ = [
     "MIN_GRID_POINTS",
     "BreakEvenResult",
     "BsmD1D2",
+    "BsmGreeksResult",
     "BsmInputs",
     "BsmPricingResult",
     "CalculationAssumptions",
@@ -65,6 +67,7 @@ __all__ = [
     "OptionPosition",
     "PayoffBound",
     "PayoffPoint",
+    "PositionGreeksResult",
     "PositionPayoffReport",
     "PriceGrid",
     "PutCallParityResult",

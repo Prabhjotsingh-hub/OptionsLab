@@ -239,3 +239,28 @@ Diagnostic report checking $C - P = S - K e^{-rT}$:
   1. `|(call_minus_put - forward_intrinsic_parity) - residual|` is bounded in `_invariant_validation_context` by the analytical 50-to-28-digit `ROUND_HALF_EVEN` half-ULP sum across `call_minus_put`, `forward_intrinsic_parity`, and `residual`.
   2. `absolute_residual == abs(residual)` (`residual.copy_abs()`).
   3. `is_satisfied == (absolute_residual <= tolerance)`.
+
+---
+
+## 7. Phase 5.1 Analytical Greeks Domain Models (`core/models/greeks.py`)
+
+### 7.1 `BsmGreeksResult`
+Immutable per-unit analytical BSM Greeks snapshot on the strictly interior domain ($S > 0, K > 0, T > 0, \sigma > 0$, finite $r$):
+- Echoed inputs (`option_type`, `spot_price`, `strike_price`, `time_to_expiration`, `risk_free_rate`, `volatility`) plus `delta`, `gamma` ($\ge 0$), signed `theta` (per `1.00` year), `vega` ($\ge 0$, per `1.00` $\sigma$), signed `rho` (per `1.00` $r$), `d1`, and `d2`.
+- Read-only scaled convenience properties (`BsmGreeksResult` and `PositionGreeksResult`), evaluated inside a pinned 28-digit `ROUND_HALF_EVEN` context with public exponent range `Emin = -999,999`, `Emax = 999,999` (subnormal quantization floor `Etiny = -1,000,026`, normalizing exact zero and subnormal-underflowing zero to unsigned `Decimal("0.00")`):
+  - `theta_per_calendar_day`: `theta / 365` (ACT/365 calendar-day scaling convention).
+  - `vega_per_one_pct`: `vega / 100` (per `+1` percentage-point volatility move).
+  - `rho_per_one_pct`: `rho / 100` (per `+1` percentage-point interest-rate move).
+  - Accessing any of these convenience properties traps `Overflow` and `InvalidOperation` and raises `PricingCalculationError` if the scaled value exceeds the supported public Decimal exponent range.
+- **Cross-Field Invariants** (verified in bounded wide-exponent `_invariant_validation_context`, `Emin = MIN_EMIN`, `Emax = MAX_EMAX`, `prec` in `[170, 1,050]` for validated `Decimal` inputs with at most `MAX_GREEKS_DECIMAL_SIGNIFICAND_DIGITS = 1,000` significand digits; inputs exceeding `1,000` digits are rejected deterministically with `DomainValidationError` rather than truncated; finite-result checks forbid `Infinity <= Infinity`):
+  1. For `OptionType.CALL`: `0 <= delta <= 1` and `rho >= 0`. For `OptionType.PUT`: `-1 <= delta <= 0` and `rho <= 0`.
+  2. `d2 <= d1`, and `|(d1 - d2) - volatility * sqrt(time_to_expiration)|` is within exact input-vs-output rounding bounds.
+  3. **Gamma–Vega Identity**: `|((gamma * spot_price * volatility * time_to_expiration) * spot_price) - vega|` is bounded by the analytical 50/100-to-28-digit half-ULP propagation bound.
+
+### 7.2 `PositionGreeksResult`
+Immutable single-position Greeks model scaled linearly from a validated `OptionPosition` and `unit_greeks: BsmGreeksResult`:
+- Stores `position_id`, `contract_id`, `option_type`, `direction`, `quantity` ($> 0$), `multiplier` ($> 0$), `currency`, `signed_exposure_units`, `unit_greeks`, and signed position-level `delta`, `gamma`, `theta`, `vega`, `rho` plus scaled convenience properties (`theta_per_calendar_day` under ACT/365, `vega_per_one_pct`, `rho_per_one_pct`, sharing the same 28-digit `Emin = -999,999` / `Emax = 999,999` public range and `PricingCalculationError` overflow behavior).
+- **Cross-Field Invariants**:
+  1. `option_type == unit_greeks.option_type`.
+  2. `signed_exposure_units` enforces `LONG > 0` and `SHORT < 0` strictly (independent of all rounding tolerances; zero exposure is never valid) and equals `direction_sign * quantity * multiplier` within rounding bounds (multiplier applied once; `entry_premium` and `transaction_cost` excluded).
+  3. Each position Greek (`delta`, `gamma`, `theta`, `vega`, `rho`) matches `(direction_sign * quantity * multiplier) * unit_greeks.<greek>` within analytical multiplicative half-ULP bounds.

@@ -20,7 +20,7 @@ flowchart TD
         STRAT["core/strategy_payoff.py (Multi-Leg Strategy Payoff Engine)"]
         PRICE["core/pricing.py (Black-Scholes-Merton Pricing Engine)"]
         PAY["core/payoff.py (Core Options Payoff Engine)"]
-        MOD["core/models/* (Pydantic v2 Domain, Strategy, Grid & Pricing Models)"]
+        MOD["core/models/* (Pydantic v2 Domain, Strategy, Grid, Pricing & Greeks Models)"]
         VAL["core/validators.py (Deterministic Validators)"]
         ENUM["core/enums.py (Domain Enumerations)"]
         EXC["core/exceptions.py (Exception Hierarchy)"]
@@ -80,6 +80,7 @@ flowchart TD
   - `core/models/strategy_payoff.py`: `LegPayoffPoint`, `StrategyPayoffPoint`, `StrategyBreakEvenSegment`, `StrategyBreakEvenResult`, and `StrategyPayoffReport` value objects.
   - `core/models/price_grid.py`: `CriticalPricePoint` and `PriceGrid` container with grid resource limits (`MIN_GRID_POINTS`, `MAX_BASE_GRID_POINTS`, `MAX_TOTAL_GRID_POINTS`).
   - `core/models/pricing.py`: Immutable BSM domain models (`BsmInputs`, `BsmD1D2`, `BsmPricingResult`, `PutCallParityResult`).
+  - `core/models/greeks.py`: Immutable BSM per-unit and position-level analytical Greeks models (`BsmGreeksResult`, `PositionGreeksResult`) with signed exposure invariants and scaled read-only properties (Phase 5.1).
   - `core/payoff.py`: Core Options Payoff Engine for individual European-style options (`calculate_intrinsic_value_per_unit`, `classify_expiry_moneyness`, `calculate_contract_expiry_payoff`, `calculate_position_payoff_at_price`, `generate_price_grid`, `calculate_payoff_series`, `calculate_payoff_range`, `calculate_break_even`, `calculate_max_profit`, `calculate_max_loss`, `analyze_position_payoff`).
   - `core/strategy_payoff.py`: Multi-Leg Strategy Payoff Engine (`ExactPublicBreakEvenCoordinate`, `ExactStrategyCashFlows`, `validate_strategy_for_expiry_payoff`, `calculate_exact_strategy_cash_flows`, `calculate_exact_strategy_pnl_at_price`, `calculate_exact_strategy_break_even_coordinates`, `calculate_strategy_expiry_payoff`, `calculate_strategy_payoff_at_price`, `calculate_strategy_break_even`, `calculate_strategy_max_profit`, `calculate_strategy_max_loss`, `analyze_strategy_payoff`).
   - `core/price_grid.py`: Deterministic Strategy Price Grid & Payoff Series Engine (`generate_uniform_price_grid`, `validate_explicit_price_sequence`, `compute_automatic_price_bounds`, `build_strategy_price_grid`, `calculate_strategy_payoff_series`, `calculate_strategy_payoff_range`).
