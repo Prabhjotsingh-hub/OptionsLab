@@ -1,6 +1,6 @@
 # OptionsLab — Financial Assumptions & Quantitative Conventions
 
-This document defines the canonical financial precision rules, unit semantics, cash-flow sign conventions, expiry payoff formulas, strategy/grid conventions, Black-Scholes-Merton theoretical pricing and Greeks contracts, temporal conventions, and scope boundaries enforced by OptionsLab through Phase 5.1.
+This document defines the canonical financial precision rules, unit semantics, cash-flow sign conventions, expiry payoff formulas, strategy/grid conventions, Black-Scholes-Merton theoretical pricing and Greeks contracts, temporal conventions, and scope boundaries enforced by OptionsLab through Phase 5.2.
 
 ---
 
@@ -170,23 +170,24 @@ For each leg $i \in \{0, \dots, n - 1\}$ with direction sign $d_i \in \{+1, -1\}
 - **Signed Time Value**: `time_value = theoretical_price - intrinsic_value` is stored signed without clamping at zero; deep-in-the-money European puts with $r > 0$ (and deep-ITM calls with $r < 0$) carry negative theoretical time value because early exercise is prohibited.
 - **Put-Call Parity**: Validated via $C - P = S - K e^{-rT}$ with configurable non-negative `tolerance` (default `Decimal("1e-12")`).
 
-### E. Analytical Greeks Domain Contracts (Phase 5.1)
-- **Strictly Interior Domain**: Analytical Greek models (`BsmGreeksResult`, `PositionGreeksResult`) require $S > 0, K > 0, T > 0, \sigma > 0$, and finite $r$ because $\Delta, \Gamma, \Theta, \mathcal{V}, \rho$ have non-differentiable kinks or Dirac singularities at $T = 0$ and $\sigma = 0$.
+### E. Analytical Greeks Engine & Domain Contracts (Phase 5)
+- **Strictly Interior Domain**: Analytical Greek APIs and models (`core/greeks.py`, `BsmGreeksResult`, `PositionGreeksResult`) require $S > 0, K > 0, T > 0, \sigma > 0$, and finite $r$ because $\Delta, \Gamma, \Theta, \mathcal{V}, \rho$ have non-differentiable kinks or Dirac singularities at $T = 0$ and $\sigma = 0$.
+- **Numerical Evaluation & Scaled Arithmetic**: Analytical Greeks (`standard_normal_pdf`, `calculate_bsm_greeks`, `calculate_delta`, `calculate_gamma`, `calculate_theta`, `calculate_vega`, `calculate_rho`, `calculate_bsm_contract_greeks`, `calculate_position_greeks`) execute purely in `Decimal` using arbitrary-exponent scaled interval arithmetic (`_SVal`) with adaptive precision (`200` to `2,200` digits) and strict 28-digit `ROUND_HALF_EVEN` midpoint resolution, preventing premature intermediate underflow/overflow on extreme tails (`exp(-d_1^2/2)` and `exp(-rT)`) and avoiding intermediate $\sigma^2$ overflow.
 - **Unscaled Canonical Stored Units & Scaled Convenience Views**:
-  - `delta`: dimensionless option value change per `+1.00` underlying move (`[0, 1]` for long calls, `[-1, 0]` for long puts).
-  - `gamma`: curvature per squared underlying-price unit ($\ge 0$ per unit).
+  - `delta`: dimensionless option value change per `+1.00` underlying move (`N(d1)` in `[0, 1]` for long calls, `-N(-d1)` in `[-1, 0]` for long puts).
+  - `gamma`: curvature per squared underlying-price unit ($\ge 0$ per unit, option-type invariant).
   - `theta`: signed calendar-time decay $-\partial V / \partial T$ in `currency` per `1.00` year (`theta_per_calendar_day` divides by `365`, ACT/365).
-  - `vega`: sensitivity per `1.00` decimal volatility change ($\ge 0$ per unit; `vega_per_one_pct` divides by `100`).
-  - `rho`: sensitivity per `1.00` decimal continuously compounded rate change (`rho_per_one_pct` divides by `100`).
-- **Linear Position Scaling**: `PositionGreeksResult` scales per-unit Greeks linearly by `signed_exposure_units = direction_sign * quantity * multiplier` (`+1` for `LONG`, `-1` for `SHORT`), applying `multiplier` once and excluding `entry_premium` and `transaction_cost`.
-- **Invariant Validation Context & Resource Boundary**: Cross-field invariants (`d1 - d2`, Gamma–Vega, exposure scaling) use wide-exponent `_invariant_validation_context` (`MIN_EMIN..MAX_EMAX`, `Overflow` untrapped + explicit `.is_finite()` checks) with separate input working bounds (`_input_working_bound`) and 28-digit public output bounds (`_output_rounding_bound`). To bound resource usage without truncating caller inputs, all `Decimal` fields on `BsmGreeksResult` and `PositionGreeksResult` enforce `MAX_GREEKS_DECIMAL_SIGNIFICAND_DIGITS = 1,000` digits (`DomainValidationError` on larger significands), bounding `_invariant_precision()` to `[170, 1,050]` and keeping `_safe_upper_add()` (`_MAX_SAFE_ADD_PRECISION = 10,000`) within its exact proof regime. Note that PDE/parity identities involving $N(d_1), N(d_2), \phi(d_1)$ depend on the Phase 5.2 calculation engine and are verified at the service/test layer in Phase 5.2.
+  - `vega`: sensitivity per `1.00` decimal volatility change ($\ge 0$ per unit, option-type invariant; `vega_per_one_pct` divides by `100`).
+  - `rho`: sensitivity per `1.00` decimal continuously compounded rate change (`rho_per_one_pct` divides by `100`; call uses $N(d_2)$, put uses $-N(-d_2)$).
+- **Linear Position Scaling**: `PositionGreeksResult` scales working-precision per-unit Greeks linearly by `signed_exposure_units = direction_sign * quantity * multiplier` (`+1` for `LONG`, `-1` for `SHORT`) before single public 28-digit rounding, applying `multiplier` once and excluding `entry_premium` and `transaction_cost`.
+- **Invariant Validation Context & Resource Boundary**: Cross-field invariants (`d1 - d2`, Gamma–Vega, exposure scaling) use wide-exponent `_invariant_validation_context` (`MIN_EMIN..MAX_EMAX`, `Overflow` untrapped + explicit `.is_finite()` checks) with separate input working bounds (`_input_working_bound`) and 28-digit public output bounds (`_output_rounding_bound`). To bound resource usage without truncating caller inputs, all `Decimal` fields on `BsmGreeksResult`, `PositionGreeksResult`, and public Greeks APIs enforce `MAX_GREEKS_DECIMAL_SIGNIFICAND_DIGITS = 1,000` digits (`DomainValidationError` on larger significands), bounding `_invariant_precision()` to `[170, 1,050]` and keeping `_safe_upper_add()` (`_MAX_SAFE_ADD_PRECISION = 10,000`) within its exact proof regime.
 
 ---
 
 ## 5. Explicitly Deferred Functionality
 
 The following capabilities remain deferred to subsequent authorized phases:
-- Analytical and numerical option Greeks calculation services (`core/greeks.py`, deferred to Phase 5.2).
+- Multi-leg strategy Greeks aggregation, volatility analytics, and implied volatility solvers.
 - Alternative pre-expiry pricing models (dividend-adjusted BSM, binomial trees, Monte Carlo).
 - Implied volatility solvers, historical volatility estimators, and volatility surface modeling.
 - External market data ingestion, database persistence, portfolio VaR/Expected Shortfall, and Streamlit payoff charts.

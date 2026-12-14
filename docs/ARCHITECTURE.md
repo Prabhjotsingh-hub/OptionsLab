@@ -19,6 +19,7 @@ flowchart TD
         GRID["core/price_grid.py (Strategy Price Grid & Series Engine)"]
         STRAT["core/strategy_payoff.py (Multi-Leg Strategy Payoff Engine)"]
         PRICE["core/pricing.py (Black-Scholes-Merton Pricing Engine)"]
+        GREEK["core/greeks.py (Analytical BSM Greeks Engine)"]
         PAY["core/payoff.py (Core Options Payoff Engine)"]
         MOD["core/models/* (Pydantic v2 Domain, Strategy, Grid, Pricing & Greeks Models)"]
         VAL["core/validators.py (Deterministic Validators)"]
@@ -50,6 +51,11 @@ flowchart TD
     PRICE --> VAL
     PRICE --> ENUM
     PRICE --> EXC
+    GREEK --> PAY
+    GREEK --> MOD
+    GREEK --> VAL
+    GREEK --> ENUM
+    GREEK --> EXC
     PAY --> MOD
     PAY --> VAL
     PAY --> ENUM
@@ -85,6 +91,7 @@ flowchart TD
   - `core/strategy_payoff.py`: Multi-Leg Strategy Payoff Engine (`ExactPublicBreakEvenCoordinate`, `ExactStrategyCashFlows`, `validate_strategy_for_expiry_payoff`, `calculate_exact_strategy_cash_flows`, `calculate_exact_strategy_pnl_at_price`, `calculate_exact_strategy_break_even_coordinates`, `calculate_strategy_expiry_payoff`, `calculate_strategy_payoff_at_price`, `calculate_strategy_break_even`, `calculate_strategy_max_profit`, `calculate_strategy_max_loss`, `analyze_strategy_payoff`).
   - `core/price_grid.py`: Deterministic Strategy Price Grid & Payoff Series Engine (`generate_uniform_price_grid`, `validate_explicit_price_sequence`, `compute_automatic_price_bounds`, `build_strategy_price_grid`, `calculate_strategy_payoff_series`, `calculate_strategy_payoff_range`).
   - `core/pricing.py`: Pure-`Decimal` Black-Scholes-Merton theoretical pricing engine (`standard_normal_cdf`, `calculate_discount_factor`, `calculate_d1_d2`, `calculate_bsm_price`, `calculate_bsm_call_price`, `calculate_bsm_put_price`, `calculate_bsm_contract_price`, `validate_put_call_parity`).
+  - `core/greeks.py`: Pure-`Decimal` analytical BSM Greeks engine (`standard_normal_pdf`, `calculate_bsm_greeks`, `calculate_delta`, `calculate_gamma`, `calculate_theta`, `calculate_vega`, `calculate_rho`, `calculate_bsm_contract_greeks`, `calculate_position_greeks`).
 
 ### B. Configuration & Infrastructure Layer (`config/`)
 - **Responsibility**: Manages environment variable loading, settings validation, secret isolation, and structured logging across the application.
