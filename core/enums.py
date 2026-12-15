@@ -102,6 +102,16 @@ class DataQualityStatus(StrEnum):
     SUSPECT = "SUSPECT"
 
 
+class QuotePriceSource(StrEnum):
+    """Price field or explicit source used to value an observed option quote."""
+
+    MID = "MID"
+    BID = "BID"
+    ASK = "ASK"
+    LAST = "LAST"
+    EXPLICIT = "EXPLICIT"
+
+
 class CalculationType(StrEnum):
     """Category of quantitative calculation performed by the analytics engine."""
 

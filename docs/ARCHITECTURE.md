@@ -20,8 +20,9 @@ flowchart TD
         STRAT["core/strategy_payoff.py (Multi-Leg Strategy Payoff Engine)"]
         PRICE["core/pricing.py (Black-Scholes-Merton Pricing Engine)"]
         GREEK["core/greeks.py (Analytical BSM Greeks Engine)"]
+        VOL["core/volatility.py (Historical & Implied Volatility Engine)"]
         PAY["core/payoff.py (Core Options Payoff Engine)"]
-        MOD["core/models/* (Pydantic v2 Domain, Strategy, Grid, Pricing & Greeks Models)"]
+        MOD["core/models/* (Pydantic v2 Domain, Strategy, Grid, Pricing, Greeks & Volatility Models)"]
         VAL["core/validators.py (Deterministic Validators)"]
         ENUM["core/enums.py (Domain Enumerations)"]
         EXC["core/exceptions.py (Exception Hierarchy)"]
@@ -56,6 +57,12 @@ flowchart TD
     GREEK --> VAL
     GREEK --> ENUM
     GREEK --> EXC
+    VOL --> PRICE
+    VOL --> GREEK
+    VOL --> MOD
+    VOL --> VAL
+    VOL --> ENUM
+    VOL --> EXC
     PAY --> MOD
     PAY --> VAL
     PAY --> ENUM
@@ -87,11 +94,13 @@ flowchart TD
   - `core/models/price_grid.py`: `CriticalPricePoint` and `PriceGrid` container with grid resource limits (`MIN_GRID_POINTS`, `MAX_BASE_GRID_POINTS`, `MAX_TOTAL_GRID_POINTS`).
   - `core/models/pricing.py`: Immutable BSM domain models (`BsmInputs`, `BsmD1D2`, `BsmPricingResult`, `PutCallParityResult`).
   - `core/models/greeks.py`: Immutable BSM per-unit and position-level analytical Greeks models (`BsmGreeksResult`, `PositionGreeksResult`) with signed exposure invariants and scaled read-only properties (Phase 5.1).
+  - `core/models/volatility.py`: Immutable Phase 6 volatility models (`PriceObservation`, `HistoricalVolatilityResult`, `RollingHistoricalVolatilityPoint`, `RollingHistoricalVolatilityResult`, `ImpliedVolatilityConfig`, `ImpliedVolatilityResult`, `OptionQuoteInput`, `VolatilitySmilePoint`, `VolatilitySmile`, `VolatilitySkewResult`, `VolatilitySurface`).
   - `core/payoff.py`: Core Options Payoff Engine for individual European-style options (`calculate_intrinsic_value_per_unit`, `classify_expiry_moneyness`, `calculate_contract_expiry_payoff`, `calculate_position_payoff_at_price`, `generate_price_grid`, `calculate_payoff_series`, `calculate_payoff_range`, `calculate_break_even`, `calculate_max_profit`, `calculate_max_loss`, `analyze_position_payoff`).
   - `core/strategy_payoff.py`: Multi-Leg Strategy Payoff Engine (`ExactPublicBreakEvenCoordinate`, `ExactStrategyCashFlows`, `validate_strategy_for_expiry_payoff`, `calculate_exact_strategy_cash_flows`, `calculate_exact_strategy_pnl_at_price`, `calculate_exact_strategy_break_even_coordinates`, `calculate_strategy_expiry_payoff`, `calculate_strategy_payoff_at_price`, `calculate_strategy_break_even`, `calculate_strategy_max_profit`, `calculate_strategy_max_loss`, `analyze_strategy_payoff`).
   - `core/price_grid.py`: Deterministic Strategy Price Grid & Payoff Series Engine (`generate_uniform_price_grid`, `validate_explicit_price_sequence`, `compute_automatic_price_bounds`, `build_strategy_price_grid`, `calculate_strategy_payoff_series`, `calculate_strategy_payoff_range`).
   - `core/pricing.py`: Pure-`Decimal` Black-Scholes-Merton theoretical pricing engine (`standard_normal_cdf`, `calculate_discount_factor`, `calculate_d1_d2`, `calculate_bsm_price`, `calculate_bsm_call_price`, `calculate_bsm_put_price`, `calculate_bsm_contract_price`, `validate_put_call_parity`).
   - `core/greeks.py`: Pure-`Decimal` analytical BSM Greeks engine (`standard_normal_pdf`, `calculate_bsm_greeks`, `calculate_delta`, `calculate_gamma`, `calculate_theta`, `calculate_vega`, `calculate_rho`, `calculate_bsm_contract_greeks`, `calculate_position_greeks`).
+  - `core/volatility.py`: Pure-`Decimal` Phase 6 Stage 6.2 historical & implied volatility engine (`calculate_log_returns`, `calculate_historical_volatility`, `calculate_historical_volatility_from_prices`, `calculate_historical_volatility_from_observations`, `calculate_rolling_historical_volatility`, `calculate_implied_volatility`).
 
 ### B. Configuration & Infrastructure Layer (`config/`)
 - **Responsibility**: Manages environment variable loading, settings validation, secret isolation, and structured logging across the application.

@@ -130,6 +130,14 @@ from core.strategy_payoff import (
     calculate_strategy_payoff_at_price,
     validate_strategy_for_expiry_payoff,
 )
+from core.volatility import (
+    calculate_historical_volatility,
+    calculate_historical_volatility_from_observations,
+    calculate_historical_volatility_from_prices,
+    calculate_implied_volatility,
+    calculate_log_returns,
+    calculate_rolling_historical_volatility,
+)
 
 __all__ = [
     "CALCULATION_DECIMAL_PRECISION",
@@ -212,7 +220,12 @@ __all__ = [
     "calculate_exact_strategy_cash_flows",
     "calculate_exact_strategy_pnl_at_price",
     "calculate_gamma",
+    "calculate_historical_volatility",
+    "calculate_historical_volatility_from_observations",
+    "calculate_historical_volatility_from_prices",
+    "calculate_implied_volatility",
     "calculate_intrinsic_value_per_unit",
+    "calculate_log_returns",
     "calculate_max_loss",
     "calculate_max_profit",
     "calculate_payoff_range",
@@ -220,6 +233,7 @@ __all__ = [
     "calculate_position_greeks",
     "calculate_position_payoff_at_price",
     "calculate_rho",
+    "calculate_rolling_historical_volatility",
     "calculate_strategy_break_even",
     "calculate_strategy_expiry_payoff",
     "calculate_strategy_max_loss",

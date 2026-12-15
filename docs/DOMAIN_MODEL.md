@@ -264,3 +264,23 @@ Immutable single-position Greeks model scaled linearly from a validated `OptionP
   1. `option_type == unit_greeks.option_type`.
   2. `signed_exposure_units` enforces `LONG > 0` and `SHORT < 0` strictly (independent of all rounding tolerances; zero exposure is never valid) and equals `direction_sign * quantity * multiplier` within rounding bounds (multiplier applied once; `entry_premium` and `transaction_cost` excluded).
   3. Each position Greek (`delta`, `gamma`, `theta`, `vega`, `rho`) matches `(direction_sign * quantity * multiplier) * unit_greeks.<greek>` within analytical multiplicative half-ULP bounds.
+
+---
+
+## 8. Phase 6.1 Volatility Analytics Domain Models (`core/models/volatility.py`)
+
+### 8.1 `PriceObservation`, `HistoricalVolatilityResult` & Rolling HV Models
+- `PriceObservation`: Immutable `(observed_at: datetime, price: Decimal)` with UTC-normalized timestamps and strictly positive finite prices (`> 0`).
+- `HistoricalVolatilityResult`: Stores `observation_count >= 3`, `return_count == observation_count - 1 >= 2`, `annualization_factor > 0`, `observation_spacing_verified: bool`, `observation_interval_seconds` (required `> 0` iff `observation_spacing_verified=True`, `None` otherwise), `mean_log_return`, `sample_variance >= 0`, `periodic_volatility >= 0`, `annualized_volatility >= 0`, and `log_returns: tuple[Decimal, ...]` (`len == return_count`).
+- `RollingHistoricalVolatilityPoint` & `RollingHistoricalVolatilityResult`: Enforces `window_size >= 2`, strictly increasing `window_end_index >= window_size`, and exact equal `timedelta` spacing across `observed_at` when `observation_spacing_verified=True` (and `observed_at=None` when `False`).
+
+### 8.2 `ImpliedVolatilityConfig`, `ImpliedVolatilityResult` & `OptionQuoteInput`
+- `ImpliedVolatilityConfig`: Immutable solver parameters (`vol_tolerance=1e-12`, `price_abs_tolerance=1e-14`, `price_rel_tolerance=1e-12`, `min_volatility=1e-12`, `max_volatility=100`, `max_iterations=100`), enforcing `min_volatility < max_volatility` and at least one strictly positive price tolerance.
+- `ImpliedVolatilityResult`: Enforces `converged == True`, `lower_bound < upper_bound`, `lower_bound <= market_price < upper_bound`, exact lower-bound consistency (`is_exact_lower_bound=True` $\iff$ `market_price == lower_bound`, `implied_volatility == 0`, `iterations == 0`, `residual == 0`), and 28-digit half-ULP residual consistency (`theoretical_price_at_iv - market_price == residual`).
+- `OptionQuoteInput`: Strictly separates `MarketQuote` observations from `explicit_price` scalar observations (`validate_european_contract`, currency matching via `CurrencyMismatchError`, required `bid`/`ask`/`last_price` checks via `QuoteConsistencyError`, and `EXPLICIT` vs quote-source exclusivity).
+
+### 8.3 `VolatilitySmilePoint`, `VolatilitySmile`, `VolatilitySkewResult` & `VolatilitySurface`
+- `VolatilitySmilePoint`: Enforces `EXPLICIT` $\implies$ `quote_timestamp=None` and `quality_status=VALID`, while `MarketQuote`-derived sources require non-null UTC `quote_timestamp`.
+- `VolatilitySmile`: Enforces uniform `option_type` across all points, strictly increasing unique strikes, ACT/365F maturity window consistency (`valuation_timestamp.date() <= expiration_date` and $T \in [T_{\min}, T_{\max}]$), rejection of non-`VALID` quotes when `allow_stale_quotes=False`, no future `quote_timestamp > valuation_timestamp`, and `moneyness == spot_price / strike_price` within 28-digit rounding bounds.
+- `VolatilitySkewResult`: Enforces `low_strike < high_strike`, coupled `atm_strike`/`atm_iv`/`butterfly_spread` presence, and 28-digit consistency for `strike_skew == low_strike_iv - high_strike_iv` and `butterfly_spread == 0.5 * (low_strike_iv + high_strike_iv) - atm_iv`.
+- `VolatilitySurface`: Enforces uniform `underlying_asset_id`, `option_type`, `currency`, `spot_price`, and `valuation_timestamp` across all slices, strictly increasing `expiration_date` and `time_to_expiration`, and zero duplicate `(expiration_date, strike_price)` coordinates (no silent interpolation or extrapolation).
