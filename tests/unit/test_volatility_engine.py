@@ -407,25 +407,42 @@ class TestArchitectureAndExports:
     """Verify pure-Decimal boundaries, imports, and Stage 6.2 exports."""
 
     def test_public_exports_and_stage_6_3_not_prematurely_exported(self) -> None:
-        expected = {
+        expected_vol_funcs = {
             "calculate_log_returns",
             "calculate_historical_volatility",
             "calculate_historical_volatility_from_prices",
             "calculate_historical_volatility_from_observations",
             "calculate_rolling_historical_volatility",
             "calculate_implied_volatility",
-        }
-        assert set(vol_mod.__all__) == expected
-        for name in expected:
-            assert hasattr(core, name)
-            assert name in core.__all__
-        for deferred in (
             "build_volatility_smile",
             "calculate_volatility_skew",
             "build_volatility_surface",
-        ):
-            assert not hasattr(vol_mod, deferred)
-            assert not hasattr(core, deferred)
+        }
+        expected_vol_models_and_enums = {
+            "QuotePriceSource",
+            "PriceObservation",
+            "HistoricalVolatilityResult",
+            "RollingHistoricalVolatilityPoint",
+            "RollingHistoricalVolatilityResult",
+            "ImpliedVolatilityConfig",
+            "ImpliedVolatilityResult",
+            "OptionQuoteInput",
+            "VolatilitySmilePoint",
+            "VolatilitySmile",
+            "VolatilitySkewResult",
+            "VolatilitySurface",
+        }
+        assert set(vol_mod.__all__) == expected_vol_funcs
+        assert len(vol_mod.__all__) == len(set(vol_mod.__all__))
+        assert len(core.__all__) == len(set(core.__all__))
+        for name in expected_vol_funcs:
+            assert hasattr(vol_mod, name)
+            assert hasattr(core, name)
+            assert name in core.__all__
+            assert getattr(core, name) is getattr(vol_mod, name)
+        for name in expected_vol_models_and_enums:
+            assert hasattr(core, name)
+            assert name in core.__all__
 
     def test_core_volatility_uses_pure_decimal_without_forbidden_deps(self) -> None:
         src = Path(__file__).resolve().parent.parent.parent / "core" / "volatility.py"

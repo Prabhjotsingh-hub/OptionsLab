@@ -20,7 +20,7 @@ flowchart TD
         STRAT["core/strategy_payoff.py (Multi-Leg Strategy Payoff Engine)"]
         PRICE["core/pricing.py (Black-Scholes-Merton Pricing Engine)"]
         GREEK["core/greeks.py (Analytical BSM Greeks Engine)"]
-        VOL["core/volatility.py (Historical & Implied Volatility Engine)"]
+        VOL["core/volatility.py (Historical, Implied, Smile, Skew & Surface Volatility Engine)"]
         PAY["core/payoff.py (Core Options Payoff Engine)"]
         MOD["core/models/* (Pydantic v2 Domain, Strategy, Grid, Pricing, Greeks & Volatility Models)"]
         VAL["core/validators.py (Deterministic Validators)"]
@@ -80,7 +80,7 @@ flowchart TD
 ### A. Domain Layer (`core/`)
 - **Responsibility**: Defines the canonical financial vocabulary, data contracts, unit semantics, structural invariants, and pure deterministic quantitative payoff, strategy, grid, and theoretical pricing engines of OptionsLab.
 - **Modules**:
-  - `core/enums.py`: Domain enumerations (`AssetCategory`, `OptionType`, `ExerciseStyle`, `SettlementType`, `PositionDirection`, `Moneyness`, `BoundStatus`, `BreakEvenStatus`, `BreakEvenStructureKind`, `StrategyBreakEvenStatus`, `GridGenerationMode`, `DataQualityStatus`, `CalculationType`, `CalculationStatus`, `Environment`, `LogLevel`).
+  - `core/enums.py`: Domain enumerations (`AssetCategory`, `OptionType`, `ExerciseStyle`, `SettlementType`, `PositionDirection`, `Moneyness`, `BoundStatus`, `BreakEvenStatus`, `BreakEvenStructureKind`, `StrategyBreakEvenStatus`, `GridGenerationMode`, `DataQualityStatus`, `QuotePriceSource`, `CalculationType`, `CalculationStatus`, `Environment`, `LogLevel`).
   - `core/exceptions.py`: Typed exception hierarchy rooted at `OptionsLabError` and `DomainError` (`DomainValidationError`, `CurrencyMismatchError`, `StrategyConsistencyError`, `QuoteConsistencyError`, `PayoffCalculationError`, `UnsupportedContractError`, `PricingCalculationError`, `ConfigurationError`).
   - `core/validators.py`: Deterministic validation primitives for identifiers, trading symbols, ISO 4217 currency codes, strict `Decimal` coercion (rejecting binary `float`), immutable `MappingProxyType` metadata wrapping, calendar `date` enforcement, UTC timestamp normalization, and `calculation_decimal_context()`.
   - `core/models/asset.py`: `UnderlyingAsset` entity.
@@ -100,7 +100,9 @@ flowchart TD
   - `core/price_grid.py`: Deterministic Strategy Price Grid & Payoff Series Engine (`generate_uniform_price_grid`, `validate_explicit_price_sequence`, `compute_automatic_price_bounds`, `build_strategy_price_grid`, `calculate_strategy_payoff_series`, `calculate_strategy_payoff_range`).
   - `core/pricing.py`: Pure-`Decimal` Black-Scholes-Merton theoretical pricing engine (`standard_normal_cdf`, `calculate_discount_factor`, `calculate_d1_d2`, `calculate_bsm_price`, `calculate_bsm_call_price`, `calculate_bsm_put_price`, `calculate_bsm_contract_price`, `validate_put_call_parity`).
   - `core/greeks.py`: Pure-`Decimal` analytical BSM Greeks engine (`standard_normal_pdf`, `calculate_bsm_greeks`, `calculate_delta`, `calculate_gamma`, `calculate_theta`, `calculate_vega`, `calculate_rho`, `calculate_bsm_contract_greeks`, `calculate_position_greeks`).
-  - `core/volatility.py`: Pure-`Decimal` Phase 6 Stage 6.2 historical & implied volatility engine (`calculate_log_returns`, `calculate_historical_volatility`, `calculate_historical_volatility_from_prices`, `calculate_historical_volatility_from_observations`, `calculate_rolling_historical_volatility`, `calculate_implied_volatility`).
+  - `core/volatility.py`: Pure-`Decimal` Phase 6 volatility analytics engine (`calculate_log_returns`, `calculate_historical_volatility`, `calculate_historical_volatility_from_prices`, `calculate_historical_volatility_from_observations`, `calculate_rolling_historical_volatility`, `calculate_implied_volatility`, `build_volatility_smile`, `calculate_volatility_skew`, `build_volatility_surface`). Reuses `core/pricing.py` (`calculate_bsm_price`, `calculate_discount_factor`) and `core/greeks.py` (`calculate_vega`) inside isolated `Decimal` contexts without `float`, `Decimal.ln()`, `Decimal.exp()`, or external numerical libraries.
+    - **Stage 6.3 Composition**: `build_volatility_smile` validates homogeneous `OptionQuoteInput` items, resolves quote prices/sources/ages, inverts per-strike IVs via `calculate_implied_volatility`, and emits `VolatilitySmile`; `calculate_volatility_skew` evaluates exact-strike wing skew, log-moneyness slope, and optional ATM butterfly on a `VolatilitySmile`; `build_volatility_surface` validates homogeneity across `VolatilitySmile` slices, sorts expiries ascending, verifies strictly increasing `time_to_expiration`, and emits `VolatilitySurface`.
+  - **Public Package Export Boundary (`core/__init__.py`)**: Top-level `core` re-exports all domain enums (including `QuotePriceSource`), exceptions, all 11 volatility domain models (via `core/models/__init__.py`), and all 9 `core/volatility.py` public functions without circular imports.
 
 ### B. Configuration & Infrastructure Layer (`config/`)
 - **Responsibility**: Manages environment variable loading, settings validation, secret isolation, and structured logging across the application.

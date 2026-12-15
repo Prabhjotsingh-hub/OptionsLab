@@ -1,4 +1,4 @@
-"""Pure-Decimal Historical Volatility and Implied Volatility Engine (Phase 6 Stage 6.2).
+"""Pure-Decimal Volatility Analytics Engine (Phase 6: Historical, Implied, Smile, Skew & Surface).
 
 Implements deterministic quantitative volatility analytics without binary floating-point
 arithmetic, `Decimal.ln()`, `Decimal.exp()`, or external numerical dependencies:
@@ -8,13 +8,16 @@ arithmetic, `Decimal.ln()`, `Decimal.exp()`, or external numerical dependencies:
   Newton-Raphson with unconditional bisection fallback, strict `f(lo) < 0 < f(hi)`
   bracket invariant, 28-digit flat-plateau detection, exact lower-bound convention,
   and post-rounding BSM revalidation.
+- Volatility smile construction (`build_volatility_smile`), exact-strike skew and
+  butterfly analytics (`calculate_volatility_skew`), and chronological multi-expiry
+  surface assembly (`build_volatility_surface`) without interpolation or extrapolation.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import UTC, datetime, time
 from decimal import (
     ROUND_HALF_EVEN,
     Clamped,
@@ -33,16 +36,26 @@ from decimal import (
 )
 from functools import lru_cache
 
-from core.enums import OptionType
-from core.exceptions import DomainValidationError, PricingCalculationError
+from core.enums import DataQualityStatus, OptionType, QuotePriceSource
+from core.exceptions import (
+    CurrencyMismatchError,
+    DomainValidationError,
+    PricingCalculationError,
+    QuoteConsistencyError,
+)
 from core.greeks import calculate_vega
 from core.models.volatility import (
     HistoricalVolatilityResult,
     ImpliedVolatilityConfig,
     ImpliedVolatilityResult,
+    OptionQuoteInput,
     PriceObservation,
     RollingHistoricalVolatilityPoint,
     RollingHistoricalVolatilityResult,
+    VolatilitySkewResult,
+    VolatilitySmile,
+    VolatilitySmilePoint,
+    VolatilitySurface,
 )
 from core.pricing import calculate_bsm_price, calculate_discount_factor
 from core.validators import (
@@ -50,15 +63,19 @@ from core.validators import (
     coerce_strict_decimal,
     validate_non_negative_decimal,
     validate_positive_decimal,
+    validate_utc_timestamp,
 )
 
 __all__ = [
+    "build_volatility_smile",
+    "build_volatility_surface",
     "calculate_historical_volatility",
     "calculate_historical_volatility_from_observations",
     "calculate_historical_volatility_from_prices",
     "calculate_implied_volatility",
     "calculate_log_returns",
     "calculate_rolling_historical_volatility",
+    "calculate_volatility_skew",
 ]
 
 _PUBLIC_PRECISION: int = CALCULATION_DECIMAL_PRECISION
@@ -1001,4 +1018,416 @@ def calculate_implied_volatility(
         iters=iters_final,
         cfg=cfg,
         tol_v=tol_v,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Volatility Smile Builder (Phase 6 Stage 6.3.1)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_smile_quote_observation(
+    item: OptionQuoteInput,
+    smile_price_source: QuotePriceSource | None,
+    valuation_timestamp: datetime,
+    allow_stale_quotes: bool,
+    max_age_us_dec: Decimal | None,
+) -> tuple[Decimal, QuotePriceSource, datetime | None, DataQualityStatus]:
+    """Resolve and validate market price, source, timestamp, and quality for one smile quote."""
+    if item.explicit_price is not None:
+        if smile_price_source is not None and smile_price_source != QuotePriceSource.EXPLICIT:
+            raise QuoteConsistencyError(
+                f"OptionQuoteInput uses explicit_price, conflicting with smile-level "
+                f"price_source='{smile_price_source.value}'."
+            )
+        return item.explicit_price, QuotePriceSource.EXPLICIT, None, DataQualityStatus.VALID
+
+    assert item.market_quote is not None
+    quote = item.market_quote
+    if (
+        item.price_source is not None
+        and smile_price_source is not None
+        and item.price_source != smile_price_source
+    ):
+        raise QuoteConsistencyError(
+            f"Item price_source='{item.price_source.value}' conflicts with smile-level "
+            f"price_source='{smile_price_source.value}'."
+        )
+
+    eff_source = item.price_source or smile_price_source or QuotePriceSource.MID
+    if eff_source == QuotePriceSource.EXPLICIT:
+        raise QuoteConsistencyError(
+            "price_source='EXPLICIT' cannot be used with a MarketQuote-backed OptionQuoteInput."
+        )
+
+    if quote.quality_status == DataQualityStatus.STALE:
+        if not allow_stale_quotes:
+            raise QuoteConsistencyError(
+                "STALE MarketQuote is disallowed when allow_stale_quotes=False."
+            )
+    elif quote.quality_status != DataQualityStatus.VALID:
+        raise QuoteConsistencyError(
+            f"MarketQuote quality_status '{quote.quality_status.value}' is disallowed."
+        )
+
+    age_us = _elapsed_microseconds(valuation_timestamp, quote.quote_timestamp)
+    if age_us < 0:
+        raise QuoteConsistencyError(
+            f"Quote timestamp ({quote.quote_timestamp.isoformat()}) cannot be after "
+            f"valuation_timestamp ({valuation_timestamp.isoformat()})."
+        )
+    if max_age_us_dec is not None and Decimal(age_us) > max_age_us_dec:
+        raise QuoteConsistencyError(
+            f"Quote age ({age_us} us) exceeds configured max_quote_age_seconds."
+        )
+
+    if eff_source == QuotePriceSource.MID:
+        extracted = quote.mid_price
+    elif eff_source == QuotePriceSource.BID:
+        extracted = quote.bid
+    elif eff_source == QuotePriceSource.ASK:
+        extracted = quote.ask
+    else:
+        extracted = quote.last_price
+
+    if extracted is None:
+        raise QuoteConsistencyError(
+            f"MarketQuote is missing required price for price_source='{eff_source.value}'."
+        )
+    return extracted, eff_source, quote.quote_timestamp, quote.quality_status
+
+
+def build_volatility_smile(
+    quote_inputs: Sequence[OptionQuoteInput],
+    *,
+    spot_price: Decimal | int | str,
+    valuation_timestamp: datetime | str,
+    time_to_expiration: Decimal | int | str,
+    risk_free_rate: Decimal | int | str,
+    price_source: QuotePriceSource | None = None,
+    iv_config: ImpliedVolatilityConfig | None = None,
+    allow_stale_quotes: bool = False,
+    max_quote_age_seconds: Decimal | int | str | None = None,
+) -> VolatilitySmile:
+    """Build an immutable VolatilitySmile from homogeneous European OptionQuoteInput items."""
+    if isinstance(quote_inputs, (str, bytes)) or not isinstance(quote_inputs, Sequence):
+        raise DomainValidationError(
+            "quote_inputs must be a non-empty sequence of OptionQuoteInput."
+        )
+    if len(quote_inputs) == 0:
+        raise DomainValidationError("quote_inputs must contain at least one OptionQuoteInput.")
+    for idx, item in enumerate(quote_inputs):
+        if not isinstance(item, OptionQuoteInput):
+            raise DomainValidationError(
+                f"quote_inputs[{idx}] must be an OptionQuoteInput instance."
+            )
+
+    spot = validate_positive_decimal(spot_price, "spot_price")
+    val_ts = validate_utc_timestamp(valuation_timestamp, "valuation_timestamp")
+    time_exp = validate_positive_decimal(time_to_expiration, "time_to_expiration")
+    rate = coerce_strict_decimal(risk_free_rate, "risk_free_rate")
+    if price_source is not None and not isinstance(price_source, QuotePriceSource):
+        raise DomainValidationError("price_source must be a QuotePriceSource enum member or None.")
+    if iv_config is not None and not isinstance(iv_config, ImpliedVolatilityConfig):
+        raise DomainValidationError(
+            "iv_config must be an ImpliedVolatilityConfig instance or None."
+        )
+    if not isinstance(allow_stale_quotes, bool):
+        raise DomainValidationError("allow_stale_quotes must be a bool.")
+
+    max_age_us_dec: Decimal | None = None
+    if max_quote_age_seconds is not None:
+        max_age_sec = validate_non_negative_decimal(max_quote_age_seconds, "max_quote_age_seconds")
+        try:
+            with _isolated_ctx(_HV_WORKING_PRECISION) as ctx:
+                max_age_us_dec = ctx.multiply(max_age_sec, Decimal("1000000"))
+        except (Overflow, InvalidOperation) as exc:
+            raise PricingCalculationError(
+                "max_quote_age_seconds overflows supported Decimal range."
+            ) from exc
+
+    first_contract = quote_inputs[0].contract
+    underlying_id = first_contract.underlying_asset_id
+    option_type = first_contract.option_type
+    currency = first_contract.currency
+    expiration_date = first_contract.expiration_date
+    if val_ts.date() > expiration_date:
+        raise DomainValidationError(
+            f"valuation_timestamp date ({val_ts.date()}) cannot be after "
+            f"expiration_date ({expiration_date})."
+        )
+    day_start = datetime.combine(expiration_date, time.min, tzinfo=UTC)
+    day_end = datetime.combine(expiration_date, time(23, 59, 59, 999_999), tzinfo=UTC)
+    min_us = max(0, _elapsed_microseconds(day_start, val_ts))
+    max_us = _elapsed_microseconds(day_end, val_ts)
+    with _isolated_ctx(_PUBLIC_PRECISION) as ctx:
+        t_min = ctx.divide(Decimal(min_us), Decimal("31536000000000"))
+        t_max = ctx.divide(Decimal(max_us), Decimal("31536000000000"))
+        t_pub = _round_public_28(time_exp)
+        t_slack = Decimal((0, (5,), max(t_pub.adjusted() - 28, _PUBLIC_ETINY - 1)))
+        t_lo = ctx.subtract(t_min, t_slack)
+        t_hi = ctx.add(t_max, t_slack)
+    if t_pub < t_lo or t_pub > t_hi:
+        raise DomainValidationError(
+            f"time_to_expiration ({time_exp}) is inconsistent with ACT/365F window "
+            f"[{t_min}, {t_max}] for valuation={val_ts.isoformat()} and "
+            f"expiration_date={expiration_date.isoformat()}."
+        )
+
+    seen_strikes: set[Decimal] = set()
+    prepared: list[
+        tuple[Decimal, Decimal, QuotePriceSource, datetime | None, DataQualityStatus]
+    ] = []
+    for item in quote_inputs:
+        c = item.contract
+        if c.underlying_asset_id != underlying_id:
+            raise DomainValidationError(
+                f"Inconsistent underlying_asset_id '{c.underlying_asset_id}' "
+                f"(expected '{underlying_id}')."
+            )
+        if c.option_type != option_type:
+            raise DomainValidationError(
+                f"Mixed option_type '{c.option_type.value}' (expected '{option_type.value}')."
+            )
+        if c.currency != currency:
+            raise CurrencyMismatchError(
+                f"Inconsistent contract currency '{c.currency}' (expected '{currency}')."
+            )
+        if c.expiration_date != expiration_date:
+            raise DomainValidationError(
+                f"Inconsistent expiration_date '{c.expiration_date}' "
+                f"(expected '{expiration_date}')."
+            )
+        if c.strike_price in seen_strikes:
+            raise DomainValidationError(
+                f"Duplicate strike_price ({c.strike_price}) in quote_inputs."
+            )
+        seen_strikes.add(c.strike_price)
+        mkt_price, eff_source, quote_ts, quality = _resolve_smile_quote_observation(
+            item=item,
+            smile_price_source=price_source,
+            valuation_timestamp=val_ts,
+            allow_stale_quotes=allow_stale_quotes,
+            max_age_us_dec=max_age_us_dec,
+        )
+        prepared.append((c.strike_price, mkt_price, eff_source, quote_ts, quality))
+
+    prepared.sort(key=lambda row: row[0])
+    points: list[VolatilitySmilePoint] = []
+    for strike, mkt_price, eff_source, quote_ts, quality in prepared:
+        iv_res = calculate_implied_volatility(
+            option_type=option_type,
+            market_price=mkt_price,
+            spot_price=spot,
+            strike_price=strike,
+            time_to_expiration=time_exp,
+            risk_free_rate=rate,
+            config=iv_config,
+        )
+        try:
+            with _isolated_ctx(_HV_WORKING_PRECISION) as ctx:
+                moneyness_w = ctx.divide(spot, strike)
+                log_moneyness_w = _ln_ratio_working(spot, strike, _HV_WORKING_PRECISION)
+        except (Overflow, InvalidOperation, DivisionByZero) as exc:
+            raise PricingCalculationError(
+                "Moneyness or log-moneyness calculation overflowed supported Decimal range."
+            ) from exc
+
+        points.append(
+            VolatilitySmilePoint(
+                strike_price=_round_public_28(strike),
+                option_type=option_type,
+                market_price=_round_public_28(mkt_price),
+                price_source=eff_source,
+                quote_timestamp=quote_ts,
+                quality_status=quality,
+                implied_volatility=iv_res.implied_volatility,
+                moneyness=_round_public_28(moneyness_w),
+                log_moneyness=_round_public_28(log_moneyness_w),
+            )
+        )
+
+    return VolatilitySmile(
+        underlying_asset_id=underlying_id,
+        option_type=option_type,
+        currency=currency,
+        spot_price=_round_public_28(spot),
+        valuation_timestamp=val_ts,
+        expiration_date=expiration_date,
+        time_to_expiration=_round_public_28(time_exp),
+        risk_free_rate=_round_public_28(rate),
+        allow_stale_quotes=allow_stale_quotes,
+        points=tuple(points),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Volatility Skew Analytics (Phase 6 Stage 6.3.2)
+# ---------------------------------------------------------------------------
+
+
+def calculate_volatility_skew(
+    smile: VolatilitySmile,
+    *,
+    low_strike: Decimal | int | str | None = None,
+    high_strike: Decimal | int | str | None = None,
+    atm_strike: Decimal | int | str | None = None,
+) -> VolatilitySkewResult:
+    """Compute exact strike skew, log-moneyness slope, and optional butterfly from a smile."""
+    if not isinstance(smile, VolatilitySmile):
+        raise DomainValidationError("smile must be a VolatilitySmile instance.")
+    if (low_strike is None) != (high_strike is None):
+        raise DomainValidationError(
+            "low_strike and high_strike must both be provided or both be omitted."
+        )
+
+    points_by_strike = {pt.strike_price: pt for pt in smile.points}
+    if low_strike is None:
+        if len(smile.points) < 2:
+            raise DomainValidationError(
+                "At least 2 smile points are required to compute skew from wing endpoints."
+            )
+        low_pt = smile.points[0]
+        high_pt = smile.points[-1]
+    else:
+        assert high_strike is not None
+        low_k = validate_positive_decimal(low_strike, "low_strike")
+        high_k = validate_positive_decimal(high_strike, "high_strike")
+        if low_k >= high_k:
+            raise DomainValidationError(
+                f"low_strike ({low_k}) must be strictly less than high_strike ({high_k})."
+            )
+        if low_k not in points_by_strike:
+            raise DomainValidationError(
+                f"low_strike ({low_k}) does not exist as an exact point in smile."
+            )
+        if high_k not in points_by_strike:
+            raise DomainValidationError(
+                f"high_strike ({high_k}) does not exist as an exact point in smile."
+            )
+        low_pt = points_by_strike[low_k]
+        high_pt = points_by_strike[high_k]
+
+    if atm_strike is not None:
+        atm_k = validate_positive_decimal(atm_strike, "atm_strike")
+        if atm_k not in points_by_strike:
+            raise DomainValidationError(
+                f"atm_strike ({atm_k}) does not exist as an exact point in smile."
+            )
+        atm_pt: VolatilitySmilePoint | None = points_by_strike[atm_k]
+    else:
+        atm_pt = points_by_strike.get(smile.spot_price)
+
+    low_iv = low_pt.implied_volatility
+    high_iv = high_pt.implied_volatility
+    try:
+        with _isolated_ctx(_HV_WORKING_PRECISION) as ctx:
+            strike_skew_w = ctx.subtract(low_iv, high_iv)
+            ln_k_ratio = _ln_ratio_working(
+                high_pt.strike_price, low_pt.strike_price, _HV_WORKING_PRECISION
+            )
+            if ln_k_ratio <= _ZERO:
+                raise PricingCalculationError(
+                    "Log-moneyness denominator ln(high_strike / low_strike) must be positive."
+                )
+            slope_w = ctx.divide(ctx.subtract(high_iv, low_iv), ln_k_ratio)
+            butterfly_w: Decimal | None = None
+            if atm_pt is not None:
+                mid_wing = ctx.multiply(Decimal("0.5"), ctx.add(low_iv, high_iv))
+                butterfly_w = ctx.subtract(mid_wing, atm_pt.implied_volatility)
+    except (Overflow, InvalidOperation, DivisionByZero) as exc:
+        raise PricingCalculationError(
+            "Volatility skew calculation encountered numerical overflow or domain error."
+        ) from exc
+
+    return VolatilitySkewResult(
+        underlying_asset_id=smile.underlying_asset_id,
+        option_type=smile.option_type,
+        currency=smile.currency,
+        expiration_date=smile.expiration_date,
+        time_to_expiration=smile.time_to_expiration,
+        low_strike=low_pt.strike_price,
+        high_strike=high_pt.strike_price,
+        atm_strike=atm_pt.strike_price if atm_pt is not None else None,
+        low_strike_iv=low_iv,
+        high_strike_iv=high_iv,
+        atm_iv=atm_pt.implied_volatility if atm_pt is not None else None,
+        strike_skew=_round_public_28(strike_skew_w),
+        log_moneyness_slope=_round_public_28(slope_w),
+        butterfly_spread=(_round_public_28(butterfly_w) if butterfly_w is not None else None),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Volatility Surface Builder (Phase 6 Stage 6.3.3)
+# ---------------------------------------------------------------------------
+
+
+def build_volatility_surface(
+    smiles: Sequence[VolatilitySmile],
+) -> VolatilitySurface:
+    """Assemble an immutable VolatilitySurface across homogeneous, strictly ordered expiries."""
+    if isinstance(smiles, (str, bytes)) or not isinstance(smiles, Sequence):
+        raise DomainValidationError("smiles must be a non-empty sequence of VolatilitySmile.")
+    if len(smiles) == 0:
+        raise DomainValidationError("smiles must contain at least one VolatilitySmile instance.")
+    for idx, smile in enumerate(smiles):
+        if not isinstance(smile, VolatilitySmile):
+            raise DomainValidationError(f"smiles[{idx}] must be a VolatilitySmile instance.")
+
+    first = smiles[0]
+    underlying_id = first.underlying_asset_id
+    option_type = first.option_type
+    currency = first.currency
+    spot_price = first.spot_price
+    valuation_ts = first.valuation_timestamp
+
+    seen_expiries: set[object] = set()
+    for smile in smiles:
+        if smile.underlying_asset_id != underlying_id:
+            raise DomainValidationError(
+                f"Smile underlying_asset_id '{smile.underlying_asset_id}' does not match "
+                f"surface '{underlying_id}'."
+            )
+        if smile.option_type != option_type:
+            raise DomainValidationError(
+                f"Smile option_type '{smile.option_type.value}' does not match "
+                f"surface '{option_type.value}'."
+            )
+        if smile.currency != currency:
+            raise CurrencyMismatchError(
+                f"Smile currency '{smile.currency}' does not match surface '{currency}'."
+            )
+        if smile.spot_price != spot_price:
+            raise DomainValidationError(
+                f"Smile spot_price ({smile.spot_price}) does not match surface ({spot_price})."
+            )
+        if smile.valuation_timestamp != valuation_ts:
+            raise DomainValidationError(
+                f"Smile valuation_timestamp ({smile.valuation_timestamp.isoformat()}) does not "
+                f"match surface ({valuation_ts.isoformat()})."
+            )
+        if smile.expiration_date in seen_expiries:
+            raise DomainValidationError(
+                f"Duplicate expiration_date ({smile.expiration_date}) across surface smiles."
+            )
+        seen_expiries.add(smile.expiration_date)
+
+    sorted_smiles = sorted(smiles, key=lambda s: s.expiration_date)
+    prev_t: Decimal | None = None
+    for smile in sorted_smiles:
+        if prev_t is not None and smile.time_to_expiration <= prev_t:
+            raise DomainValidationError(
+                f"VolatilitySurface smiles must have strictly increasing time_to_expiration "
+                f"(received {smile.time_to_expiration} after {prev_t})."
+            )
+        prev_t = smile.time_to_expiration
+
+    return VolatilitySurface(
+        underlying_asset_id=underlying_id,
+        option_type=option_type,
+        currency=currency,
+        spot_price=spot_price,
+        valuation_timestamp=valuation_ts,
+        smiles=tuple(sorted_smiles),
     )

@@ -1,6 +1,6 @@
 # OptionsLab — Financial Assumptions & Quantitative Conventions
 
-This document defines the canonical financial precision rules, unit semantics, cash-flow sign conventions, expiry payoff formulas, strategy/grid conventions, Black-Scholes-Merton theoretical pricing and Greeks contracts, temporal conventions, and scope boundaries enforced by OptionsLab through Phase 5.2.
+This document defines the canonical financial precision rules, unit semantics, cash-flow sign conventions, expiry payoff formulas, strategy/grid conventions, Black-Scholes-Merton theoretical pricing and Greeks contracts, volatility analytics conventions, temporal conventions, and scope boundaries enforced by OptionsLab through Phase 6.
 
 ---
 
@@ -190,11 +190,27 @@ For each leg $i \in \{0, \dots, n - 1\}$ with direction sign $d_i \in \{+1, -1\}
   - **Exact Lower-Bound Convention**: When $V_{\text{market}} == V_{\min}$, returns $\sigma_{\text{imp}} = 0.00$, `is_exact_lower_bound = True`, `iterations = 0`, and `residual = 0.00`. Rounded 28-digit market prices cannot always distinguish $\sigma = 0$ from sufficiently small positive volatility.
   - **Safeguarded Solver & Plateau Handling**: Expands `[lo, hi]` with strict `f(lo) < 0 < f(hi)` sign separation and uses safeguarded Newton–Raphson with unconditional bisection fallback (`ImpliedVolatilityConfig` defaults: `vol_tolerance=1e-12`, `price_abs_tolerance=1e-14`, `price_rel_tolerance=1e-12`, `min_volatility=1e-12`, `max_volatility=100`, `max_iterations=100`). Zero-residual plateaus wider than `vol_tolerance * max(1, sigma)` fail explicitly with `PricingCalculationError`. Final converged candidates are rounded to 28 digits, verified within the final bracket, and re-evaluated through `calculate_bsm_price` against combined price tolerance.
 
+### G. Volatility Smile, Skew & Surface Analytics (Phase 6 Stage 6.3)
+- **Smile Construction (`build_volatility_smile`)**:
+  - **Contract Homogeneity & Quote Resolution**: Requires a non-empty sequence of European `OptionQuoteInput` items sharing `underlying_asset_id`, `option_type`, `currency`, and `expiration_date`, with unique positive strikes (`CurrencyMismatchError` on currency mismatch; `DomainValidationError` on other homogeneity or duplicate-strike violations). `MarketQuote` items default to `QuotePriceSource.MID` when neither item-level nor smile-level `price_source` is set, and reject conflicting item vs. smile `price_source` values or `QuotePriceSource.EXPLICIT` on a `MarketQuote` with `QuoteConsistencyError`.
+  - **Quote-Quality & Age Policy**: Accepts `DataQualityStatus.VALID`; accepts `STALE` only when `allow_stale_quotes=True`; unconditionally rejects `INDICATIVE`, `PARTIAL`, and `SUSPECT` (`QuoteConsistencyError`). Rejects future quotes (`quote_timestamp > valuation_timestamp`) and quotes exceeding `max_quote_age_seconds` (exact microsecond comparison).
+  - **ACT/365F Maturity Window**: Validates `valuation_timestamp.date() <= expiration_date` and enforces that `time_to_expiration` lies within the ACT/365F (`31,536,000` seconds/year) interval `[T_min, T_max]` spanned by the expiration calendar date in UTC, plus 28-digit half-ULP slack.
+  - **Per-Strike Metrics**: Solves implied volatility per strike via `calculate_implied_volatility`, computes `moneyness = S / K` and `log_moneyness = ln(S / K)` at `70` working digits (pure-`Decimal` exponent-factored `atanh` reduction), and rounds public outputs to 28 significant digits (`ROUND_HALF_EVEN`). Points are sorted strictly ascending by `strike_price`.
+- **Skew & Butterfly Metrics (`calculate_volatility_skew`)**:
+  - **Exact Strike Matching**: Selects wings by exact `strike_price` match only (no interpolation or nearest-strike fallback). Omitting both `low_strike` and `high_strike` uses the extreme smile endpoints (`points[0]` and `points[-1]`, requiring $\ge 2$ points); partial wing specification is rejected (`DomainValidationError`).
+  - **Formulas**:
+    - `strike_skew = IV(K_low) - IV(K_high)`
+    - `log_moneyness_slope = (IV(K_high) - IV(K_low)) / ln(K_high / K_low)`
+    - **ATM & Butterfly**: When `atm_strike` is omitted, selects the point with exact `strike_price == smile.spot_price` if present (otherwise `atm_strike=None`, `atm_iv=None`, `butterfly_spread=None`). When `atm_strike` is explicitly supplied, requires exact membership in `smile.points` (without imposing an artificial between-the-wings constraint). When an ATM point exists: `butterfly_spread = 0.5 * (IV(K_low) + IV(K_high)) - IV(K_atm)`.
+- **Surface Construction (`build_volatility_surface`)**:
+  - Requires a non-empty sequence of `VolatilitySmile` slices sharing `underlying_asset_id`, `option_type`, `currency`, `spot_price`, and `valuation_timestamp` (`CurrencyMismatchError` on currency mismatch; `DomainValidationError` on other mismatches or duplicate `expiration_date`). Sorts slices ascending by `expiration_date` without mutating the input sequence, enforces strictly increasing `time_to_expiration`, and preserves each slice's `risk_free_rate` and strike grid verbatim.
+- **No Interpolation / Extrapolation & Limitations**: Missing strikes on asymmetric smiles or missing expiries on surfaces are never interpolated, smoothed, or extrapolated. Phase 6 does not include local/stochastic volatility models, parametric SVI/SABR fitting, or external market-data adapters.
+
 ---
 
 ## 5. Explicitly Deferred Functionality
 
 The following capabilities remain deferred to subsequent authorized phases:
-- Multi-leg strategy Greeks aggregation, volatility smile/skew/surface builders (Phase 6 Stage 6.3), and volatility interpolation/extrapolation.
+- Multi-leg strategy Greeks aggregation and volatility interpolation/extrapolation.
 - Alternative pre-expiry pricing models (dividend-adjusted BSM, binomial trees, Monte Carlo).
 - External market data ingestion, database persistence, portfolio VaR/Expected Shortfall, and Streamlit payoff charts.
