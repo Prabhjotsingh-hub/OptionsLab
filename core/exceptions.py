@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
+
 
 class OptionsLabError(Exception):
     """Base exception for all OptionsLab errors."""
@@ -46,3 +48,40 @@ class PricingCalculationError(DomainError):
 
 class ConfigurationError(OptionsLabError):
     """Raised when application settings or environment configuration are invalid."""
+
+
+class MarketDataError(OptionsLabError):
+    """Base exception for market data provider, normalization, and retrieval failures."""
+
+
+class ProviderAuthenticationError(MarketDataError):
+    """Raised when a market data provider rejects credentials or authorization."""
+
+
+class ProviderRateLimitError(MarketDataError):
+    """Raised when a market data provider rejects a request due to rate limiting."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_after_seconds: Decimal | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds
+
+
+class ProviderTimeoutError(MarketDataError):
+    """Raised when a market data provider request exceeds its configured timeout."""
+
+
+class ProviderUnavailableError(MarketDataError):
+    """Raised when a market data provider service is unreachable or unavailable."""
+
+
+class SymbolNotFoundError(MarketDataError):
+    """Raised when an underlying symbol or option contract is not found by a provider."""
+
+
+class ProviderDataNormalizationError(MarketDataError):
+    """Raised when raw external provider payloads cannot be normalized into domain models."""

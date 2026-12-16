@@ -5,6 +5,15 @@ from __future__ import annotations
 from core.models.asset import UnderlyingAsset
 from core.models.greeks import BsmGreeksResult, PositionGreeksResult
 from core.models.market import MarketQuote
+from core.models.market_data import (
+    HistoricalOHLCVSeries,
+    OHLCVBar,
+    OptionChainEntry,
+    OptionChainSnapshot,
+    ProviderCapabilities,
+    ProviderHealthStatus,
+    UnderlyingQuote,
+)
 from core.models.option import OptionContract
 from core.models.payoff import (
     BreakEvenResult,
@@ -73,12 +82,16 @@ __all__ = [
     "CalculationResult",
     "CalculationWarning",
     "CriticalPricePoint",
+    "HistoricalOHLCVSeries",
     "HistoricalVolatilityResult",
     "ImpliedVolatilityConfig",
     "ImpliedVolatilityResult",
     "LegPayoffPoint",
     "MarketQuote",
     "MetricValue",
+    "OHLCVBar",
+    "OptionChainEntry",
+    "OptionChainSnapshot",
     "OptionContract",
     "OptionPosition",
     "OptionQuoteInput",
@@ -88,6 +101,8 @@ __all__ = [
     "PositionPayoffReport",
     "PriceGrid",
     "PriceObservation",
+    "ProviderCapabilities",
+    "ProviderHealthStatus",
     "PutCallParityResult",
     "RollingHistoricalVolatilityPoint",
     "RollingHistoricalVolatilityResult",
@@ -98,6 +113,7 @@ __all__ = [
     "StrategyPayoffPoint",
     "StrategyPayoffReport",
     "UnderlyingAsset",
+    "UnderlyingQuote",
     "VolatilitySkewResult",
     "VolatilitySmile",
     "VolatilitySmilePoint",

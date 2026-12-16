@@ -151,3 +151,35 @@ class LogLevel(StrEnum):
     WARNING = "WARNING"
     ERROR = "ERROR"
     CRITICAL = "CRITICAL"
+
+
+class BarInterval(StrEnum):
+    """Supported historical OHLCV bar intervals."""
+
+    ONE_MINUTE = "1m"
+    FIVE_MINUTES = "5m"
+    FIFTEEN_MINUTES = "15m"
+    ONE_HOUR = "1h"
+    ONE_DAY = "1d"
+    ONE_WEEK = "1wk"
+    ONE_MONTH = "1mo"
+
+
+class TradingSessionStatus(StrEnum):
+    """Market trading session state at quote or snapshot observation time."""
+
+    REGULAR = "REGULAR"
+    PRE_MARKET = "PRE_MARKET"
+    POST_MARKET = "POST_MARKET"
+    CLOSED = "CLOSED"
+    HALTED = "HALTED"
+    UNKNOWN = "UNKNOWN"
+
+
+class DataLatencyClass(StrEnum):
+    """Latency and timeliness classification of observed market data."""
+
+    REAL_TIME = "REAL_TIME"
+    DELAYED = "DELAYED"
+    END_OF_DAY = "END_OF_DAY"
+    HISTORICAL = "HISTORICAL"

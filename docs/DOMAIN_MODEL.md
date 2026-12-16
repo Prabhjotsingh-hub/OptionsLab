@@ -104,6 +104,7 @@ classDiagram
     - `PayoffCalculationError(DomainError)`
     - `PricingCalculationError(DomainError)`: Raised when theoretical pricing encounters numerical overflow or domain failure.
   - `ConfigurationError(OptionsLabError)`
+  - `MarketDataError(OptionsLabError)`: Base exception for provider, normalization, and market-data retrieval failures (`ProviderAuthenticationError`, `ProviderRateLimitError`, `ProviderTimeoutError`, `ProviderUnavailableError`, `SymbolNotFoundError`, `ProviderDataNormalizationError`).
 
 ---
 
@@ -285,3 +286,38 @@ Immutable single-position Greeks model scaled linearly from a validated `OptionP
 - `VolatilitySkewResult`: Captures `low_strike < high_strike`, `low_strike_iv`, `high_strike_iv`, optional coupled (`atm_strike`, `atm_iv`, `butterfly_spread`), `strike_skew`, and `log_moneyness_slope`, enforcing 28-digit half-ULP consistency for `strike_skew == low_strike_iv - high_strike_iv` and `butterfly_spread == 0.5 * (low_strike_iv + high_strike_iv) - atm_iv`.
 - `VolatilitySurface`: Enforces uniform `underlying_asset_id`, `option_type`, `currency`, `spot_price`, and `valuation_timestamp` across all `smiles`, strictly increasing `expiration_date` and `time_to_expiration`, and zero duplicate `(expiration_date, strike_price)` coordinates (no silent interpolation or extrapolation).
 - **Model Relationships**: `OptionQuoteInput` items pair `OptionContract` with `MarketQuote` or `explicit_price`; `build_volatility_smile()` converts homogeneous `OptionQuoteInput` items into a `VolatilitySmile` holding `tuple[VolatilitySmilePoint, ...]`; `calculate_volatility_skew()` consumes a `VolatilitySmile` to produce a `VolatilitySkewResult`; and `build_volatility_surface()` composes homogeneous, chronologically ordered `VolatilitySmile` slices into a `VolatilitySurface`.
+
+---
+
+## 9. Phase 7.1 Market Data Domain Models (`core/models/market_data.py`)
+
+Stage 7.1 establishes pure, provider-independent Pydantic v2 market-data contracts (`frozen=True`, `extra="forbid"`, strict `Decimal` and UTC timestamps) inside `core/`, strictly separating:
+1. **Observed market prices**: `MarketQuote`, `OHLCVBar`, `UnderlyingQuote`, and `OptionChainEntry.quote` (missing sides remain `None`, never fabricated as zero).
+2. **Provider-reported analytics**: `OptionChainEntry` fields prefixed `provider_*` (`provider_implied_volatility`, `provider_delta`, `provider_gamma`, `provider_theta`, `provider_vega`, `provider_rho`).
+3. **OptionsLab-calculated analytics**: Phase 4 `BsmPricingResult`, Phase 5 `BsmGreeksResult`, and Phase 6 `ImpliedVolatilityResult` / `VolatilitySmile` / `VolatilitySkewResult` / `VolatilitySurface`.
+
+*(Provider adapters, HTTP clients, rate-limiters, and caching infrastructure are deferred to Stages 7.2–7.4 outside `core/`.)*
+
+### 9.1 Market Data Enumerations (`core/enums.py`)
+- `BarInterval`: `1m`, `5m`, `15m`, `1h`, `1d`, `1wk`, `1mo`.
+- `TradingSessionStatus`: `REGULAR`, `PRE_MARKET`, `POST_MARKET`, `CLOSED`, `HALTED`, `UNKNOWN`.
+- `DataLatencyClass`: `REAL_TIME`, `DELAYED`, `END_OF_DAY`, `HISTORICAL`.
+
+### 9.2 `ProviderCapabilities` & `ProviderHealthStatus`
+- `ProviderCapabilities`: Declares `provider_id`, `display_name`, non-empty duplicate-free `supported_asset_categories`, capability flags (`supports_historical_ohlcv`, `supports_underlying_quotes`, `supports_option_chains`, `supports_real_time`, `provides_delayed_quotes`, `requires_api_key`), `typical_delay_seconds`, duplicate-free `supported_intervals` (required non-empty when `supports_historical_ohlcv=True`), and `max_requests_per_minute` (`>= 1`). Enforces `typical_delay_seconds > 0` consistency with `provides_delayed_quotes`.
+- `ProviderHealthStatus`: Stores `provider_id`, strict bool `is_healthy`, UTC `checked_at`, optional non-negative `latency_ms`, and optional `message`.
+
+### 9.3 `OHLCVBar` & `HistoricalOHLCVSeries`
+- `OHLCVBar`: Stores `instrument_id`, UTC `bar_timestamp`, `interval: BarInterval`, strictly positive `open`/`high`/`low`/`close`, optional strictly positive `adjusted_close`, non-negative `volume`, ISO 4217 `currency`, `source`, and `quality_status: DataQualityStatus`. Enforces `low <= min(open, close)`, `high >= max(open, close)`, and `low <= high`.
+- `HistoricalOHLCVSeries`: Stores `asset: UnderlyingAsset`, `interval`, non-empty `bars`, `source`, `latency_class: DataLatencyClass`, and UTC `retrieved_at`. Enforces uniform `instrument_id`, `currency`, and `interval` matching `asset`, strictly increasing unique `bar_timestamp` values, and `bar_timestamp <= retrieved_at`.
+- `to_price_observations(use_adjusted_close: bool = False) -> tuple[PriceObservation, ...]`: Converts bars into Phase 6 `PriceObservation` tuples; uses `adjusted_close` only when explicitly requested and rejects missing `adjusted_close` rather than silently falling back to `close`.
+
+### 9.4 `UnderlyingQuote`
+- Combines `asset: UnderlyingAsset`, `quote: MarketQuote`, `session_status: TradingSessionStatus`, `latency_class: DataLatencyClass`, optional `delay_seconds`, optional positive `previous_close`, optional non-negative `volume`, and UTC `retrieved_at`.
+- Enforces `quote.instrument_id == asset.asset_id`, `quote.currency == asset.currency`, `quote.quote_timestamp <= retrieved_at`, `delay_seconds > 0` when `latency_class == DELAYED`, and forbids `delay_seconds > 0` when `latency_class == REAL_TIME`.
+
+### 9.5 `OptionChainEntry` & `OptionChainSnapshot`
+- `OptionChainEntry`: Pairs `contract: OptionContract` (preserving explicit `multiplier > 0` and true `exercise_style`) with `quote: MarketQuote`, optional non-negative `volume` / `open_interest`, and optional `provider_*` analytics (`provider_implied_volatility`, `provider_delta`, `provider_gamma`, `provider_theta`, `provider_vega`, `provider_rho`). Enforces `quote.instrument_id == contract.contract_id` and `quote.currency == contract.currency`.
+- `OptionChainSnapshot`: Bundles `underlying: UnderlyingAsset`, `underlying_quote: UnderlyingQuote`, UTC `valuation_timestamp` and `retrieved_at` (`valuation_timestamp <= retrieved_at`), non-empty `entries`, `source`, `latency_class`, and `session_status`. Enforces `underlying_quote.asset == underlying`, uniform `underlying_asset_id` and `currency`, rejects duplicate `(option_type, expiration_date, strike_price)` coordinates, and deterministically sorts `entries` ascending by `(expiration_date, option_type.value, strike_price)` without mutating caller input.
+- `expirations() -> tuple[date, ...]`: Returns unique expiration dates in ascending order.
+- `to_quote_inputs(expiration_date: date, option_type: OptionType, price_source: QuotePriceSource | None = None) -> tuple[OptionQuoteInput, ...]`: Extracts a single-expiry, single-option-type slice into Phase 6 `OptionQuoteInput` instances (rejecting `QuotePriceSource.EXPLICIT` and preserving `AMERICAN`/`BERMUDAN` contracts so `OptionQuoteInput` rejects unsupported non-European contracts rather than silently relabeling them).
