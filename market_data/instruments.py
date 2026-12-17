@@ -61,6 +61,7 @@ class InstrumentStatus(StrEnum):
     EXPIRED = "EXPIRED"
     SUSPENDED = "SUSPENDED"
     INACTIVE = "INACTIVE"
+    UNKNOWN = "UNKNOWN"
 
 
 class AmbiguousInstrumentError(MarketDataError):
@@ -813,6 +814,7 @@ class InstrumentRegistry:
         exchange: str | None = None,
         segment: str | None = None,
         include_inactive: bool = True,
+        reference_date: date | None = None,
     ) -> tuple[CanonicalInstrumentRecord, ...]:
         clean_ex = (
             _validate_clean_identifier(exchange, "exchange", uppercase=True)
@@ -824,13 +826,27 @@ class InstrumentRegistry:
             if segment is not None
             else None
         )
-        out = [
-            rec
-            for rec in candidates
-            if (clean_ex is None or rec.exchange == clean_ex)
-            and (clean_seg is None or rec.segment == clean_seg)
-            and (include_inactive or rec.status == InstrumentStatus.ACTIVE)
-        ]
+        ref_date = (
+            validate_strict_date(reference_date, "reference_date")
+            if reference_date is not None
+            else None
+        )
+        out: list[CanonicalInstrumentRecord] = []
+        for rec in candidates:
+            if clean_ex is not None and rec.exchange != clean_ex:
+                continue
+            if clean_seg is not None and rec.segment != clean_seg:
+                continue
+            if not include_inactive:
+                if rec.status != InstrumentStatus.ACTIVE:
+                    continue
+                if (
+                    ref_date is not None
+                    and rec.expiration_date is not None
+                    and rec.expiration_date < ref_date
+                ):
+                    continue
+            out.append(rec)
         return tuple(out)
 
     @staticmethod
@@ -928,6 +944,7 @@ class InstrumentRegistry:
         exchange: str | None = None,
         segment: str | None = None,
         include_inactive: bool = False,
+        reference_date: date | None = None,
         check_staleness: bool = True,
     ) -> CanonicalInstrumentRecord:
         """Resolve one option contract by `(underlying, expiration_date, strike, option_type)`."""
@@ -939,6 +956,11 @@ class InstrumentRegistry:
         opt_type = _validate_option_type(option_type)
         if not isinstance(include_inactive, bool):
             raise DomainValidationError("include_inactive must be a strict boolean.")
+        ref_date = (
+            validate_strict_date(reference_date, "reference_date")
+            if reference_date is not None
+            else None
+        )
 
         snap = self._ready_snapshot(check_staleness=check_staleness)
         raw_matches = snap.by_option_spec.get((norm_underlying, exp_date, c_strike, opt_type), ())
@@ -951,10 +973,13 @@ class InstrumentRegistry:
         active_scoped = self._filter_candidates(
             all_scoped,
             include_inactive=include_inactive,
+            reference_date=ref_date,
         )
         empty_reason: str | None = None
         if not active_scoped and all_scoped and not include_inactive:
-            empty_reason = "only inactive or expired contracts matched"
+            empty_reason = (
+                "only inactive or expired contracts matched (status is not ACTIVE or past expiry)"
+            )
         return self._require_unique_match(
             active_scoped,
             query_desc=(

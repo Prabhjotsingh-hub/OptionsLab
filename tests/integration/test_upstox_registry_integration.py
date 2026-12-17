@@ -11,6 +11,7 @@ from time import perf_counter
 import pytest
 
 from core.enums import ExerciseStyle, OptionType
+from core.exceptions import SymbolNotFoundError
 from market_data.instruments import (
     AmbiguousInstrumentError,
     InstrumentKind,
@@ -136,7 +137,25 @@ def test_realistic_nse_dataset_scale_and_indexed_lookup_performance() -> None:
                 }
             )
 
-    batch = normalize_upstox_instruments(raw_rows, default_currency="INR")
+    # Omitting reference_date yields UNKNOWN status for expiry-bearing contracts,
+    # so live option resolution blocks them unless include_inactive=True.
+    unknown_batch = normalize_upstox_instruments(raw_rows[:2], default_currency="INR")
+    assert all(r.status.value == "UNKNOWN" for r in unknown_batch.records)
+    unknown_reg = InstrumentRegistry()
+    unknown_reg.replace_all(unknown_batch.records)
+    with pytest.raises(SymbolNotFoundError, match="inactive or expired"):
+        unknown_reg.resolve_option_contract(
+            underlying="NIFTY",
+            expiration_date=date(2026, 6, 25),
+            strike_price=18000,
+            option_type=OptionType.CALL,
+        )
+
+    batch = normalize_upstox_instruments(
+        raw_rows,
+        default_currency="INR",
+        reference_date=date(2026, 6, 1),
+    )
     reg = InstrumentRegistry()
     summary = reg.replace_all(batch.records)
     assert summary.total_records == 10000
@@ -148,6 +167,7 @@ def test_realistic_nse_dataset_scale_and_indexed_lookup_performance() -> None:
             expiration_date=date(2026, 6, 25),
             strike_price=18000 + (i * 20) * 50,
             option_type=OptionType.CALL,
+            reference_date=date(2026, 6, 1),
         )
         assert resolved.instrument_kind == InstrumentKind.OPTION
     elapsed = perf_counter() - t0

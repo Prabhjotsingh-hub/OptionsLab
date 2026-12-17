@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import io
 import json
+import unicodedata
 import zlib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -29,6 +30,7 @@ from market_data.instruments import (
 from market_data.normalization import normalize_decimal, normalize_optional_decimal
 
 UPSTOX_INSTRUMENTS_DOCS_URL = "https://upstox.com/developer/api-documentation/instruments/"
+UPSTOX_APPENDIX_PATTERN_URL = "https://upstox.com/developer/api-documentation/appendix/"
 UPSTOX_EXPIRED_INSTRUMENTS_DOCS_URL = (
     "https://upstox.com/developer/api-documentation/get-expired-option-contracts/"
 )
@@ -44,20 +46,24 @@ _DEFAULT_MAX_DECOMPRESSED_BYTES = 128 * 1024 * 1024
 _DEFAULT_MAX_RECORDS = 500_000
 _CHUNK_SIZE = 65_536
 
+# Verified against Upstox Developer API Appendix > Field Pattern (`NSE_EQ`, `NSE_FO`,
+# `NCD_FO`, `BSE_EQ`, `BSE_FO`, `BCD_FO`, `MCX_FO`, `NSE_COM`, `NSE_INDEX`,
+# `BSE_INDEX`, `MCX_INDEX`). Unsupported/unverified segments remain excluded.
 _SEGMENT_EXCHANGE_PREFIX: Mapping[str, str] = {
     "NSE_EQ": "NSE",
     "NSE_FO": "NSE",
     "NSE_INDEX": "NSE",
     "NSE_COM": "NSE",
+    "NCD_FO": "NSE",
     "BSE_EQ": "BSE",
     "BSE_FO": "BSE",
     "BSE_INDEX": "BSE",
+    "BCD_FO": "BSE",
     "MCX_FO": "MCX",
-    "NCDEX_FO": "NCDEX",
-    "CDE_FO": "NSE",
+    "MCX_INDEX": "MCX",
 }
 
-_KNOWN_EXCHANGES = frozenset({"NSE", "BSE", "MCX", "NCDEX"})
+_KNOWN_EXCHANGES = frozenset({"NSE", "BSE", "MCX"})
 
 _INSTRUMENT_TYPE_TO_KIND: Mapping[str, InstrumentKind] = {
     "EQ": InstrumentKind.EQUITY,
@@ -107,7 +113,10 @@ def _clean_optional_str(raw: object, field_name: str) -> str | None:
     stripped = raw.strip()
     if not stripped:
         return None
-    return _validate_clean_identifier(stripped, field_name)
+    try:
+        return _validate_clean_identifier(stripped, field_name)
+    except DomainValidationError as exc:
+        raise ProviderDataNormalizationError(str(exc)) from None
 
 
 def _clean_required_str(payload: Mapping[str, Any], field_name: str) -> str:
@@ -124,6 +133,44 @@ def _clean_required_str(payload: Mapping[str, Any], field_name: str) -> str:
         return _validate_clean_identifier(raw, field_name)
     except DomainValidationError as exc:
         raise ProviderDataNormalizationError(str(exc)) from None
+
+
+def _validate_upstox_instrument_key(payload: Mapping[str, Any], segment: str) -> str:
+    """Validate strict Upstox `<SEGMENT>|<TOKEN>` key format without silent trimming."""
+    if "instrument_key" not in payload or payload["instrument_key"] is None:
+        raise ProviderDataNormalizationError(
+            "Upstox instrument record missing required field 'instrument_key'."
+        )
+    raw = payload["instrument_key"]
+    if not isinstance(raw, str):
+        raise ProviderDataNormalizationError(
+            f"Upstox 'instrument_key' must be a string, not {type(raw).__name__}."
+        )
+    if not raw or raw != raw.strip():
+        raise ProviderDataNormalizationError(
+            "Upstox 'instrument_key' must be non-empty without leading or trailing whitespace."
+        )
+    if any(
+        (not ch.isprintable()) or ch in "\t\r\n" or unicodedata.category(ch) in {"Cc", "Cf"}
+        for ch in raw
+    ):
+        raise ProviderDataNormalizationError(
+            "Upstox 'instrument_key' contains disallowed control or non-printable characters."
+        )
+    if raw.count("|") != 1:
+        raise ProviderDataNormalizationError(
+            f"Upstox 'instrument_key' ({raw!r}) must contain exactly one '|' separator."
+        )
+    prefix, token_part = raw.split("|", 1)
+    if not prefix or not token_part or token_part != token_part.strip():
+        raise ProviderDataNormalizationError(
+            f"Upstox 'instrument_key' ({raw!r}) must have non-empty segment and token parts."
+        )
+    if prefix != segment:
+        raise ProviderDataNormalizationError(
+            f"Upstox 'instrument_key' prefix '{prefix}' does not match segment '{segment}'."
+        )
+    return raw
 
 
 def _parse_upstox_expiry_date(raw_expiry: object, *, required: bool) -> date | None:
@@ -230,6 +277,21 @@ def _resolve_status(
     suspended_keys: frozenset[str],
     reference_date: date | None,
 ) -> InstrumentStatus:
+    """Resolve lifecycle status using strict deterministic precedence:
+
+    1. Suspended (`suspended=True` or key in `suspended_keys`) -> `SUSPENDED`
+    2. Inactive (`is_active=False`) -> `INACTIVE`
+    3. Explicit non-ACTIVE `status` (`EXPIRED`, `SUSPENDED`, `INACTIVE`, `UNKNOWN`) -> exact value
+    4. Demonstrable expiry (`expiry_date < reference_date`) -> `EXPIRED` (overrides stale `ACTIVE`)
+    5. Explicit `status="ACTIVE"` when not expired on `reference_date` (or `reference_date` omitted)
+       -> `ACTIVE`
+    6. Implicit default when `status` omitted:
+       - With `expiry_date` present and `reference_date` provided (`expiry_date >= reference_date`)
+         -> `ACTIVE`
+       - With `expiry_date` present and `reference_date` omitted -> `UNKNOWN` (never fabricates
+         `ACTIVE` without knowing the evaluation date)
+       - Spot non-expiring instruments (`expiry_date is None`) -> `ACTIVE`
+    """
     raw_suspended = payload.get("suspended")
     if raw_suspended is not None and not isinstance(raw_suspended, bool):
         raise ProviderDataNormalizationError("Upstox 'suspended' flag must be a boolean or None.")
@@ -242,18 +304,28 @@ def _resolve_status(
     if raw_active is False:
         return InstrumentStatus.INACTIVE
 
+    explicit_status: InstrumentStatus | None = None
     raw_status = _clean_optional_str(payload.get("status"), "status")
     if raw_status is not None:
         upper_status = raw_status.upper()
         try:
-            return InstrumentStatus(upper_status)
+            explicit_status = InstrumentStatus(upper_status)
         except ValueError as exc:
             raise UnsupportedInstrumentError(
                 f"Unsupported Upstox instrument status '{raw_status}'."
             ) from exc
+        if explicit_status != InstrumentStatus.ACTIVE:
+            return explicit_status
 
-    if expiry_date is not None and reference_date is not None and expiry_date < reference_date:
-        return InstrumentStatus.EXPIRED
+    if expiry_date is not None:
+        if reference_date is not None:
+            if expiry_date < reference_date:
+                return InstrumentStatus.EXPIRED
+            return InstrumentStatus.ACTIVE
+        if explicit_status == InstrumentStatus.ACTIVE:
+            return InstrumentStatus.ACTIVE
+        return InstrumentStatus.UNKNOWN
+
     return InstrumentStatus.ACTIVE
 
 
@@ -274,7 +346,6 @@ def normalize_upstox_instrument_record(
             f"Upstox instrument record must be a mapping, not {type(payload).__name__}."
         )
 
-    instrument_key = _clean_required_str(payload, "instrument_key")
     exchange = _clean_required_str(payload, "exchange").upper()
     if exchange not in _KNOWN_EXCHANGES:
         raise UnsupportedInstrumentError(f"Unsupported exchange '{exchange}' in Upstox record.")
@@ -287,6 +358,8 @@ def normalize_upstox_instrument_record(
         raise ProviderDataNormalizationError(
             f"Conflicting Upstox exchange '{exchange}' and segment '{segment}'."
         )
+
+    instrument_key = _validate_upstox_instrument_key(payload, segment)
 
     raw_inst_type = _clean_required_str(payload, "instrument_type").upper()
     kind = _INSTRUMENT_TYPE_TO_KIND.get(raw_inst_type)
@@ -313,6 +386,10 @@ def normalize_upstox_instrument_record(
         if isinstance(exchange_token_raw, bool) or not isinstance(exchange_token_raw, (str, int)):
             raise ProviderDataNormalizationError(
                 "Upstox 'exchange_token' must be a string, int, or None."
+            )
+        if isinstance(exchange_token_raw, int) and exchange_token_raw < 0:
+            raise ProviderDataNormalizationError(
+                f"Upstox integer 'exchange_token' must be non-negative, got {exchange_token_raw}."
             )
         exchange_token = _clean_optional_str(str(exchange_token_raw), "exchange_token")
     else:
@@ -348,11 +425,6 @@ def normalize_upstox_instrument_record(
             raise UnsupportedInstrumentError(
                 f"Unsupported Upstox underlying_type '{raw_underlying_type}'."
             )
-
-    if "|" in instrument_key and not instrument_key.upper().startswith(f"{segment}|"):
-        raise ProviderDataNormalizationError(
-            f"Upstox instrument_key '{instrument_key}' prefix conflicts with segment '{segment}'."
-        )
 
     raw_weekly = payload.get("weekly")
     if raw_weekly is not None and not isinstance(raw_weekly, bool):

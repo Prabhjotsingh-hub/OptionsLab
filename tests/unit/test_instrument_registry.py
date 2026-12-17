@@ -261,7 +261,15 @@ class TestInstrumentRegistryOperations:
             strike=Decimal("24000"),
             status=InstrumentStatus.SUSPENDED,
         )
-        reg.ingest([nse_eq, bse_eq, ce_active, ce_expired, pe_suspended])
+        pe_unknown = _opt(
+            key="NSE_FO|48103",
+            symbol="NIFTY 24500 PE 26 MAR 26",
+            token="48103",
+            option_type=OptionType.PUT,
+            strike=Decimal("24500"),
+            status=InstrumentStatus.UNKNOWN,
+        )
+        reg.ingest([nse_eq, bse_eq, ce_active, ce_expired, pe_suspended, pe_unknown])
 
         # Ambiguous trading_symbol across exchanges vs qualified resolution
         with pytest.raises(AmbiguousInstrumentError):
@@ -326,13 +334,56 @@ class TestInstrumentRegistryOperations:
                 option_type=OptionType.PUT,
             )
 
+        with pytest.raises(SymbolNotFoundError, match="inactive or expired"):
+            reg.resolve_option_contract(
+                underlying="NIFTY",
+                expiration_date=date(2026, 3, 26),
+                strike_price=24500,
+                option_type=OptionType.PUT,
+            )
+        assert (
+            reg.resolve_option_contract(
+                underlying="NIFTY",
+                expiration_date=date(2026, 3, 26),
+                strike_price=24500,
+                option_type=OptionType.PUT,
+                include_inactive=True,
+            )
+            == pe_unknown
+        )
+
+        # Past-expiry guard via reference_date even if record status was marked ACTIVE
+        with pytest.raises(SymbolNotFoundError, match="inactive or expired"):
+            reg.resolve_option_contract(
+                underlying="NIFTY",
+                expiration_date=date(2026, 3, 26),
+                strike_price=24000,
+                option_type=OptionType.CALL,
+                reference_date=date(2026, 3, 27),
+            )
+        assert (
+            reg.resolve_option_contract(
+                underlying="NIFTY",
+                expiration_date=date(2026, 3, 26),
+                strike_price=24000,
+                option_type=OptionType.CALL,
+                reference_date=date(2026, 3, 26),
+            )
+            == ce_active
+        )
+
         # Indexed filtering returns deterministic order
         found = reg.find_instruments(
             underlying="NIFTY",
             instrument_kind=InstrumentKind.OPTION,
             include_inactive=True,
         )
-        assert found == (ce_expired, ce_active, pe_suspended)
+        assert found == (ce_expired, ce_active, pe_suspended, pe_unknown)
+        assert reg.find_instruments(
+            underlying="NIFTY",
+            instrument_kind=InstrumentKind.OPTION,
+            include_inactive=False,
+        ) == (ce_active,)
 
         # Invalid lookup params raise DomainValidationError
         with pytest.raises(DomainValidationError):

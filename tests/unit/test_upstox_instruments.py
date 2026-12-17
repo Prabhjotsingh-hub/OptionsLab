@@ -17,6 +17,7 @@ from market_data.instruments import (
     UnsupportedInstrumentError,
 )
 from market_data.providers.upstox_instruments import (
+    UPSTOX_APPENDIX_PATTERN_URL,
     UPSTOX_INSTRUMENTS_DOCS_URL,
     UPSTOX_INSTRUMENTS_VERIFIED_DATE,
     load_upstox_instruments_gzip,
@@ -54,10 +55,15 @@ class TestUpstoxFieldNormalization:
 
     def test_verified_docs_constants_present(self) -> None:
         assert UPSTOX_INSTRUMENTS_DOCS_URL.startswith("https://upstox.com/")
+        assert (
+            UPSTOX_APPENDIX_PATTERN_URL
+            == "https://upstox.com/developer/api-documentation/appendix/"
+        )
         assert UPSTOX_INSTRUMENTS_VERIFIED_DATE == "2026-12-17"
 
     def test_option_equity_index_and_future_normalization(self) -> None:
-        ce = normalize_upstox_instrument_record(_base_option_row())
+        ref_date = date(2026, 3, 20)
+        ce = normalize_upstox_instrument_record(_base_option_row(), reference_date=ref_date)
         assert ce.instrument_kind == InstrumentKind.OPTION
         assert ce.option_type == OptionType.CALL
         assert ce.expiration_date == date(2026, 3, 26)
@@ -74,16 +80,22 @@ class TestUpstoxFieldNormalization:
                 expiry="2026-04-02",
                 strike_price="24250.25",
                 trading_symbol="NIFTY 24250.25 PE 02 APR 26",
-            )
+            ),
+            reference_date=ref_date,
         )
         assert pe.option_type == OptionType.PUT
         assert pe.expiration_date == date(2026, 4, 2)
         assert pe.strike_price == Decimal("24250.25")
+        assert pe.status == InstrumentStatus.ACTIVE
 
         # IST timezone boundary: 2026-03-26T00:00:00+05:30 = 2026-03-25T18:30:00Z
         ist_midnight_ms = 1774463400000
-        ce_ist = normalize_upstox_instrument_record(_base_option_row(expiry=ist_midnight_ms))
+        ce_ist = normalize_upstox_instrument_record(
+            _base_option_row(expiry=ist_midnight_ms),
+            reference_date=ref_date,
+        )
         assert ce_ist.expiration_date == date(2026, 3, 26)
+        assert ce_ist.status == InstrumentStatus.ACTIVE
 
         eq = normalize_upstox_instrument_record(
             {
@@ -142,20 +154,84 @@ class TestUpstoxFieldNormalization:
         assert fut.expiration_date == date(2026, 3, 26)
 
     def test_status_suspended_inactive_and_expired_handling(self) -> None:
+        # Precedence 1: suspended flag or suspended_keys overrides everything else
         susp = normalize_upstox_instrument_record(
-            _base_option_row(),
+            _base_option_row(is_active=False, status="ACTIVE"),
             suspended_keys={"NSE_FO|48101"},
+            reference_date=date(2026, 3, 20),
         )
         assert susp.status == InstrumentStatus.SUSPENDED
 
-        inact = normalize_upstox_instrument_record(_base_option_row(is_active=False))
+        susp_flag = normalize_upstox_instrument_record(
+            _base_option_row(suspended=True, status="ACTIVE"),
+            reference_date=date(2026, 3, 20),
+        )
+        assert susp_flag.status == InstrumentStatus.SUSPENDED
+
+        # Precedence 2: is_active=False -> INACTIVE
+        inact = normalize_upstox_instrument_record(
+            _base_option_row(is_active=False, status="ACTIVE"),
+            reference_date=date(2026, 3, 20),
+        )
         assert inact.status == InstrumentStatus.INACTIVE
 
+        # Precedence 3: Explicit non-ACTIVE statuses preserved even for future expiry
+        for explicit_status, expected in (
+            ("EXPIRED", InstrumentStatus.EXPIRED),
+            ("SUSPENDED", InstrumentStatus.SUSPENDED),
+            ("INACTIVE", InstrumentStatus.INACTIVE),
+            ("UNKNOWN", InstrumentStatus.UNKNOWN),
+        ):
+            rec = normalize_upstox_instrument_record(
+                _base_option_row(status=explicit_status),
+                reference_date=date(2026, 3, 20),
+            )
+            assert rec.status == expected
+
+        # Precedence 4 (F-03): Expiry vs reference_date
         exp = normalize_upstox_instrument_record(
             _base_option_row(expiry="2026-02-26"),
             reference_date=date(2026, 3, 20),
         )
         assert exp.status == InstrumentStatus.EXPIRED
+
+        # Stale explicit status="ACTIVE" is overridden to EXPIRED when expiry < reference_date
+        stale_active_past_expiry = normalize_upstox_instrument_record(
+            _base_option_row(expiry="2026-02-26", status="ACTIVE"),
+            reference_date=date(2026, 3, 20),
+        )
+        assert stale_active_past_expiry.status == InstrumentStatus.EXPIRED
+
+        # Expiry on exact reference_date stays ACTIVE
+        exp_today = normalize_upstox_instrument_record(
+            _base_option_row(expiry="2026-03-26"),
+            reference_date=date(2026, 3, 26),
+        )
+        assert exp_today.status == InstrumentStatus.ACTIVE
+
+        # F-03: Omitting reference_date for expiry-bearing instruments does NOT fabricate ACTIVE
+        unknown_without_ref = normalize_upstox_instrument_record(
+            _base_option_row(expiry="2020-01-01")
+        )
+        assert unknown_without_ref.status == InstrumentStatus.UNKNOWN
+
+        # Explicit status="ACTIVE" without reference_date is retained as provider-asserted ACTIVE
+        explicit_active_without_ref = normalize_upstox_instrument_record(
+            _base_option_row(status="ACTIVE")
+        )
+        assert explicit_active_without_ref.status == InstrumentStatus.ACTIVE
+
+        # Non-expiring spot equity defaults to ACTIVE even when reference_date is None
+        spot_default = normalize_upstox_instrument_record(
+            {
+                "segment": "NSE_EQ",
+                "exchange": "NSE",
+                "instrument_type": "EQ",
+                "instrument_key": "NSE_EQ|INE839G01010",
+                "trading_symbol": "JOCIL",
+            }
+        )
+        assert spot_default.status == InstrumentStatus.ACTIVE
 
 
 class TestUpstoxValidationAndAdversarialCases:
@@ -187,7 +263,20 @@ class TestUpstoxValidationAndAdversarialCases:
             },
             {"exchange": "NSE", "segment": "BSE_EQ"},
             {"instrument_key": "BSE_FO|48101", "segment": "NSE_FO"},
+            {"instrument_key": "NSE_FO", "segment": "NSE_FO"},
+            {"instrument_key": "|48101", "segment": "NSE_FO"},
+            {"instrument_key": "NSE_FO|", "segment": "NSE_FO"},
+            {"instrument_key": "NSE_FO|48101|EXTRA", "segment": "NSE_FO"},
+            {"instrument_key": "NSE_FO||48101", "segment": "NSE_FO"},
+            {"instrument_key": " NSE_FO|48101", "segment": "NSE_FO"},
+            {"instrument_key": "NSE_FO|48101 ", "segment": "NSE_FO"},
+            {"instrument_key": "NSE_FO| 48101", "segment": "NSE_FO"},
+            {"instrument_key": "NSE_FO|48101\n", "segment": "NSE_FO"},
+            {"instrument_key": "nse_fo|48101", "segment": "NSE_FO"},
+            {"instrument_key": 12345, "segment": "NSE_FO"},
             {"trading_symbol": "BAD\u200bSYMBOL"},
+            {"isin": "BAD\x00ISIN"},
+            {"exchange_token": -1},
             {"strike_price": "1" + "0" * 1500},
             {"strike_price": "1E+2000000"},
             {"lot_size": "1E+10000000"},
@@ -196,6 +285,91 @@ class TestUpstoxValidationAndAdversarialCases:
     def test_invalid_upstox_records_rejected(self, bad_overrides: dict[str, object]) -> None:
         row = _base_option_row(**bad_overrides)
         with pytest.raises((ProviderDataNormalizationError, DomainValidationError)):
+            normalize_upstox_instrument_record(row)
+
+    @pytest.mark.parametrize(
+        ("segment", "exchange", "inst_type", "expected_kind", "key_token"),
+        [
+            ("NSE_EQ", "NSE", "EQ", InstrumentKind.EQUITY, "INE839G01010"),
+            ("NSE_FO", "NSE", "CE", InstrumentKind.OPTION, "48101"),
+            ("NSE_INDEX", "NSE", "INDEX", InstrumentKind.INDEX, "Nifty 50"),
+            ("NSE_COM", "NSE", "FUT", InstrumentKind.FUTURE, "5001"),
+            ("NCD_FO", "NSE", "FUT", InstrumentKind.FUTURE, "6001"),
+            ("BSE_EQ", "BSE", "EQ", InstrumentKind.EQUITY, "INE839G01010"),
+            ("BSE_FO", "BSE", "CE", InstrumentKind.OPTION, "848101"),
+            ("BSE_INDEX", "BSE", "INDEX", InstrumentKind.INDEX, "SENSEX"),
+            ("BCD_FO", "BSE", "FUT", InstrumentKind.FUTURE, "7001"),
+            ("MCX_FO", "MCX", "FUT", InstrumentKind.FUTURE, "8001"),
+            ("MCX_INDEX", "MCX", "INDEX", InstrumentKind.INDEX, "MCXBULLDEX"),
+        ],
+    )
+    def test_all_documented_upstox_segments_supported(
+        self,
+        segment: str,
+        exchange: str,
+        inst_type: str,
+        expected_kind: InstrumentKind,
+        key_token: str,
+    ) -> None:
+        row: dict[str, object] = {
+            "segment": segment,
+            "exchange": exchange,
+            "instrument_type": inst_type,
+            "instrument_key": f"{segment}|{key_token}",
+            "trading_symbol": f"SYM_{segment}",
+        }
+        if expected_kind in (InstrumentKind.OPTION, InstrumentKind.FUTURE):
+            row["expiry"] = "2026-06-25"
+            row["lot_size"] = 50
+            row["underlying_symbol"] = "UNDERLYING"
+        if expected_kind == InstrumentKind.OPTION:
+            row["strike_price"] = "1000"
+
+        rec = normalize_upstox_instrument_record(row, reference_date=date(2026, 6, 1))
+        assert rec.exchange == exchange
+        assert rec.segment == segment
+        assert rec.instrument_kind == expected_kind
+        assert rec.instrument_key == f"{segment}|{key_token}"
+
+    @pytest.mark.parametrize(
+        ("segment", "exchange"),
+        [
+            ("NCD_FO", "BSE"),
+            ("BCD_FO", "NSE"),
+            ("MCX_INDEX", "NSE"),
+            ("NSE_COM", "MCX"),
+        ],
+    )
+    def test_documented_segment_exchange_mismatch_rejected(
+        self,
+        segment: str,
+        exchange: str,
+    ) -> None:
+        row = _base_option_row(
+            segment=segment,
+            exchange=exchange,
+            instrument_key=f"{segment}|48101",
+        )
+        with pytest.raises(ProviderDataNormalizationError, match="Conflicting"):
+            normalize_upstox_instrument_record(row)
+
+    @pytest.mark.parametrize(
+        ("segment", "exchange"),
+        [
+            ("CDE_FO", "NSE"),
+            ("CDE_FO", "BSE"),
+            ("NCDEX_FO", "NSE"),
+            ("NCDEX_FO", "NCDEX"),
+            ("UNKNOWN_SEG", "NSE"),
+        ],
+    )
+    def test_undocumented_segments_raise_unsupported(self, segment: str, exchange: str) -> None:
+        row = _base_option_row(
+            segment=segment,
+            exchange=exchange,
+            instrument_key=f"{segment}|48101",
+        )
+        with pytest.raises(UnsupportedInstrumentError):
             normalize_upstox_instrument_record(row)
 
     def test_unsupported_types_and_segments_handling(self) -> None:
@@ -221,6 +395,9 @@ class TestUpstoxValidationAndAdversarialCases:
             load_upstox_instruments_json(b'{"not": "a list"}')
         with pytest.raises(ProviderDataNormalizationError, match="UTF-8"):
             load_upstox_instruments_json(b"\xff\xfe")
+        deep_json = (b"[" * 5000) + (b"]" * 5000)
+        with pytest.raises(ProviderDataNormalizationError, match="malformed"):
+            load_upstox_instruments_json(deep_json)
 
         with pytest.raises(ProviderDataNormalizationError, match="empty"):
             load_upstox_instruments_gzip(b"")
@@ -231,6 +408,9 @@ class TestUpstoxValidationAndAdversarialCases:
         # Truncated gzip stream
         with pytest.raises(ProviderDataNormalizationError, match="Corrupt or truncated gzip"):
             load_upstox_instruments_gzip(valid_gz[:-5])
+        # Trailing garbage bytes after valid gzip stream
+        with pytest.raises(ProviderDataNormalizationError, match="Corrupt or truncated gzip"):
+            load_upstox_instruments_gzip(valid_gz + b"TRAILING")
 
         # Gzip-bomb defense: small compressed payload expanding beyond max_decompressed_bytes
         huge_rows = [_base_option_row(instrument_key=f"NSE_FO|{i}") for i in range(400)]
