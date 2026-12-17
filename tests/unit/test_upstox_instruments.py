@@ -277,6 +277,7 @@ class TestUpstoxValidationAndAdversarialCases:
             {"trading_symbol": "BAD\u200bSYMBOL"},
             {"isin": "BAD\x00ISIN"},
             {"exchange_token": -1},
+            {"exchange_token": "-123"},
             {"strike_price": "1" + "0" * 1500},
             {"strike_price": "1E+2000000"},
             {"lot_size": "1E+10000000"},
@@ -285,6 +286,94 @@ class TestUpstoxValidationAndAdversarialCases:
     def test_invalid_upstox_records_rejected(self, bad_overrides: dict[str, object]) -> None:
         row = _base_option_row(**bad_overrides)
         with pytest.raises((ProviderDataNormalizationError, DomainValidationError)):
+            normalize_upstox_instrument_record(row)
+
+    @pytest.mark.parametrize(
+        ("segment", "exchange", "instrument_key"),
+        [
+            ("NSE_EQ", "NSE", "NSE_EQ|INE839G01010"),
+            ("NSE_FO", "NSE", "NSE_FO|48101"),
+            ("NSE_INDEX", "NSE", "NSE_INDEX|Nifty 50"),
+            ("BSE_INDEX", "BSE", "BSE_INDEX|BSE SENSEX 50"),
+            ("MCX_FO", "MCX", "MCX_FO|CRUDEOIL_1"),
+            ("NSE_FO", "NSE", "NSE_FO|ABC_123 DEF"),
+        ],
+    )
+    def test_valid_upstox_instrument_key_tokens_accepted(
+        self,
+        segment: str,
+        exchange: str,
+        instrument_key: str,
+    ) -> None:
+        row = _base_option_row(
+            segment=segment,
+            exchange=exchange,
+            instrument_key=instrument_key,
+        )
+        rec = normalize_upstox_instrument_record(row, reference_date=date(2026, 3, 20))
+        assert rec.instrument_key == instrument_key
+
+    @pytest.mark.parametrize(
+        "bad_instrument_key",
+        [
+            "NSE_FO|ABC/DEF",
+            "NSE_FO|ABC-DEF",
+            "NSE_FO|ABC.DEF",
+            "NSE_FO|ABC:DEF",
+            "NSE_FO|ABC,NSE_FO|DEF",
+            "NSE_FO|ABC@123",
+            "NSE_FO|   ",
+            "NSE_FO| 48101",
+            "NSE_FO|48101 ",
+            "NSE_FO|ABC\tDEF",
+            "NSE_FO|αβγ",
+        ],
+    )
+    def test_invalid_upstox_instrument_key_tokens_rejected(self, bad_instrument_key: str) -> None:
+        row = _base_option_row(segment="NSE_FO", exchange="NSE", instrument_key=bad_instrument_key)
+        with pytest.raises(ProviderDataNormalizationError):
+            normalize_upstox_instrument_record(row)
+
+    @pytest.mark.parametrize(
+        ("raw_token", "expected_token"),
+        [
+            (0, "0"),
+            ("0", "0"),
+            (48101, "48101"),
+            ("48101", "48101"),
+            ("00123", "00123"),
+            (None, None),
+            ("   ", None),
+        ],
+    )
+    def test_valid_exchange_token_cases_preserved(
+        self,
+        raw_token: object,
+        expected_token: str | None,
+    ) -> None:
+        row = _base_option_row(exchange_token=raw_token)
+        rec = normalize_upstox_instrument_record(row, reference_date=date(2026, 3, 20))
+        assert rec.exchange_token == expected_token
+
+    @pytest.mark.parametrize(
+        "bad_token",
+        [
+            -1,
+            -123,
+            "-1",
+            "-123",
+            " -123 ",
+            "-001",
+            "-12.5",
+            "-1E+5",
+            True,
+            False,
+            12.5,
+        ],
+    )
+    def test_invalid_exchange_token_cases_rejected(self, bad_token: object) -> None:
+        row = _base_option_row(exchange_token=bad_token)
+        with pytest.raises(ProviderDataNormalizationError):
             normalize_upstox_instrument_record(row)
 
     @pytest.mark.parametrize(

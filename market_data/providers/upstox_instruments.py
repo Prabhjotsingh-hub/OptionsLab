@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import io
 import json
+import re
 import unicodedata
 import zlib
 from collections.abc import Iterable, Mapping
@@ -45,6 +46,10 @@ _DEFAULT_MAX_COMPRESSED_BYTES = 64 * 1024 * 1024
 _DEFAULT_MAX_DECOMPRESSED_BYTES = 128 * 1024 * 1024
 _DEFAULT_MAX_RECORDS = 500_000
 _CHUNK_SIZE = 65_536
+
+# Upstox Field Pattern Appendix permits `[\w ]+` (ASCII word chars and internal spaces) for token.
+_UPSTOX_KEY_TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9_ ]+\Z")
+_NEGATIVE_NUMERIC_STR_PATTERN = re.compile(r"^-\d+(?:\.\d+)?(?:[Ee][+-]?\d+)?\Z")
 
 # Verified against Upstox Developer API Appendix > Field Pattern (`NSE_EQ`, `NSE_FO`,
 # `NCD_FO`, `BSE_EQ`, `BSE_FO`, `BCD_FO`, `MCX_FO`, `NSE_COM`, `NSE_INDEX`,
@@ -169,6 +174,11 @@ def _validate_upstox_instrument_key(payload: Mapping[str, Any], segment: str) ->
     if prefix != segment:
         raise ProviderDataNormalizationError(
             f"Upstox 'instrument_key' prefix '{prefix}' does not match segment '{segment}'."
+        )
+    if _UPSTOX_KEY_TOKEN_PATTERN.fullmatch(token_part) is None:
+        raise ProviderDataNormalizationError(
+            f"Upstox 'instrument_key' token '{token_part}' violates "
+            "Upstox Field Pattern Appendix rules."
         )
     return raw
 
@@ -392,6 +402,14 @@ def normalize_upstox_instrument_record(
                 f"Upstox integer 'exchange_token' must be non-negative, got {exchange_token_raw}."
             )
         exchange_token = _clean_optional_str(str(exchange_token_raw), "exchange_token")
+        if (
+            exchange_token is not None
+            and _NEGATIVE_NUMERIC_STR_PATTERN.fullmatch(exchange_token) is not None
+            and any(ch in "123456789" for ch in exchange_token)
+        ):
+            raise ProviderDataNormalizationError(
+                f"Upstox 'exchange_token' must be non-negative, got {exchange_token!r}."
+            )
     else:
         exchange_token = None
 
