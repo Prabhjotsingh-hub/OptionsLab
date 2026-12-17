@@ -9,12 +9,24 @@ from market_data.providers.base_http import (
     validate_https_base_url,
 )
 from market_data.providers.mock import MockMarketDataProvider
+from market_data.providers.upstox_instruments import (
+    UpstoxNormalizationBatchResult,
+    load_upstox_instruments_gzip,
+    load_upstox_instruments_json,
+    normalize_upstox_instrument_record,
+    normalize_upstox_instruments,
+)
 
 __all__ = [
     "AccessTokenProvider",
     "BearerAccessTokenProvider",
     "HttpMarketDataTransport",
     "MockMarketDataProvider",
+    "UpstoxNormalizationBatchResult",
+    "load_upstox_instruments_gzip",
+    "load_upstox_instruments_json",
+    "normalize_upstox_instrument_record",
+    "normalize_upstox_instruments",
     "parse_retry_after_seconds",
     "validate_https_base_url",
 ]

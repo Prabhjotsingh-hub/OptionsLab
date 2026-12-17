@@ -3,6 +3,16 @@
 from __future__ import annotations
 
 from market_data.cache import InMemoryMarketDataCache
+from market_data.instruments import (
+    AmbiguousInstrumentError,
+    CanonicalInstrumentRecord,
+    InstrumentKind,
+    InstrumentRegistry,
+    InstrumentRegistryStateError,
+    InstrumentStatus,
+    RegistryIngestionSummary,
+    UnsupportedInstrumentError,
+)
 from market_data.normalization import (
     normalize_decimal,
     normalize_historical_ohlcv_series,
@@ -32,18 +42,26 @@ from market_data.providers.mock import MockMarketDataProvider
 from market_data.service import MarketDataService, TimeoutAwareMarketDataProvider
 
 __all__ = [
+    "AmbiguousInstrumentError",
+    "CanonicalInstrumentRecord",
     "ClosableMarketDataProvider",
     "InMemoryMarketDataCache",
+    "InstrumentKind",
+    "InstrumentRegistry",
+    "InstrumentRegistryStateError",
+    "InstrumentStatus",
     "MarketDataCache",
     "MarketDataProvider",
     "MarketDataService",
     "MockMarketDataProvider",
     "RateLimitPolicy",
+    "RegistryIngestionSummary",
     "RetryPolicy",
     "SlidingWindowRateLimiter",
     "StalenessPolicy",
     "TimeoutAwareMarketDataProvider",
     "TimeoutPolicy",
+    "UnsupportedInstrumentError",
     "normalize_decimal",
     "normalize_historical_ohlcv_series",
     "normalize_market_quote",
