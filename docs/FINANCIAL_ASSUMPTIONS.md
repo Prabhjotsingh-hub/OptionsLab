@@ -1,6 +1,6 @@
 # OptionsLab — Financial Assumptions & Quantitative Conventions
 
-This document defines the canonical financial precision rules, unit semantics, cash-flow sign conventions, expiry payoff formulas, strategy/grid conventions, Black-Scholes-Merton theoretical pricing and Greeks contracts, volatility analytics conventions, temporal conventions, and scope boundaries enforced by OptionsLab through Phase 6.
+This document defines the canonical financial precision rules, unit semantics, cash-flow sign conventions, expiry payoff formulas, strategy/grid conventions, Black-Scholes-Merton theoretical pricing and Greeks contracts, volatility analytics conventions, market-data normalization boundaries, temporal conventions, and scope boundaries enforced by OptionsLab through Phase 7.3.
 
 ---
 
@@ -208,9 +208,20 @@ For each leg $i \in \{0, \dots, n - 1\}$ with direction sign $d_i \in \{+1, -1\}
 
 ---
 
-## 5. Explicitly Deferred Functionality
+## 5. Phase 7 Market Data Normalization, Latency & Analytics Integration (`market_data/`)
+
+- **Adapter-Boundary Decimal Conversion**: Raw external provider values (`Decimal`, `int`, numeric `str`, or finite JSON `float`) are converted to finite `Decimal` (`Decimal(str(x))` for `float`) strictly inside `market_data/normalization.py` before entering `core/` models or engines; `bool`, `NaN`, `Infinity`, and blank strings raise `ProviderDataNormalizationError`.
+- **Non-Fabrication & Contract Fidelity**: Missing `bid`, `ask`, `last_price`, `bid_size`, `ask_size`, `volume`, `open_interest`, and `adjusted_close` remain `None` (never zero-filled). `OptionContract` requires explicit `multiplier > 0` and preserves true `exercise_style` (`AMERICAN` options are never relabeled as `EUROPEAN`).
+- **Observed vs. Provider-Reported vs. Computed Values**: Observed market quotes (`MarketQuote`, `OHLCVBar`, `UnderlyingQuote`), provider-reported analytics (`OptionChainEntry.provider_*`), and OptionsLab theoretical calculations (`BsmPricingResult`, `BsmGreeksResult`, `VolatilitySmile`, `VolatilitySkewResult`, `VolatilitySurface`) remain strictly separated.
+- **Timezone & Latency Discipline**: Naive timestamps are rejected unless an explicit provider timezone (`default_tz`) is supplied at normalization time for UTC conversion. `DELAYED` quotes require `delay_seconds > 0`; `REAL_TIME` is never inferred from missing delay metadata.
+- **Caching, Timeouts & Staleness**: `MarketDataService` evaluates `StalenessPolicy` on quotes and option chains before caching and keys caches by `(provider_id, symbol, interval, start, end)` / `(provider_id, symbol, expiration_date)` (with shared-cache symbol invalidation) so stale or timed-out responses are never cached. `TimeoutPolicy.total_timeout_seconds` is enforced end-to-end across rate-limit waits, deadline-bounded provider-lock acquisition, retry backoffs, attempt boundaries, and post-return deadline verification; concurrent calls sharing a `TimeoutAwareMarketDataProvider` are serialized across `apply_timeout_policy()` and provider execution via a deadline-bounded provider-scoped `RLock` registry (weakref/service-lifetime-tracked to avoid unsafe `id()` reuse or permanent lock retention, with a 256-entry bounded LRU fallback only for unowned non-weak-referenceable providers; synchronous providers without `TimeoutAwareMarketDataProvider` cannot be forcibly preempted mid-call). `build_volatility_smile_from_chain` and `build_volatility_surface_from_chain` independently validate `chain.underlying_quote` quality (`INDICATIVE`, `PARTIAL`, `SUSPECT` always rejected; `STALE` gated by `allow_stale_quotes`) and age against `chain.valuation_timestamp` before extracting observed spot.
+
+---
+
+## 6. Explicitly Deferred Functionality
 
 The following capabilities remain deferred to subsequent authorized phases:
+- External live HTTP/REST market-data adapters (Stage 7.4).
 - Multi-leg strategy Greeks aggregation and volatility interpolation/extrapolation.
 - Alternative pre-expiry pricing models (dividend-adjusted BSM, binomial trees, Monte Carlo).
-- External market data ingestion, database persistence, portfolio VaR/Expected Shortfall, and Streamlit payoff charts.
+- Database persistence, portfolio VaR/Expected Shortfall, and Streamlit payoff charts.

@@ -1,8 +1,21 @@
-"""Provider-independent market data protocols, policies, caching, and mock providers."""
+"""Provider-independent market data protocols, policies, normalization, and service."""
 
 from __future__ import annotations
 
 from market_data.cache import InMemoryMarketDataCache
+from market_data.normalization import (
+    normalize_decimal,
+    normalize_historical_ohlcv_series,
+    normalize_market_quote,
+    normalize_ohlcv_bar,
+    normalize_option_chain_entry,
+    normalize_option_chain_snapshot,
+    normalize_option_contract,
+    normalize_optional_decimal,
+    normalize_timestamp,
+    normalize_underlying_asset,
+    normalize_underlying_quote,
+)
 from market_data.policies import (
     RateLimitPolicy,
     RetryPolicy,
@@ -12,15 +25,29 @@ from market_data.policies import (
 )
 from market_data.protocols import MarketDataCache, MarketDataProvider
 from market_data.providers.mock import MockMarketDataProvider
+from market_data.service import MarketDataService, TimeoutAwareMarketDataProvider
 
 __all__ = [
     "InMemoryMarketDataCache",
     "MarketDataCache",
     "MarketDataProvider",
+    "MarketDataService",
     "MockMarketDataProvider",
     "RateLimitPolicy",
     "RetryPolicy",
     "SlidingWindowRateLimiter",
     "StalenessPolicy",
+    "TimeoutAwareMarketDataProvider",
     "TimeoutPolicy",
+    "normalize_decimal",
+    "normalize_historical_ohlcv_series",
+    "normalize_market_quote",
+    "normalize_ohlcv_bar",
+    "normalize_option_chain_entry",
+    "normalize_option_chain_snapshot",
+    "normalize_option_contract",
+    "normalize_optional_decimal",
+    "normalize_timestamp",
+    "normalize_underlying_asset",
+    "normalize_underlying_quote",
 ]

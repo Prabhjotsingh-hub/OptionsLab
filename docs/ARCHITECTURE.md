@@ -80,14 +80,15 @@ flowchart TD
 ### A. Domain Layer (`core/`)
 - **Responsibility**: Defines the canonical financial vocabulary, data contracts, unit semantics, structural invariants, and pure deterministic quantitative payoff, strategy, grid, and theoretical pricing engines of OptionsLab.
 - **Modules**:
-  - `core/enums.py`: Domain enumerations (`AssetCategory`, `OptionType`, `ExerciseStyle`, `SettlementType`, `PositionDirection`, `Moneyness`, `BoundStatus`, `BreakEvenStatus`, `BreakEvenStructureKind`, `StrategyBreakEvenStatus`, `GridGenerationMode`, `DataQualityStatus`, `QuotePriceSource`, `CalculationType`, `CalculationStatus`, `Environment`, `LogLevel`).
-  - `core/exceptions.py`: Typed exception hierarchy rooted at `OptionsLabError` and `DomainError` (`DomainValidationError`, `CurrencyMismatchError`, `StrategyConsistencyError`, `QuoteConsistencyError`, `PayoffCalculationError`, `UnsupportedContractError`, `PricingCalculationError`, `ConfigurationError`).
+  - `core/enums.py`: Domain enumerations (`AssetCategory`, `BarInterval`, `OptionType`, `ExerciseStyle`, `SettlementType`, `PositionDirection`, `Moneyness`, `BoundStatus`, `BreakEvenStatus`, `BreakEvenStructureKind`, `StrategyBreakEvenStatus`, `GridGenerationMode`, `DataLatencyClass`, `DataQualityStatus`, `QuotePriceSource`, `TradingSessionStatus`, `CalculationType`, `CalculationStatus`, `Environment`, `LogLevel`).
+  - `core/exceptions.py`: Typed exception hierarchy rooted at `OptionsLabError`, `DomainError` (`DomainValidationError`, `CurrencyMismatchError`, `StrategyConsistencyError`, `QuoteConsistencyError`, `PayoffCalculationError`, `UnsupportedContractError`, `PricingCalculationError`), `ConfigurationError`, and `MarketDataError` (`ProviderAuthenticationError`, `ProviderRateLimitError`, `ProviderTimeoutError`, `ProviderUnavailableError`, `SymbolNotFoundError`, `ProviderDataNormalizationError`).
   - `core/validators.py`: Deterministic validation primitives for identifiers, trading symbols, ISO 4217 currency codes, strict `Decimal` coercion (rejecting binary `float`), immutable `MappingProxyType` metadata wrapping, calendar `date` enforcement, UTC timestamp normalization, and `calculation_decimal_context()`.
   - `core/models/asset.py`: `UnderlyingAsset` entity.
   - `core/models/option.py`: `OptionContract` entity.
   - `core/models/position.py`: `OptionPosition` entity with unit/contract/total gross premium and signed cash-flow properties.
   - `core/models/strategy.py`: `StrategyLeg` and `Strategy` entities with cross-leg consistency validation and cash-flow aggregates.
   - `core/models/market.py`: `MarketQuote` entity with non-fabricated optional price handling, price/size consistency rules, and `mid_price` / `spread` properties.
+  - `core/models/market_data.py`: Pure Phase 7.1 market-data domain contracts (`ProviderCapabilities`, `ProviderHealthStatus`, `OHLCVBar`, `HistoricalOHLCVSeries`, `UnderlyingQuote`, `OptionChainEntry`, `OptionChainSnapshot`).
   - `core/models/result.py`: `CalculationResult` envelope and strongly typed metadata/payload structures.
   - `core/models/payoff.py`: `PayoffPoint`, `BreakEvenResult`, `PayoffBound`, and `PositionPayoffReport` value objects.
   - `core/models/strategy_payoff.py`: `LegPayoffPoint`, `StrategyPayoffPoint`, `StrategyBreakEvenSegment`, `StrategyBreakEvenResult`, and `StrategyPayoffReport` value objects.
@@ -110,12 +111,22 @@ flowchart TD
   - `config/settings.py`: `AppSettings` (via `pydantic-settings`) and `load_settings()` factory translating validation errors into sanitized `ConfigurationError` instances.
   - `config/logging_config.py`: `StructuredLogFormatter`, `OptionsLabStreamHandler`, `configure_logging()`, `get_logger()`, and `redact_sensitive_text()`.
 
-### C. Presentation Layer (`app/`)
+### C. Market Data Infrastructure Layer (`market_data/`)
+- **Responsibility**: Provides provider-independent market-data protocols, execution/staleness/rate-limit policies, bounded TTL/LRU caching, strict payload normalization, deterministic mock providers, and analytics orchestration outside `core/`.
+- **Modules**:
+  - `market_data/protocols.py`: `MarketDataProvider` and `MarketDataCache[T]` structural typing protocols.
+  - `market_data/policies.py`: `RetryPolicy`, `TimeoutPolicy`, `RateLimitPolicy`, `SlidingWindowRateLimiter`, and `StalenessPolicy`.
+  - `market_data/cache.py`: Thread-safe `InMemoryMarketDataCache[T]` with exact TTL expiration and LRU eviction.
+  - `market_data/normalization.py`: Pure adapter-boundary conversion from raw external payloads into `Decimal`/UTC domain models (`normalize_decimal`, `normalize_timestamp`, `normalize_underlying_asset`, `normalize_market_quote`, `normalize_ohlcv_bar`, `normalize_historical_ohlcv_series`, `normalize_underlying_quote`, `normalize_option_contract`, `normalize_option_chain_entry`, `normalize_option_chain_snapshot`).
+  - `market_data/service.py`: Thread-safe `MarketDataService` (plus `TimeoutAwareMarketDataProvider` cooperative per-call timeout protocol) orchestrating shared-cache symbol invalidation, bounded rate-limiting, retries, end-to-end `TimeoutPolicy.total_timeout_seconds` budget enforcement (across rate-limit waits, deadline-bounded provider-lock acquisition, retry backoffs, attempt boundaries, and post-return deadline recheck), staleness/quality checks, and integration bridges to `core.pricing`, `core.greeks`, and `core.volatility`. Concurrent calls sharing a `TimeoutAwareMarketDataProvider` are serialized across `apply_timeout_policy()` and operation execution via a deadline-bounded provider-scoped `RLock` registry (weakref/lifetime-tracked across service instances, with a 256-entry bounded LRU fallback only for unowned non-weak-referenceable providers); synchronous providers without `TimeoutAwareMarketDataProvider` cannot be forcibly preempted mid-call in Python.
+  - `market_data/providers/mock.py`: Deterministic, network-free `MockMarketDataProvider`.
+
+### D. Presentation Layer (`app/`)
 - **Responsibility**: Renders user-facing Streamlit views and application health state by consuming validated configuration and domain contracts.
 - **Modules**:
   - `app/main.py`: Minimal Streamlit application displaying system health status and sanitized environment metadata.
 
-### D. Quality Layer (`tests/`)
+### E. Quality Layer (`tests/`)
 - **Responsibility**: Enforces domain invariants, payoff engine mathematics, configuration failure modes, logging idempotency, credential redaction, architectural import boundaries, and headless UI startup.
 
 ---
@@ -124,10 +135,10 @@ flowchart TD
 
 1. **`core/` is the innermost layer**:
    - `core/` depends only on the Python 3.12 standard library and `pydantic`.
-   - `core/` **must never** import `streamlit`, `sqlalchemy`, `psycopg`, `config`, or `app`.
-   - This rule is enforced automatically by `test_domain_layer_has_zero_forbidden_dependencies` in `tests/integration/test_foundation_integration.py`.
-2. **`config/` depends inward on `core/`**:
-   - `config/` reuses `core.enums`, `core.exceptions`, and `core.validators`.
-   - `config/` never imports `app/` or `streamlit`.
-3. **`app/` depends on `config/` and `core/`**:
+   - `core/` **must never** import `streamlit`, `sqlalchemy`, `psycopg`, `config`, `app`, or `market_data`.
+   - This rule is enforced automatically by `test_domain_layer_has_zero_forbidden_dependencies` in `tests/integration/test_foundation_integration.py` and `test_market_data_exports_and_architecture_boundaries` in `tests/unit/test_market_data_provider_protocols.py`.
+2. **`config/` and `market_data/` depend inward on `core/`**:
+   - `config/` reuses `core.enums`, `core.exceptions`, and `core.validators` and never imports `app/` or `streamlit`.
+   - `market_data/` depends inward on `core/` (and never `streamlit`, `sqlalchemy`, or `psycopg`).
+3. **`app/` depends on `config/`, `market_data/`, and `core/`**:
    - `app/main.py` orchestrates startup initialization and UI rendering without duplicating validation rules.

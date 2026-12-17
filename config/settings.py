@@ -44,6 +44,13 @@ class AppSettings(BaseSettings):
     db_user: str = "optionslab_user"
     db_password: SecretStr | None = None
 
+    # Optional market-data provider configuration (Stage 7.3; mock/offline default)
+    market_data_provider: str = "mock"
+    market_data_api_key: SecretStr | None = None
+    market_data_api_secret: SecretStr | None = None
+    market_data_timeout_seconds: int = Field(default=15, ge=1, le=300)
+    market_data_cache_ttl_seconds: int = Field(default=60, ge=1, le=86400)
+
     # Optional runtime bind configuration
     host: str = "127.0.0.1"
     port: int = Field(default=8501, ge=1, le=65535)
@@ -92,10 +99,11 @@ class AppSettings(BaseSettings):
     def _validate_db_user(cls, value: object) -> str:
         return validate_non_blank_text(value, "db_user")
 
-    @field_validator("host", mode="before")
+    @field_validator("host", "market_data_provider", mode="before")
     @classmethod
-    def _validate_host(cls, value: object) -> str:
-        return validate_non_blank_text(value, "host")
+    def _validate_host(cls, value: object, info: object) -> str:
+        field_name = getattr(info, "field_name", "host")
+        return validate_non_blank_text(value, str(field_name))
 
     @model_validator(mode="after")
     def _validate_environment_safety(self) -> AppSettings:
