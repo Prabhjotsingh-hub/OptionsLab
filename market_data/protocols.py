@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Protocol, TypeVar, runtime_checkable
+from types import TracebackType
+from typing import Protocol, Self, TypeVar, runtime_checkable
 
 from core.enums import BarInterval
 from core.models.asset import UnderlyingAsset
@@ -84,4 +85,26 @@ class MarketDataCache(Protocol[T]):
 
     def clear(self) -> None:
         """Remove all entries from the cache."""
+        ...
+
+
+@runtime_checkable
+class ClosableMarketDataProvider(Protocol):
+    """Optional lifecycle protocol for providers managing HTTP clients or sockets."""
+
+    def close(self) -> None:
+        """Release underlying transport resources idempotently."""
+        ...
+
+    def __enter__(self) -> Self:
+        """Enter resource-managed provider context and return self."""
+        ...
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Exit resource-managed provider context and close resources."""
         ...

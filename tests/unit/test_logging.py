@@ -143,3 +143,27 @@ def test_redact_sensitive_text_helper() -> None:
     assert "p@ssw0rd" not in redacted
     assert "my_secret" not in redacted
     assert "[REDACTED]" in redacted
+
+
+def test_redact_sensitive_text_covers_market_data_auth_fields() -> None:
+    """Verify provider HTTP headers and auth tokens are redacted while Bearer format holds."""
+    secrets = [
+        "req_tok_val_111",
+        "acc_tok_val_222",
+        "feed_tok_val_333",
+        "auth_code_val_444",
+        "x_api_key_val_555",
+        "auth_hdr_raw_666",
+        "auth_basic_val_777",
+    ]
+    sample = (
+        f'request_token={secrets[0]} access_token="{secrets[1]}" '
+        f"feed_token='{secrets[2]}' auth_code={secrets[3]} "
+        f"x-api-key: {secrets[4]} authorization: {secrets[5]} "
+        f"Authorization: Basic {secrets[6]} Authorization: Bearer tok_bearer_888"
+    )
+    redacted = redact_sensitive_text(sample)
+    for item in [*secrets, "tok_bearer_888"]:
+        assert item not in redacted
+    assert "Authorization: Bearer [REDACTED]" in redacted
+    assert "Authorization: Basic [REDACTED]" in redacted

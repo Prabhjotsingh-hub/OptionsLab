@@ -23,11 +23,16 @@ from market_data.policies import (
     StalenessPolicy,
     TimeoutPolicy,
 )
-from market_data.protocols import MarketDataCache, MarketDataProvider
+from market_data.protocols import (
+    ClosableMarketDataProvider,
+    MarketDataCache,
+    MarketDataProvider,
+)
 from market_data.providers.mock import MockMarketDataProvider
 from market_data.service import MarketDataService, TimeoutAwareMarketDataProvider
 
 __all__ = [
+    "ClosableMarketDataProvider",
     "InMemoryMarketDataCache",
     "MarketDataCache",
     "MarketDataProvider",

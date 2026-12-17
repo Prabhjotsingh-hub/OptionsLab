@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import traceback
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -21,6 +22,11 @@ def test_settings_defaults_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
         "OPTIONSLAB_DEBUG",
         "OPTIONSLAB_LOG_LEVEL",
         "OPTIONSLAB_DB_PASSWORD",
+        "OPTIONSLAB_MARKET_DATA_PROVIDER",
+        "OPTIONSLAB_MARKET_DATA_API_KEY",
+        "OPTIONSLAB_MARKET_DATA_API_SECRET",
+        "OPTIONSLAB_MARKET_DATA_ACCESS_TOKEN",
+        "OPTIONSLAB_MARKET_DATA_CONNECT_TIMEOUT_SECONDS",
     ]:
         monkeypatch.delenv(key, raising=False)
 
@@ -32,6 +38,9 @@ def test_settings_defaults_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.log_level == LogLevel.INFO
     assert settings.db_port == 5432
     assert settings.db_password is None
+    assert settings.market_data_provider == "mock"
+    assert settings.market_data_access_token is None
+    assert settings.market_data_connect_timeout_seconds is None
 
 
 def test_settings_environment_variable_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -109,3 +118,96 @@ def test_load_settings_never_leaks_raw_input_values_in_traceback(
     assert sensitive_bad_input not in formatted_tb
     assert "ultra_secret_db_password_12345" not in formatted_tb
     assert "input_value=" not in formatted_tb
+
+
+def test_market_data_provider_and_access_token_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify additive provider selection, optional access_token, and timeout bounds."""
+    token_secret = "upstox_daily_secret_token_99999"
+    monkeypatch.setenv("OPTIONSLAB_MARKET_DATA_PROVIDER", " Upstox ")
+    monkeypatch.setenv("OPTIONSLAB_MARKET_DATA_ACCESS_TOKEN", token_secret)
+    monkeypatch.setenv("OPTIONSLAB_MARKET_DATA_CONNECT_TIMEOUT_SECONDS", "3")
+    monkeypatch.setenv("OPTIONSLAB_MARKET_DATA_TIMEOUT_SECONDS", "10")
+
+    settings = load_settings()
+    assert settings.market_data_provider == "upstox"
+    assert settings.market_data_connect_timeout_seconds == 3
+    assert settings.market_data_timeout_seconds == 10
+    assert settings.market_data_access_token is not None
+    assert settings.market_data_access_token.get_secret_value() == token_secret
+    assert token_secret not in repr(settings)
+    assert token_secret not in str(settings)
+    assert token_secret not in str(settings.safe_display_summary())
+
+    # Reject unknown provider, blank token, or connect > read/total timeout
+    monkeypatch.setenv("OPTIONSLAB_MARKET_DATA_PROVIDER", "unsupported_vendor")
+    with pytest.raises(ConfigurationError, match="Invalid application configuration"):
+        load_settings()
+
+    monkeypatch.setenv("OPTIONSLAB_MARKET_DATA_PROVIDER", "upstox")
+    monkeypatch.setenv("OPTIONSLAB_MARKET_DATA_ACCESS_TOKEN", "   ")
+    with pytest.raises(ConfigurationError, match="Invalid application configuration"):
+        load_settings()
+
+    monkeypatch.delenv("OPTIONSLAB_MARKET_DATA_ACCESS_TOKEN", raising=False)
+    monkeypatch.setenv("OPTIONSLAB_MARKET_DATA_CONNECT_TIMEOUT_SECONDS", "20")
+    monkeypatch.setenv("OPTIONSLAB_MARKET_DATA_TIMEOUT_SECONDS", "10")
+    with pytest.raises(ConfigurationError, match="Invalid application configuration"):
+        load_settings()
+
+    # Upstox with optional credentials omitted is accepted
+    monkeypatch.delenv("OPTIONSLAB_MARKET_DATA_CONNECT_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.setenv("OPTIONSLAB_MARKET_DATA_PROVIDER", "upstox")
+    upstox_no_creds = load_settings()
+    assert upstox_no_creds.market_data_provider == "upstox"
+    assert upstox_no_creds.market_data_access_token is None
+
+
+@pytest.mark.parametrize(
+    ("env_key", "field_name"),
+    [
+        ("OPTIONSLAB_MARKET_DATA_API_KEY", "market_data_api_key"),
+        ("OPTIONSLAB_MARKET_DATA_API_SECRET", "market_data_api_secret"),
+        ("OPTIONSLAB_MARKET_DATA_ACCESS_TOKEN", "market_data_access_token"),
+    ],
+)
+def test_mock_provider_rejects_configured_credentials_without_leaking_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+    env_key: str,
+    field_name: str,
+) -> None:
+    """Verify mock market_data_provider forbids configured credentials (M2)."""
+    secret_value = f"forbidden_mock_secret_{field_name}_777"
+    monkeypatch.setenv("OPTIONSLAB_MARKET_DATA_PROVIDER", "mock")
+    monkeypatch.setenv(env_key, secret_value)
+
+    with pytest.raises(ValidationError, match="Mock market_data_provider does not accept"):
+        AppSettings(_env_file=None)
+
+    with pytest.raises(ConfigurationError) as exc_info:
+        load_settings()
+    formatted_tb = "".join(traceback.format_exception(exc_info.value))
+    assert secret_value not in str(exc_info.value)
+    assert secret_value not in formatted_tb
+
+
+def test_env_example_loads_valid_mock_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify copying .env.example to .env yields a valid credential-free mock config (M1)."""
+    for key in [
+        "OPTIONSLAB_MARKET_DATA_PROVIDER",
+        "OPTIONSLAB_MARKET_DATA_API_KEY",
+        "OPTIONSLAB_MARKET_DATA_API_SECRET",
+        "OPTIONSLAB_MARKET_DATA_ACCESS_TOKEN",
+        "OPTIONSLAB_MARKET_DATA_CONNECT_TIMEOUT_SECONDS",
+    ]:
+        monkeypatch.delenv(key, raising=False)
+
+    env_example_path = Path(__file__).resolve().parent.parent.parent / ".env.example"
+    settings = AppSettings(_env_file=env_example_path)
+    assert settings.market_data_provider == "mock"
+    assert settings.market_data_api_key is None
+    assert settings.market_data_api_secret is None
+    assert settings.market_data_access_token is None
+    assert settings.market_data_timeout_seconds == 15
+    assert settings.market_data_cache_ttl_seconds == 60

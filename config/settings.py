@@ -12,6 +12,7 @@ from core.exceptions import ConfigurationError, DomainValidationError
 from core.validators import validate_non_blank_text
 
 _SEMVER_PATTERN = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
+SUPPORTED_MARKET_DATA_PROVIDERS = ("mock", "upstox")
 
 
 class AppSettings(BaseSettings):
@@ -44,10 +45,12 @@ class AppSettings(BaseSettings):
     db_user: str = "optionslab_user"
     db_password: SecretStr | None = None
 
-    # Optional market-data provider configuration (Stage 7.3; mock/offline default)
+    # Optional market-data provider configuration (Stage 7.3/7.4; mock/offline default)
     market_data_provider: str = "mock"
     market_data_api_key: SecretStr | None = None
     market_data_api_secret: SecretStr | None = None
+    market_data_access_token: SecretStr | None = None
+    market_data_connect_timeout_seconds: int | None = Field(default=None, ge=1, le=60)
     market_data_timeout_seconds: int = Field(default=15, ge=1, le=300)
     market_data_cache_ttl_seconds: int = Field(default=60, ge=1, le=86400)
 
@@ -99,17 +102,56 @@ class AppSettings(BaseSettings):
     def _validate_db_user(cls, value: object) -> str:
         return validate_non_blank_text(value, "db_user")
 
-    @field_validator("host", "market_data_provider", mode="before")
+    @field_validator("host", mode="before")
     @classmethod
-    def _validate_host(cls, value: object, info: object) -> str:
-        field_name = getattr(info, "field_name", "host")
-        return validate_non_blank_text(value, str(field_name))
+    def _validate_host(cls, value: object) -> str:
+        return validate_non_blank_text(value, "host")
+
+    @field_validator("market_data_provider", mode="before")
+    @classmethod
+    def _validate_market_data_provider(cls, value: object) -> str:
+        cleaned = validate_non_blank_text(value, "market_data_provider").lower()
+        if cleaned not in SUPPORTED_MARKET_DATA_PROVIDERS:
+            supported = ", ".join(SUPPORTED_MARKET_DATA_PROVIDERS)
+            raise DomainValidationError(
+                f"Unsupported market_data_provider '{cleaned}'; expected one of: {supported}."
+            )
+        return cleaned
+
+    @field_validator("market_data_access_token", mode="after")
+    @classmethod
+    def _validate_access_token(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None and not value.get_secret_value().strip():
+            raise DomainValidationError("market_data_access_token must not be blank.")
+        return value
 
     @model_validator(mode="after")
     def _validate_environment_safety(self) -> AppSettings:
         if self.environment == Environment.PRODUCTION and self.debug:
             raise DomainValidationError(
                 "Debug mode cannot be enabled when environment is 'production'."
+            )
+        if self.market_data_provider == "mock":
+            configured_credentials = [
+                field_name
+                for field_name, secret_val in (
+                    ("market_data_api_key", self.market_data_api_key),
+                    ("market_data_api_secret", self.market_data_api_secret),
+                    ("market_data_access_token", self.market_data_access_token),
+                )
+                if secret_val is not None
+            ]
+            if configured_credentials:
+                fields = ", ".join(configured_credentials)
+                raise DomainValidationError(
+                    f"Mock market_data_provider does not accept credentials ({fields})."
+                )
+        if (
+            self.market_data_connect_timeout_seconds is not None
+            and self.market_data_connect_timeout_seconds > self.market_data_timeout_seconds
+        ):
+            raise DomainValidationError(
+                "market_data_connect_timeout_seconds cannot exceed market_data_timeout_seconds."
             )
         return self
 

@@ -35,8 +35,7 @@ def test_market_data_exports_and_architecture_boundaries() -> None:
     md_dir = repo_root / "market_data"
     core_dir = repo_root / "core"
 
-    forbidden_in_md = {
-        "httpx",
+    forbidden_in_all_md = {
         "requests",
         "aiohttp",
         "urllib3",
@@ -44,20 +43,28 @@ def test_market_data_exports_and_architecture_boundaries() -> None:
         "psycopg",
         "streamlit",
     }
+    httpx_allowed_relpaths = {Path("providers/base_http.py")}
     for py_file in md_dir.rglob("*.py"):
+        rel = py_file.relative_to(md_dir)
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    assert alias.name.split(".")[0] not in forbidden_in_md
+                    root = alias.name.split(".")[0]
+                    assert root not in forbidden_in_all_md
+                    if rel not in httpx_allowed_relpaths:
+                        assert root != "httpx"
             elif isinstance(node, ast.ImportFrom) and node.module:
-                assert node.module.split(".")[0] not in forbidden_in_md
+                root = node.module.split(".")[0]
+                assert root not in forbidden_in_all_md
+                if rel not in httpx_allowed_relpaths:
+                    assert root != "httpx"
 
     for py_file in core_dir.rglob("*.py"):
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    assert alias.name.split(".")[0] != "market_data"
+                    assert alias.name.split(".")[0] not in {"market_data", "httpx"}
             elif isinstance(node, ast.ImportFrom) and node.module:
-                assert node.module.split(".")[0] != "market_data"
+                assert node.module.split(".")[0] not in {"market_data", "httpx"}

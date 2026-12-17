@@ -359,12 +359,12 @@ class TestMarketDataCredentialSecurity:
     ) -> None:
         secret_key = "mk_live_super_secret_api_key_999"
         secret_val = "mk_secret_token_xyz_888"
-        monkeypatch.setenv("OPTIONSLAB_MARKET_DATA_PROVIDER", "mock")
+        monkeypatch.setenv("OPTIONSLAB_MARKET_DATA_PROVIDER", "upstox")
         monkeypatch.setenv("OPTIONSLAB_MARKET_DATA_API_KEY", secret_key)
         monkeypatch.setenv("OPTIONSLAB_MARKET_DATA_API_SECRET", secret_val)
 
         settings = load_settings()
-        assert settings.market_data_provider == "mock"
+        assert settings.market_data_provider == "upstox"
         assert settings.market_data_api_key is not None
         assert settings.market_data_api_key.get_secret_value() == secret_key
         assert secret_key not in repr(settings)

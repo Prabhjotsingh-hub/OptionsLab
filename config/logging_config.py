@@ -13,11 +13,16 @@ from core.exceptions import ConfigurationError
 ROOT_LOGGER_NAME = "optionslab"
 
 _SENSITIVE_KEY_NAME = (
-    r"(?:[a-z0-9_]*?(?:password|passwd|pwd|secret|token|api_key|apikey|connection_string))"
+    r"(?:[a-z0-9_-]*?(?:password|passwd|pwd|secret|token|api_key|api-key|apikey|"
+    r"connection_string|auth_code|authorization))"
 )
 
 _URL_CREDENTIALS_PATTERN = re.compile(r"(?i)([a-z0-9+.-]+://[^:\s/@]+:)([^@\s]+)(@)")
 _BEARER_TOKEN_PATTERN = re.compile(r"(?i)\b(bearer\s+)([^\s,;\"'}\]\)]+)")
+_AUTH_SCHEME_PATTERN = re.compile(
+    r"(?i)(\bauthorization\b\s*[:=]\s*(?!bearer\b)(?:basic|token|digest|enctoken|apikey)\s+)"
+    r"([^\s,;\"'}\]\)]+)"
+)
 _DOUBLE_QUOTED_KV_PATTERN = re.compile(
     rf'(?i)(["\']?\b{_SENSITIVE_KEY_NAME}\b["\']?\s*[:=]\s*)"([^"\r\n]*)"'
 )
@@ -25,7 +30,9 @@ _SINGLE_QUOTED_KV_PATTERN = re.compile(
     rf"(?i)([\"']?\b{_SENSITIVE_KEY_NAME}\b[\"']?\s*[:=]\s*)'([^'\r\n]*)'"
 )
 _UNQUOTED_KV_PATTERN = re.compile(
-    rf"(?i)([\"']?\b{_SENSITIVE_KEY_NAME}\b[\"']?\s*[:=]\s*)(?![\"'])([^\s,;\"'}}\]\)]+)"
+    rf"(?i)([\"']?\b{_SENSITIVE_KEY_NAME}\b[\"']?\s*[:=]\s*)"
+    r"(?![\"']|(?:bearer|basic|token|digest|enctoken|apikey)\s+\[REDACTED\])"
+    r"([^\s,;\"'}\]\)]+)"
 )
 
 
@@ -34,13 +41,15 @@ def redact_sensitive_text(message: str) -> str:
 
     Covers:
     - Basic-auth URL credentials (`postgresql://user:secret@host/db`)
-    - Authorization Bearer tokens (`Authorization: Bearer <token>`)
-    - Standalone and underscore-prefixed sensitive keys (`password`, `db_password`,
-      `OPTIONSLAB_DB_PASSWORD`, `access_token`, `client_secret`, `api_key`, etc.)
+    - Authorization headers (`Authorization: Bearer <token>`, Basic/Token/enctoken/raw values)
+    - Standalone, hyphenated, and underscore-prefixed sensitive keys (`password`, `db_password`,
+      `OPTIONSLAB_DB_PASSWORD`, `access_token`, `request_token`, `feed_token`, `auth_code`,
+      `client_secret`, `api_key`, `x-api-key`, `authorization`, etc.)
     - Unquoted, single-quoted, double-quoted, and JSON key-value representations.
     """
     redacted = _URL_CREDENTIALS_PATTERN.sub(r"\1[REDACTED]\3", message)
     redacted = _BEARER_TOKEN_PATTERN.sub(r"\1[REDACTED]", redacted)
+    redacted = _AUTH_SCHEME_PATTERN.sub(r"\1[REDACTED]", redacted)
     redacted = _DOUBLE_QUOTED_KV_PATTERN.sub(r'\1"[REDACTED]"', redacted)
     redacted = _SINGLE_QUOTED_KV_PATTERN.sub(r"\1'[REDACTED]'", redacted)
     return _UNQUOTED_KV_PATTERN.sub(r"\1[REDACTED]", redacted)
