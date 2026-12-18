@@ -1,0 +1,777 @@
+"""Immutable domain models for risk, scenario metadata, and strategy Greeks (Stage 8.2)."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import datetime
+from decimal import (
+    ROUND_HALF_EVEN,
+    Context,
+    Decimal,
+    InvalidOperation,
+    Overflow,
+    localcontext,
+)
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from core.enums import (
+    CalculationStatus,
+    DataQualityStatus,
+    EmpiricalQuantileMethod,
+    HorizonDayCount,
+    OptionType,
+    PositionDirection,
+    ProbabilityMeasure,
+    RiskEstimationFlag,
+    RiskMeasure,
+    RiskMethodology,
+)
+from core.exceptions import (
+    CurrencyMismatchError,
+    RiskCalculationError,
+    RiskConsistencyError,
+    RiskResourceLimitError,
+    RiskValidationError,
+)
+from core.models.greeks import (
+    _CALENDAR_DAYS_PER_YEAR,
+    _PERCENT_DIVISOR,
+    _PUBLIC_DECIMAL_EMAX,
+    _PUBLIC_DECIMAL_EMIN,
+    _PUBLIC_PRECISION,
+    _PUBLIC_PROPERTY_TRAPS,
+    _ZERO,
+    MAX_GREEKS_DECIMAL_SIGNIFICAND_DIGITS,
+    BsmGreeksResult,
+    _input_working_bound,
+    _invariant_precision,
+    _invariant_validation_context,
+    _output_rounding_bound,
+    _safe_upper_add,
+)
+from core.models.result import CalculationAssumptions, CalculationWarning
+from core.validators import (
+    coerce_strict_decimal,
+    validate_currency_code,
+    validate_non_blank_text,
+    validate_non_negative_decimal,
+    validate_positive_decimal,
+    validate_utc_timestamp,
+)
+
+MAX_RISK_DECIMAL_SIGNIFICAND_DIGITS: int = MAX_GREEKS_DECIMAL_SIGNIFICAND_DIGITS
+MAX_STRATEGY_RISK_LEGS: int = 1_000
+MAX_MONTE_CARLO_SAMPLE_SIZE: int = 50_000
+
+_TRADING_DAYS_PER_YEAR = Decimal("252")
+_MIN_CONFIDENCE = Decimal("0")
+_MAX_CONFIDENCE = Decimal("1")
+
+
+def _enforce_risk_significand_limit(value: Decimal, field_name: str) -> Decimal:
+    """Reject Decimals exceeding the configured maximum significand digit bound."""
+    digit_count = len(value.as_tuple().digits)
+    if digit_count > MAX_RISK_DECIMAL_SIGNIFICAND_DIGITS:
+        raise RiskResourceLimitError(
+            f"{field_name} significand length ({digit_count} digits) exceeds maximum supported "
+            f"risk precision ({MAX_RISK_DECIMAL_SIGNIFICAND_DIGITS} digits)."
+        )
+    return value
+
+
+def _validate_strict_risk_decimal(value: object, field_name: str) -> Decimal:
+    return _enforce_risk_significand_limit(coerce_strict_decimal(value, field_name), field_name)
+
+
+def _validate_positive_risk_decimal(value: object, field_name: str) -> Decimal:
+    return _enforce_risk_significand_limit(validate_positive_decimal(value, field_name), field_name)
+
+
+def _validate_non_negative_risk_decimal(value: object, field_name: str) -> Decimal:
+    return _enforce_risk_significand_limit(
+        validate_non_negative_decimal(value, field_name), field_name
+    )
+
+
+def _validate_strict_bool(value: object, field_name: str) -> bool:
+    if not isinstance(value, bool):
+        raise RiskValidationError(f"{field_name} must be a boolean.")
+    return value
+
+
+def _scale_risk_property(value: Decimal, divisor: Decimal) -> Decimal:
+    """Scale a risk metric deterministically at 28 significant digits (ROUND_HALF_EVEN)."""
+    ctx = Context(
+        prec=_PUBLIC_PRECISION,
+        rounding=ROUND_HALF_EVEN,
+        Emin=_PUBLIC_DECIMAL_EMIN,
+        Emax=_PUBLIC_DECIMAL_EMAX,
+        traps=_PUBLIC_PROPERTY_TRAPS,
+    )
+    try:
+        with localcontext(ctx):
+            scaled = value / divisor
+            if scaled == Decimal("0"):
+                return _ZERO
+            return scaled
+    except (Overflow, InvalidOperation) as exc:
+        raise RiskCalculationError(
+            "Scaled risk property overflows supported public Decimal range."
+        ) from exc
+
+
+class LegMarketContext(BaseModel):
+    """Validated per-leg market inputs bound to a specific option contract.
+
+    Zero implicit defaults are fabricated for volatility, risk-free rate, or maturity.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    contract_id: str
+    time_to_expiration: Decimal
+    risk_free_rate: Decimal
+    volatility: Decimal
+    data_quality: DataQualityStatus = DataQualityStatus.VALID
+    source: str | None = None
+
+    @field_validator("contract_id", mode="before")
+    @classmethod
+    def _validate_contract_id(cls, value: object) -> str:
+        return validate_non_blank_text(value, "contract_id")
+
+    @field_validator("time_to_expiration", mode="before")
+    @classmethod
+    def _validate_time_to_expiration(cls, value: object) -> Decimal:
+        return _validate_non_negative_risk_decimal(value, "time_to_expiration")
+
+    @field_validator("risk_free_rate", mode="before")
+    @classmethod
+    def _validate_risk_free_rate(cls, value: object) -> Decimal:
+        return _validate_strict_risk_decimal(value, "risk_free_rate")
+
+    @field_validator("volatility", mode="before")
+    @classmethod
+    def _validate_volatility(cls, value: object) -> Decimal:
+        return _validate_non_negative_risk_decimal(value, "volatility")
+
+    @field_validator("source", mode="before")
+    @classmethod
+    def _validate_source(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        return validate_non_blank_text(value, "source")
+
+
+class RiskHorizon(BaseModel):
+    """Validated risk horizon separating volatility scaling from ACT/365 calendar carry."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    value: Decimal
+    day_count: HorizonDayCount = HorizonDayCount.TRADING_252
+    calendar_days: Decimal | None = None
+    include_theta_carry: bool = False
+
+    @field_validator("value", mode="before")
+    @classmethod
+    def _validate_value(cls, value: object) -> Decimal:
+        return _validate_positive_risk_decimal(value, "value")
+
+    @field_validator("calendar_days", mode="before")
+    @classmethod
+    def _validate_calendar_days(cls, value: object) -> Decimal | None:
+        if value is None:
+            return None
+        return _validate_non_negative_risk_decimal(value, "calendar_days")
+
+    @field_validator("include_theta_carry", mode="before")
+    @classmethod
+    def _validate_include_theta_carry(cls, value: object) -> bool:
+        return _validate_strict_bool(value, "include_theta_carry")
+
+    @model_validator(mode="after")
+    def _validate_horizon_consistency(self) -> RiskHorizon:
+        if self.include_theta_carry:
+            if self.day_count == HorizonDayCount.TRADING_252 and self.calendar_days is None:
+                raise RiskConsistencyError(
+                    "RiskHorizon with include_theta_carry=True and day_count=TRADING_252 requires "
+                    "explicit calendar_days under ACT/365 to prevent trading/calendar mixing."
+                )
+            if (
+                self.day_count == HorizonDayCount.ACT_365
+                and self.calendar_days is not None
+                and self.calendar_days != self.value
+            ):
+                raise RiskConsistencyError(
+                    f"RiskHorizon with day_count=ACT_365 requires calendar_days "
+                    f"({self.calendar_days}) to match value ({self.value}) when provided."
+                )
+        elif self.calendar_days is not None and self.calendar_days > Decimal("0"):
+            raise RiskConsistencyError(
+                "RiskHorizon cannot specify positive calendar_days when include_theta_carry=False."
+            )
+        return self
+
+    @property
+    def volatility_years(self) -> Decimal:
+        """Return annualized horizon for return/volatility scaling at 28 significant digits."""
+        divisor = (
+            _CALENDAR_DAYS_PER_YEAR
+            if self.day_count == HorizonDayCount.ACT_365
+            else _TRADING_DAYS_PER_YEAR
+        )
+        return _scale_risk_property(self.value, divisor)
+
+    @property
+    def calendar_years(self) -> Decimal:
+        """Return ACT/365 calendar year fraction for theta carry (zero when disabled)."""
+        if not self.include_theta_carry:
+            return _ZERO
+        days = self.calendar_days if self.calendar_days is not None else self.value
+        return _scale_risk_property(days, _CALENDAR_DAYS_PER_YEAR)
+
+
+class RiskCalculationMetadata(BaseModel):
+    """Methodology, parameter, and reproducibility metadata for a risk computation."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    methodology: RiskMethodology
+    risk_measure: RiskMeasure
+    probability_measure: ProbabilityMeasure | None = None
+    confidence_level: Decimal | None = None
+    horizon: RiskHorizon | None = None
+    quantile_method: EmpiricalQuantileMethod | None = None
+    sample_size: int | None = None
+    seed: int | None = None
+    calculated_at: datetime
+    assumptions: CalculationAssumptions
+    estimation_flags: tuple[RiskEstimationFlag, ...] = Field(default=())
+
+    @field_validator("confidence_level", mode="before")
+    @classmethod
+    def _validate_confidence_level(cls, value: object) -> Decimal | None:
+        if value is None:
+            return None
+        alpha = _validate_strict_risk_decimal(value, "confidence_level")
+        if alpha <= _MIN_CONFIDENCE or alpha >= _MAX_CONFIDENCE:
+            raise RiskValidationError(
+                f"confidence_level must satisfy 0 < confidence_level < 1; received {alpha}."
+            )
+        return alpha
+
+    @field_validator("sample_size", mode="before")
+    @classmethod
+    def _validate_sample_size(cls, value: object) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise RiskValidationError("sample_size must be an integer.")
+        if value < 1:
+            raise RiskValidationError(f"sample_size must be positive (>= 1); received {value}.")
+        return value
+
+    @field_validator("seed", mode="before")
+    @classmethod
+    def _validate_seed(cls, value: object) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise RiskValidationError("seed must be an integer.")
+        return value
+
+    @field_validator("calculated_at", mode="before")
+    @classmethod
+    def _validate_calculated_at(cls, value: object) -> datetime:
+        return validate_utc_timestamp(value, "calculated_at")
+
+    @field_validator("estimation_flags", mode="before")
+    @classmethod
+    def _validate_estimation_flags(cls, value: object) -> tuple[object, ...]:
+        if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+            raise RiskValidationError(
+                "estimation_flags must be a sequence of RiskEstimationFlag items."
+            )
+        return tuple(value)
+
+    @model_validator(mode="after")
+    def _validate_metadata_invariants(self) -> RiskCalculationMetadata:
+        if len(set(self.estimation_flags)) != len(self.estimation_flags):
+            raise RiskConsistencyError("estimation_flags cannot contain duplicate entries.")
+
+        if self.risk_measure in (RiskMeasure.VALUE_AT_RISK, RiskMeasure.EXPECTED_SHORTFALL):
+            if self.confidence_level is None:
+                raise RiskConsistencyError(
+                    f"risk_measure='{self.risk_measure}' requires confidence_level in (0, 1)."
+                )
+            if self.horizon is None:
+                raise RiskConsistencyError(
+                    f"risk_measure='{self.risk_measure}' requires an explicit RiskHorizon."
+                )
+
+        if self.methodology == RiskMethodology.ANALYTICAL_GREEKS:
+            if self.risk_measure != RiskMeasure.GREEK_EXPOSURE:
+                raise RiskConsistencyError(
+                    "methodology='ANALYTICAL_GREEKS' requires risk_measure='GREEK_EXPOSURE'."
+                )
+        elif self.risk_measure == RiskMeasure.GREEK_EXPOSURE:
+            raise RiskConsistencyError(
+                "risk_measure='GREEK_EXPOSURE' requires methodology='ANALYTICAL_GREEKS'."
+            )
+
+        if self.methodology == RiskMethodology.HISTORICAL_SIMULATION:
+            if self.quantile_method is None:
+                raise RiskConsistencyError(
+                    "HISTORICAL_SIMULATION requires an explicit EmpiricalQuantileMethod."
+                )
+            if self.sample_size is not None and self.sample_size < 2:
+                raise RiskValidationError(
+                    f"HISTORICAL_SIMULATION requires sample_size >= 2; received {self.sample_size}."
+                )
+            if self.probability_measure is not None:
+                raise RiskConsistencyError(
+                    "HISTORICAL_SIMULATION is non-parametric and cannot set probability_measure."
+                )
+
+        if self.methodology == RiskMethodology.MONTE_CARLO:
+            if self.probability_measure is None:
+                raise RiskConsistencyError("MONTE_CARLO requires an explicit probability_measure.")
+            if self.seed is None:
+                raise RiskConsistencyError("MONTE_CARLO requires an explicit integer seed.")
+            if self.sample_size is not None:
+                if self.sample_size < 100:
+                    raise RiskValidationError(
+                        f"MONTE_CARLO requires sample_size >= 100; received {self.sample_size}."
+                    )
+                if self.sample_size > MAX_MONTE_CARLO_SAMPLE_SIZE:
+                    raise RiskResourceLimitError(
+                        f"MONTE_CARLO sample_size ({self.sample_size}) exceeds maximum "
+                        f"({MAX_MONTE_CARLO_SAMPLE_SIZE})."
+                    )
+
+        if self.methodology in (
+            RiskMethodology.PARAMETRIC_DELTA_NORMAL,
+            RiskMethodology.PARAMETRIC_DELTA_GAMMA,
+        ) and (self.sample_size is not None or self.quantile_method is not None):
+            raise RiskConsistencyError(
+                f"{self.methodology} cannot specify empirical sample_size or quantile_method."
+            )
+
+        return self
+
+
+class RiskResultMetadata(BaseModel):
+    """Audit and status envelope metadata attached to risk calculation outputs."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    result_id: str
+    currency: str
+    status: CalculationStatus
+    data_quality: DataQualityStatus = DataQualityStatus.VALID
+    calculation: RiskCalculationMetadata
+    warnings: tuple[CalculationWarning, ...] = Field(default=())
+
+    @field_validator("result_id", mode="before")
+    @classmethod
+    def _validate_result_id(cls, value: object) -> str:
+        return validate_non_blank_text(value, "result_id")
+
+    @field_validator("currency", mode="before")
+    @classmethod
+    def _validate_currency(cls, value: object) -> str:
+        return validate_currency_code(value, "currency")
+
+    @field_validator("warnings", mode="before")
+    @classmethod
+    def _validate_warnings(cls, value: object) -> tuple[object, ...]:
+        if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+            raise RiskValidationError("warnings must be a sequence of CalculationWarning items.")
+        return tuple(value)
+
+    @model_validator(mode="after")
+    def _validate_status_invariants(self) -> RiskResultMetadata:
+        if self.status == CalculationStatus.SUCCESS and len(self.warnings) > 0:
+            raise RiskConsistencyError(
+                "RiskResultMetadata with status=SUCCESS cannot contain warnings; "
+                "use CalculationStatus.WARNING."
+            )
+        if self.status == CalculationStatus.WARNING and len(self.warnings) == 0:
+            raise RiskConsistencyError(
+                "RiskResultMetadata with status=WARNING must contain at least one warning."
+            )
+        if self.status == CalculationStatus.FAILED and len(self.warnings) == 0:
+            raise RiskConsistencyError(
+                "RiskResultMetadata with status=FAILED must record at least one diagnostic warning."
+            )
+        return self
+
+
+class LegGreeksContribution(BaseModel):
+    """Per-leg analytical BSM Greeks contribution within a multi-leg Strategy.
+
+    Distinguishes unit Greeks (`unit_greeks`) from scaled leg exposures:
+    `signed_exposure_units = direction_sign * quantity * multiplier` is applied once
+    and entry premiums / transaction costs are excluded.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    leg_index: int
+    contract_id: str
+    option_type: OptionType
+    direction: PositionDirection
+    quantity: Decimal
+    multiplier: Decimal
+    currency: str
+    time_to_expiration: Decimal
+    risk_free_rate: Decimal
+    volatility: Decimal
+    signed_exposure_units: Decimal
+    unit_greeks: BsmGreeksResult
+    delta: Decimal
+    gamma: Decimal
+    theta: Decimal
+    vega: Decimal
+    rho: Decimal
+
+    @field_validator("leg_index", mode="before")
+    @classmethod
+    def _validate_leg_index(cls, value: object) -> int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise RiskValidationError("leg_index must be an integer.")
+        if value < 0:
+            raise RiskValidationError(f"leg_index must be non-negative (>= 0); received {value}.")
+        return value
+
+    @field_validator("contract_id", mode="before")
+    @classmethod
+    def _validate_contract_id(cls, value: object) -> str:
+        return validate_non_blank_text(value, "contract_id")
+
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def _validate_quantity(cls, value: object) -> Decimal:
+        return _validate_positive_risk_decimal(value, "quantity")
+
+    @field_validator("multiplier", mode="before")
+    @classmethod
+    def _validate_multiplier(cls, value: object) -> Decimal:
+        return _validate_positive_risk_decimal(value, "multiplier")
+
+    @field_validator("currency", mode="before")
+    @classmethod
+    def _validate_currency(cls, value: object) -> str:
+        return validate_currency_code(value, "currency")
+
+    @field_validator("time_to_expiration", mode="before")
+    @classmethod
+    def _validate_time_to_expiration(cls, value: object) -> Decimal:
+        return _validate_positive_risk_decimal(value, "time_to_expiration")
+
+    @field_validator("risk_free_rate", mode="before")
+    @classmethod
+    def _validate_risk_free_rate(cls, value: object) -> Decimal:
+        return _validate_strict_risk_decimal(value, "risk_free_rate")
+
+    @field_validator("volatility", mode="before")
+    @classmethod
+    def _validate_volatility(cls, value: object) -> Decimal:
+        return _validate_positive_risk_decimal(value, "volatility")
+
+    @field_validator(
+        "signed_exposure_units", "delta", "gamma", "theta", "vega", "rho", mode="before"
+    )
+    @classmethod
+    def _validate_signed_risk_decimals(cls, value: object, info: object) -> Decimal:
+        field_name = getattr(info, "field_name", "value")
+        return _validate_strict_risk_decimal(value, field_name)
+
+    @model_validator(mode="after")
+    def _validate_leg_invariants(self) -> LegGreeksContribution:
+        if self.option_type != self.unit_greeks.option_type:
+            raise RiskConsistencyError(
+                f"LegGreeksContribution option_type '{self.option_type}' conflicts with "
+                f"unit_greeks.option_type '{self.unit_greeks.option_type}'."
+            )
+        if self.time_to_expiration != self.unit_greeks.time_to_expiration:
+            raise RiskConsistencyError(
+                "LegGreeksContribution time_to_expiration must match "
+                "unit_greeks.time_to_expiration."
+            )
+        if self.risk_free_rate != self.unit_greeks.risk_free_rate:
+            raise RiskConsistencyError(
+                "LegGreeksContribution risk_free_rate must match unit_greeks.risk_free_rate."
+            )
+        if self.volatility != self.unit_greeks.volatility:
+            raise RiskConsistencyError(
+                "LegGreeksContribution volatility must match unit_greeks.volatility."
+            )
+
+        if self.direction == PositionDirection.LONG and self.signed_exposure_units <= Decimal("0"):
+            raise RiskConsistencyError(
+                "LegGreeksContribution LONG signed_exposure_units must be strictly positive (> 0)."
+            )
+        if self.direction == PositionDirection.SHORT and self.signed_exposure_units >= Decimal("0"):
+            raise RiskConsistencyError(
+                "LegGreeksContribution SHORT signed_exposure_units must be strictly negative (< 0)."
+            )
+
+        dir_sign = Decimal("1") if self.direction == PositionDirection.LONG else Decimal("-1")
+        prec = _invariant_precision(
+            self.quantity,
+            self.multiplier,
+            self.signed_exposure_units,
+            self.unit_greeks.delta,
+            self.unit_greeks.gamma,
+            self.unit_greeks.theta,
+            self.unit_greeks.vega,
+            self.unit_greeks.rho,
+            self.delta,
+            self.gamma,
+            self.theta,
+            self.vega,
+            self.rho,
+        )
+        with _invariant_validation_context(prec):
+            expected_exposure = dir_sign * self.quantity * self.multiplier
+            exposure_gap = (expected_exposure - self.signed_exposure_units).copy_abs()
+            exposure_bound = _safe_upper_add(
+                _output_rounding_bound(self.signed_exposure_units),
+                _input_working_bound(expected_exposure, prec),
+            )
+            if not (
+                exposure_gap.is_finite()
+                and exposure_bound.is_finite()
+                and exposure_gap <= exposure_bound
+            ):
+                raise RiskConsistencyError(
+                    "LegGreeksContribution signed_exposure_units conflicts with "
+                    f"direction_sign * quantity * multiplier (gap={exposure_gap}, "
+                    f"bound={exposure_bound})."
+                )
+
+            abs_exposure = expected_exposure.copy_abs()
+            for field_name, unit_val, leg_val in (
+                ("delta", self.unit_greeks.delta, self.delta),
+                ("gamma", self.unit_greeks.gamma, self.gamma),
+                ("theta", self.unit_greeks.theta, self.theta),
+                ("vega", self.unit_greeks.vega, self.vega),
+                ("rho", self.unit_greeks.rho, self.rho),
+            ):
+                scaled_expected = expected_exposure * unit_val
+                gap = (scaled_expected - leg_val).copy_abs()
+                bound = _safe_upper_add(
+                    abs_exposure * _output_rounding_bound(unit_val),
+                    _output_rounding_bound(leg_val),
+                    _input_working_bound(scaled_expected, prec),
+                )
+                if not (gap.is_finite() and bound.is_finite() and gap <= bound):
+                    raise RiskConsistencyError(
+                        f"LegGreeksContribution {field_name} conflicts with "
+                        f"signed_exposure_units * unit_greeks.{field_name} "
+                        f"(gap={gap}, bound={bound})."
+                    )
+        return self
+
+    @property
+    def theta_per_calendar_day(self) -> Decimal:
+        """Return leg theta scaled to 1 calendar day (`theta / 365`, ACT/365)."""
+        return _scale_risk_property(self.theta, _CALENDAR_DAYS_PER_YEAR)
+
+    @property
+    def vega_per_one_pct(self) -> Decimal:
+        """Return leg vega scaled per +1 percentage-point volatility move (`vega / 100`)."""
+        return _scale_risk_property(self.vega, _PERCENT_DIVISOR)
+
+    @property
+    def rho_per_one_pct(self) -> Decimal:
+        """Return leg rho scaled per +1 percentage-point rate move (`rho / 100`)."""
+        return _scale_risk_property(self.rho, _PERCENT_DIVISOR)
+
+
+class StrategyGreeksSummary(BaseModel):
+    """Aggregate analytical BSM Greeks across all legs of a European Strategy.
+
+    Output conventions:
+    - `leg_greeks[i].unit_greeks`: Per-underlying-unit analytical BSM Greeks.
+    - `leg_greeks[i].delta/gamma/theta/vega/rho`: Signed leg exposure scaled once by
+      `direction_sign * quantity * multiplier`.
+    - `net_delta`, `net_gamma`, `net_theta`, `net_vega`, `net_rho`: Total strategy-level
+      exposures summed deterministically over all legs (`0..n-1`) in strategy `currency`.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    strategy_id: str
+    underlying_asset_id: str
+    currency: str
+    spot_price: Decimal
+    leg_greeks: tuple[LegGreeksContribution, ...]
+    has_uniform_expiration: bool
+    has_uniform_multiplier: bool
+    net_delta: Decimal
+    net_gamma: Decimal
+    net_theta: Decimal
+    net_vega: Decimal
+    net_rho: Decimal
+    estimation_flags: tuple[RiskEstimationFlag, ...] = Field(default=())
+
+    @field_validator("strategy_id", "underlying_asset_id", mode="before")
+    @classmethod
+    def _validate_identifiers(cls, value: object, info: object) -> str:
+        return validate_non_blank_text(value, getattr(info, "field_name", "identifier"))
+
+    @field_validator("currency", mode="before")
+    @classmethod
+    def _validate_currency(cls, value: object) -> str:
+        return validate_currency_code(value, "currency")
+
+    @field_validator("spot_price", mode="before")
+    @classmethod
+    def _validate_spot_price(cls, value: object) -> Decimal:
+        return _validate_positive_risk_decimal(value, "spot_price")
+
+    @field_validator("has_uniform_expiration", "has_uniform_multiplier", mode="before")
+    @classmethod
+    def _validate_uniform_flags(cls, value: object, info: object) -> bool:
+        return _validate_strict_bool(value, getattr(info, "field_name", "flag"))
+
+    @field_validator("net_delta", "net_gamma", "net_theta", "net_vega", "net_rho", mode="before")
+    @classmethod
+    def _validate_net_greeks(cls, value: object, info: object) -> Decimal:
+        return _validate_strict_risk_decimal(value, getattr(info, "field_name", "net_greek"))
+
+    @field_validator("leg_greeks", mode="before")
+    @classmethod
+    def _validate_leg_greeks_seq(cls, value: object) -> tuple[object, ...]:
+        if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+            raise RiskValidationError(
+                "leg_greeks must be a non-empty sequence of LegGreeksContribution items."
+            )
+        items = tuple(value)
+        if len(items) == 0:
+            raise RiskConsistencyError(
+                "StrategyGreeksSummary must contain at least one leg contribution."
+            )
+        if len(items) > MAX_STRATEGY_RISK_LEGS:
+            raise RiskResourceLimitError(
+                f"StrategyGreeksSummary leg count ({len(items)}) exceeds maximum "
+                f"({MAX_STRATEGY_RISK_LEGS})."
+            )
+        return items
+
+    @field_validator("estimation_flags", mode="before")
+    @classmethod
+    def _validate_flags_seq(cls, value: object) -> tuple[object, ...]:
+        if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+            raise RiskValidationError(
+                "estimation_flags must be a sequence of RiskEstimationFlag items."
+            )
+        return tuple(value)
+
+    @model_validator(mode="after")
+    def _validate_summary_invariants(self) -> StrategyGreeksSummary:
+        if len(set(self.estimation_flags)) != len(self.estimation_flags):
+            raise RiskConsistencyError("estimation_flags cannot contain duplicate entries.")
+
+        observed_multipliers: set[Decimal] = set()
+
+        for expected_idx, leg in enumerate(self.leg_greeks):
+            if leg.leg_index != expected_idx:
+                raise RiskConsistencyError(
+                    f"StrategyGreeksSummary leg_greeks must have sequential indices "
+                    f"(expected {expected_idx}, got {leg.leg_index})."
+                )
+            if leg.currency != self.currency:
+                raise CurrencyMismatchError(
+                    f"Leg {expected_idx} currency '{leg.currency}' conflicts with "
+                    f"strategy currency '{self.currency}'."
+                )
+            if leg.unit_greeks.spot_price != self.spot_price:
+                raise RiskConsistencyError(
+                    f"Leg {expected_idx} unit_greeks.spot_price ({leg.unit_greeks.spot_price}) "
+                    f"conflicts with strategy spot_price ({self.spot_price})."
+                )
+            observed_multipliers.add(leg.multiplier)
+
+        if self.has_uniform_multiplier and len(observed_multipliers) > 1:
+            raise RiskConsistencyError(
+                "has_uniform_multiplier=True conflicts with distinct leg multipliers."
+            )
+        if not self.has_uniform_multiplier and len(observed_multipliers) <= 1:
+            raise RiskConsistencyError(
+                "has_uniform_multiplier=False conflicts with identical leg multipliers."
+            )
+
+        all_decimals: list[Decimal] = [
+            self.net_delta,
+            self.net_gamma,
+            self.net_theta,
+            self.net_vega,
+            self.net_rho,
+        ]
+        for leg in self.leg_greeks:
+            all_decimals.extend((leg.delta, leg.gamma, leg.theta, leg.vega, leg.rho))
+        prec = _invariant_precision(*all_decimals)
+
+        with _invariant_validation_context(prec):
+            for net_field, net_val, attr in (
+                ("net_delta", self.net_delta, "delta"),
+                ("net_gamma", self.net_gamma, "gamma"),
+                ("net_theta", self.net_theta, "theta"),
+                ("net_vega", self.net_vega, "vega"),
+                ("net_rho", self.net_rho, "rho"),
+            ):
+                leg_vals = [getattr(leg, attr) for leg in self.leg_greeks]
+                total = Decimal("0")
+                add_bounds: list[Decimal] = [_output_rounding_bound(net_val)]
+                for lv in leg_vals:
+                    total = total + lv
+                    add_bounds.append(_output_rounding_bound(lv))
+                    add_bounds.append(_input_working_bound(total, prec))
+
+                gap = (total - net_val).copy_abs()
+                bound = _safe_upper_add(*add_bounds)
+                if not (gap.is_finite() and bound.is_finite() and gap <= bound):
+                    raise RiskConsistencyError(
+                        f"StrategyGreeksSummary {net_field} ({net_val}) conflicts with "
+                        f"leg summation ({total}); discrepancy {gap} exceeds bound {bound}."
+                    )
+
+        return self
+
+    @property
+    def leg_count(self) -> int:
+        """Return total number of aggregated strategy legs."""
+        return len(self.leg_greeks)
+
+    @property
+    def net_theta_per_calendar_day(self) -> Decimal:
+        """Return strategy net theta scaled to 1 calendar day (`net_theta / 365`, ACT/365)."""
+        return _scale_risk_property(self.net_theta, _CALENDAR_DAYS_PER_YEAR)
+
+    @property
+    def net_vega_per_one_pct(self) -> Decimal:
+        """Return strategy net vega scaled per +1 percentage-point vol move (`net_vega / 100`)."""
+        return _scale_risk_property(self.net_vega, _PERCENT_DIVISOR)
+
+    @property
+    def net_rho_per_one_pct(self) -> Decimal:
+        """Return strategy net rho scaled per +1 percentage-point rate move (`net_rho / 100`)."""
+        return _scale_risk_property(self.net_rho, _PERCENT_DIVISOR)
+
+
+__all__ = [
+    "MAX_MONTE_CARLO_SAMPLE_SIZE",
+    "MAX_RISK_DECIMAL_SIGNIFICAND_DIGITS",
+    "MAX_STRATEGY_RISK_LEGS",
+    "LegGreeksContribution",
+    "LegMarketContext",
+    "RiskCalculationMetadata",
+    "RiskHorizon",
+    "RiskResultMetadata",
+    "StrategyGreeksSummary",
+]

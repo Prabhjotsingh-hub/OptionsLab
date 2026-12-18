@@ -46,6 +46,34 @@ class PricingCalculationError(DomainError):
     """Raised when theoretical pricing encounters numerical overflow or domain failure."""
 
 
+class RiskError(DomainError):
+    """Base exception for risk analysis, scenario evaluation, and strategy Greeks errors."""
+
+
+class RiskValidationError(DomainValidationError, RiskError):
+    """Raised when risk-domain models, horizons, confidence levels, or inputs are invalid."""
+
+
+class UnsupportedRiskMethodologyError(RiskError):
+    """Raised when a requested risk methodology or probability measure is unsupported."""
+
+
+class RiskConsistencyError(RiskValidationError, StrategyConsistencyError):
+    """Raised when strategy legs, market contexts, or risk summaries are inconsistent."""
+
+
+class MissingRiskMarketDataError(RiskValidationError):
+    """Raised when required market inputs for risk or Greek evaluation are absent."""
+
+
+class RiskResourceLimitError(RiskError):
+    """Raised when a risk calculation input or structure exceeds configured safety bounds."""
+
+
+class RiskCalculationError(RiskError):
+    """Raised when risk calculations encounter numerical overflow, underflow, or domain errors."""
+
+
 class ConfigurationError(OptionsLabError):
     """Raised when application settings or environment configuration are invalid."""
 

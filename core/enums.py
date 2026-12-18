@@ -183,3 +183,75 @@ class DataLatencyClass(StrEnum):
     DELAYED = "DELAYED"
     END_OF_DAY = "END_OF_DAY"
     HISTORICAL = "HISTORICAL"
+
+
+class RiskMeasure(StrEnum):
+    """Supported quantitative risk and exposure measure identifiers."""
+
+    VALUE_AT_RISK = "VALUE_AT_RISK"
+    EXPECTED_SHORTFALL = "EXPECTED_SHORTFALL"
+    STRESS_LOSS = "STRESS_LOSS"
+    GREEK_EXPOSURE = "GREEK_EXPOSURE"
+
+
+class RiskMethodology(StrEnum):
+    """Quantitative methodology used for risk or Greek calculation."""
+
+    ANALYTICAL_GREEKS = "ANALYTICAL_GREEKS"
+    HISTORICAL_SIMULATION = "HISTORICAL_SIMULATION"
+    PARAMETRIC_DELTA_NORMAL = "PARAMETRIC_DELTA_NORMAL"
+    PARAMETRIC_DELTA_GAMMA = "PARAMETRIC_DELTA_GAMMA"
+    MONTE_CARLO = "MONTE_CARLO"
+    SCENARIO_REVALUATION = "SCENARIO_REVALUATION"
+
+
+class HorizonDayCount(StrEnum):
+    """Day-count convention used to annualize risk return horizons."""
+
+    ACT_365 = "ACT_365"
+    TRADING_252 = "TRADING_252"
+
+
+class ScenarioFactor(StrEnum):
+    """Market or contract risk factor perturbed during scenario analysis."""
+
+    SPOT = "SPOT"
+    VOLATILITY = "VOLATILITY"
+    TIME = "TIME"
+    RISK_FREE_RATE = "RISK_FREE_RATE"
+
+
+class GreekExposureType(StrEnum):
+    """Canonical first- and second-order option sensitivity identifiers."""
+
+    DELTA = "DELTA"
+    GAMMA = "GAMMA"
+    THETA = "THETA"
+    VEGA = "VEGA"
+    RHO = "RHO"
+
+
+class ProbabilityMeasure(StrEnum):
+    """Probability measure governing stochastic drift in simulation models."""
+
+    PHYSICAL = "PHYSICAL"
+    RISK_NEUTRAL = "RISK_NEUTRAL"
+
+
+class EmpiricalQuantileMethod(StrEnum):
+    """Empirical sample quantile definition paired with discrete Expected Shortfall."""
+
+    EMPIRICAL_LOWER = "EMPIRICAL_LOWER"
+    LINEAR_TYPE_7 = "LINEAR_TYPE_7"
+
+
+class RiskEstimationFlag(StrEnum):
+    """Diagnostic estimation and data-quality flags attached to risk outputs."""
+
+    INSUFFICIENT_TAIL_OBSERVATIONS = "INSUFFICIENT_TAIL_OBSERVATIONS"
+    OVERLAPPING_HORIZON_RETURNS = "OVERLAPPING_HORIZON_RETURNS"
+    STALE_INPUT_ALLOWED = "STALE_INPUT_ALLOWED"
+    ZERO_DELTA_GAMMA_WARNING = "ZERO_DELTA_GAMMA_WARNING"
+    NON_UNIFORM_EXPIRATION = "NON_UNIFORM_EXPIRATION"
+    NON_UNIFORM_MULTIPLIER = "NON_UNIFORM_MULTIPLIER"
+    PHYSICAL_DRIFT_ASSUMED_ZERO = "PHYSICAL_DRIFT_ASSUMED_ZERO"
