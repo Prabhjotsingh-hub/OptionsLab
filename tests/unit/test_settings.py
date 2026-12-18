@@ -42,6 +42,11 @@ def test_settings_defaults_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.market_data_provider == "mock"
     assert settings.market_data_access_token is None
     assert settings.market_data_connect_timeout_seconds is None
+    assert settings.market_data_stream_max_queue_size == 4096
+    assert settings.market_data_stream_backpressure_policy == "DROP_OLDEST"
+    assert settings.market_data_stream_heartbeat_interval_seconds == 30
+    assert settings.market_data_stream_heartbeat_timeout_seconds == 45
+    assert settings.market_data_stream_max_reconnect_attempts == 5
 
 
 def test_settings_environment_variable_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -228,4 +233,20 @@ def test_env_example_loads_valid_mock_configuration(monkeypatch: pytest.MonkeyPa
     assert settings.market_data_api_secret is None
     assert settings.market_data_access_token is None
     assert settings.market_data_timeout_seconds == 15
+    assert settings.market_data_stream_max_queue_size == 4096
+
+    # Streaming settings bounds and validation
+    monkeypatch.setenv("OPTIONSLAB_MARKET_DATA_STREAM_BACKPRESSURE_POLICY", "drop_newest")
+    stream_ok = load_settings()
+    assert stream_ok.market_data_stream_backpressure_policy == "DROP_NEWEST"
+
+    monkeypatch.setenv("OPTIONSLAB_MARKET_DATA_STREAM_BACKPRESSURE_POLICY", "INVALID_POLICY")
+    with pytest.raises(ConfigurationError, match="Invalid application configuration"):
+        load_settings()
+    monkeypatch.delenv("OPTIONSLAB_MARKET_DATA_STREAM_BACKPRESSURE_POLICY", raising=False)
+
+    monkeypatch.setenv("OPTIONSLAB_MARKET_DATA_STREAM_HEARTBEAT_INTERVAL_SECONDS", "60")
+    monkeypatch.setenv("OPTIONSLAB_MARKET_DATA_STREAM_HEARTBEAT_TIMEOUT_SECONDS", "30")
+    with pytest.raises(ConfigurationError, match="Invalid application configuration"):
+        load_settings()
     assert settings.market_data_cache_ttl_seconds == 60

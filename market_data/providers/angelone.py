@@ -250,6 +250,39 @@ class AngelOneSessionProvider:
         headers["Authorization"] = f"Bearer {jwt.get_secret_value()}"
         return MappingProxyType(headers)
 
+    def get_websocket_auth_headers(
+        self,
+        *,
+        client_code: SecretStr | str,
+        include_bearer_prefix: bool = True,
+    ) -> MappingProxyType[str, str]:
+        """Return immutable SmartAPI WebSocket v2 handshake headers without storing client_code."""
+        coerced_client = _coerce_secret_token(client_code, "client_code")
+        if coerced_client is None:
+            raise DomainValidationError("client_code must not be None.")
+        with self._lock:
+            jwt = self._jwt_token
+            feed = self._feed_token
+            api_key = self._api_key.get_secret_value()
+        if jwt is None:
+            raise ProviderAuthenticationError(
+                "Angel One JWT session token is missing or expired; login or refresh is required."
+            )
+        if feed is None:
+            raise ProviderAuthenticationError(
+                "Angel One feedToken is missing; SmartAPI WebSocket v2 streaming requires login."
+            )
+        raw_jwt = jwt.get_secret_value()
+        auth_val = f"Bearer {raw_jwt}" if include_bearer_prefix else raw_jwt
+        return MappingProxyType(
+            {
+                "Authorization": auth_val,
+                "x-api-key": api_key,
+                "x-client-code": coerced_client.get_secret_value(),
+                "x-feed-token": feed.get_secret_value(),
+            }
+        )
+
     def get_refresh_token_secret(self) -> SecretStr:
         """Return current refresh token wrapped in SecretStr, or raise if unavailable."""
         with self._lock:

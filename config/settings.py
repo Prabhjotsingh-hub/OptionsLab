@@ -13,6 +13,7 @@ from core.validators import validate_non_blank_text
 
 _SEMVER_PATTERN = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
 SUPPORTED_MARKET_DATA_PROVIDERS = ("mock", "upstox", "angelone")
+SUPPORTED_STREAM_BACKPRESSURE_POLICIES = ("DROP_OLDEST", "DROP_NEWEST", "RAISE_OVERFLOW")
 
 
 class AppSettings(BaseSettings):
@@ -54,6 +55,13 @@ class AppSettings(BaseSettings):
     market_data_connect_timeout_seconds: int | None = Field(default=None, ge=1, le=60)
     market_data_timeout_seconds: int = Field(default=15, ge=1, le=300)
     market_data_cache_ttl_seconds: int = Field(default=60, ge=1, le=86400)
+
+    # Optional real-time WebSocket streaming configuration (Stage 7.4.6)
+    market_data_stream_max_queue_size: int = Field(default=4096, ge=1, le=100_000)
+    market_data_stream_backpressure_policy: str = "DROP_OLDEST"
+    market_data_stream_heartbeat_interval_seconds: int = Field(default=30, ge=5, le=300)
+    market_data_stream_heartbeat_timeout_seconds: int = Field(default=45, ge=5, le=600)
+    market_data_stream_max_reconnect_attempts: int = Field(default=5, ge=0, le=50)
 
     # Optional runtime bind configuration
     host: str = "127.0.0.1"
@@ -142,6 +150,18 @@ class AppSettings(BaseSettings):
             raise DomainValidationError("market_data_access_token must not be blank.")
         return value
 
+    @field_validator("market_data_stream_backpressure_policy", mode="before")
+    @classmethod
+    def _validate_stream_backpressure_policy(cls, value: object) -> str:
+        cleaned = validate_non_blank_text(value, "market_data_stream_backpressure_policy").upper()
+        if cleaned not in SUPPORTED_STREAM_BACKPRESSURE_POLICIES:
+            supported = ", ".join(SUPPORTED_STREAM_BACKPRESSURE_POLICIES)
+            raise DomainValidationError(
+                f"Unsupported market_data_stream_backpressure_policy '{cleaned}'; "
+                f"expected one of: {supported}."
+            )
+        return cleaned
+
     @model_validator(mode="after")
     def _validate_environment_safety(self) -> AppSettings:
         if self.environment == Environment.PRODUCTION and self.debug:
@@ -176,6 +196,14 @@ class AppSettings(BaseSettings):
         ):
             raise DomainValidationError(
                 "market_data_connect_timeout_seconds cannot exceed market_data_timeout_seconds."
+            )
+        if (
+            self.market_data_stream_heartbeat_timeout_seconds
+            < self.market_data_stream_heartbeat_interval_seconds
+        ):
+            raise DomainValidationError(
+                "market_data_stream_heartbeat_timeout_seconds cannot be less than "
+                "market_data_stream_heartbeat_interval_seconds."
             )
         return self
 

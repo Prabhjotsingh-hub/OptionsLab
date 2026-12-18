@@ -231,13 +231,18 @@ For each leg $i \in \{0, \dots, n - 1\}$ with direction sign $d_i \in \{+1, -1\}
   - **Authentication & Secret Handling**: Interactive login fields (`clientcode`, MPIN/password, `totp`) are accepted strictly as ephemeral `login_with_credentials(...)` parameters wrapped in `SecretStr` and are never persisted in plaintext settings or logged; session tokens (`jwt_token`, `refresh_token`, `feed_token`) and `api_key` are redacted alongside `X-PrivateKey` headers.
   - **Documented API Limitations (No Fabrication)**: SmartAPI does not expose a unified native REST option-chain endpoint returning option bid/ask/LTP quotes, open interest, and underlying spot across strikes (`optionGreek` returns Greeks/IV/volume only), so `AngelOneMarketDataProvider.capabilities.supports_option_chains = False` and `get_option_chain()` raises `ProviderUnavailableError` explicitly. Historical candles (`getCandleData`) support `ONE_MINUTE`, `FIVE_MINUTE`, `FIFTEEN_MINUTE`, `ONE_HOUR`, and `ONE_DAY`; `1wk` and `1mo` intervals raise `ProviderUnavailableError` explicitly.
   - **Multi-Provider Failover Semantics**: `FailoverMarketDataProvider` performs read-only deterministic single-pass failover across ordered candidate providers, skips providers lacking required capability/interval support (when `skip_unsupported_capability=True`), preserves the originating responding provider's `.source` / `.provider_id` metadata verbatim, and enforces bounded per-request `TimeoutPolicy` budgets without mutating cross-provider payloads.
+- **Real-Time WebSocket Streaming (Stage 7.4.6)**:
+  - **Delivery & Backpressure Honest Accounting**: Live exchange/broker WebSocket feeds (`UpstoxWebSocketStreamAdapter`, `AngelOneWebSocketStreamAdapter`) are NOT assumed lossless (`lossless_delivery=False`). Incoming ticks enter strictly bounded buffers (`StreamQueueConfig`); any dropped tick increments `ticks_dropped` and emits an observable `StreamStatusEvent(DROPPED)` (`DROP_OLDEST`, `DROP_NEWEST`, or fail-fast `RAISE_OVERFLOW`).
+  - **Provider Wire Protocols & Explicit Exclusions**:
+    - **Upstox Market Data Feed V3**: Authorizes single-use `wss://` endpoints via `GET /v3/feed/market-data-feed/authorize` and decodes binary Protobuf frames (`ltpc`, `full`, `option_greeks`, `full_d30`, up to `5,000` keys and `2` Standard / `5` Plus concurrent connections). Exchange timestamps (`ltt` / `currentTs` epoch ms) remain strictly separate from client `received_at`, and streamed `optionGreeks` remain isolated in `StreamTickEvent.provider_*`.
+    - **Angel One SmartAPI WebSocket 2.0**: Connects to `wss://smartapisocket.angelone.in/smart-stream` (`Authorization`, `x-api-key`, `x-client-code`, `x-feed-token`; max `3` concurrent connections and `1,000` `(mode, token)` subscriptions; `"ping"`/`"pong"` heartbeats) and decodes little-endian binary packets for `LTP` (`1`), `QUOTE` (`2`), and `SNAP_QUOTE`/`FULL` (`3`, best-5 depth + OI). Currency derivatives (`CDS` / `exchangeType=13`) divide integers by exact `Decimal("10000000")` while all other segments divide by `Decimal("100")`. Because SmartAPI WS v2 does not stream Option Greeks or 30-level depth, `OPTION_GREEKS` and `FULL_D30` are rejected explicitly (`supports_option_greeks=False`).
 
 ---
 
 ## 6. Explicitly Deferred Functionality
 
 The following capabilities remain deferred to subsequent authorized phases:
-- Automated Upstox OAuth login UI, WebSocket streaming feeds, and scheduled instrument-master refresh (Stage 7.4.6+).
+- Automated Upstox OAuth login UI and scheduled BOD/scrip-master refresh (Stage 7.4.7+).
 - Multi-leg strategy Greeks aggregation and volatility interpolation/extrapolation.
 - Alternative pre-expiry pricing models (dividend-adjusted BSM, binomial trees, Monte Carlo).
 - Database persistence, portfolio VaR/Expected Shortfall, and Streamlit payoff charts.
