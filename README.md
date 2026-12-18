@@ -11,9 +11,9 @@ OptionsLab is an institutional-grade quantitative options analytics and risk int
 OptionsLab is designed to support multi-phase quantitative derivative analytics:
 - Validated financial domain modeling for underlyings, option contracts, directional positions, multi-leg strategies, market quotes, market-data snapshots, and reproducible calculation results.
 - Deterministic European options analytics in `core/`: individual option and multi-leg strategy expiry payoffs (`core/payoff.py`, `core/strategy_payoff.py`), non-dividend-paying Black-Scholes-Merton pricing (`core/pricing.py`), certified high-precision `Decimal` analytical Greeks (`core/greeks.py`), and historical/implied volatility, smile, skew, and surface builders (`core/volatility.py`).
-- Provider-independent market-data infrastructure in `market_data/`: protocols, retry/timeout/rate-limit/staleness policies, thread-safe TTL/LRU cache, payload normalization, `MockMarketDataProvider`, `MarketDataService`, reusable HTTPS transport/auth foundations, and offline NSE instrument-master / Upstox BOD JSON/gzip normalization.
+- Provider-independent market-data infrastructure in `market_data/`: protocols, retry/timeout/rate-limit/staleness policies, thread-safe TTL/LRU cache, payload normalization, `MockMarketDataProvider`, `MarketDataService`, reusable HTTPS transport/auth foundations, offline NSE instrument-master / Upstox BOD JSON/gzip normalization, and live Upstox REST v2/v3 provider integration (`UpstoxMarketDataProvider`).
 - Environment-driven configuration with secret isolation and structured credential-redacting logging.
-- Planned subsequent phases will add live Upstox and Angel One provider adapters, WebSocket streaming, multi-leg Greeks aggregation, dividend-adjusted/binomial/Monte Carlo pricing, volatility interpolation, portfolio VaR/Expected Shortfall, interactive Streamlit/Plotly dashboards, reporting exports, persistence, and containerization/CI deployment.
+- Planned subsequent phases will add automated Upstox OAuth refresh flows, Angel One SmartAPI integration, provider failover, WebSocket streaming, multi-leg Greeks aggregation, dividend-adjusted/binomial/Monte Carlo pricing, volatility interpolation, portfolio VaR/Expected Shortfall, interactive Streamlit/Plotly dashboards, reporting exports, persistence, and containerization/CI deployment.
 
 ---
 
@@ -101,7 +101,7 @@ Execute the verification suite from the workspace root:
 
 ---
 
-## 7. Current Implementation Status (Phases 1–6 & Market Data Stages 7.1–7.4.3)
+## 7. Current Implementation Status (Phases 1–6 & Market Data Stages 7.1–7.4.4)
 
 ### Completed and Verified
 - **Phase 1 — Engineering Foundation**:
@@ -122,24 +122,24 @@ Execute the verification suite from the workspace root:
   - Volatility domain contracts (`core/models/volatility.py`) and calculation engine (`core/volatility.py`) providing log returns, historical volatility estimators, bounded Brent/bisection implied volatility root-finding, and discrete volatility smile, skew, and surface builders (without interpolation or extrapolation).
 - **Phase 7.1–7.3 — Market Data Infrastructure**:
   - Market-data domain models (`core/models/market_data.py`), protocols (`market_data/protocols.py`), retry/timeout/rate-limit/staleness policies (`market_data/policies.py`), thread-safe TTL/LRU cache (`market_data/cache.py`), strict `Decimal`/UTC normalization (`market_data/normalization.py`), deterministic `MockMarketDataProvider` (`market_data/providers/mock.py`), and `MarketDataService` analytics integration (`market_data/service.py`).
-- **Phase 7.4.1–7.4.3 — Provider Research, HTTP/Auth Foundation & NSE Instrument Registry / Upstox Normalization**:
-  - Indian derivatives provider architecture evaluation (Upstox selected as first target live adapter).
+- **Phase 7.4.1–7.4.4 — Provider Research, HTTP/Auth Foundation, Instrument Registry & Live Upstox Provider**:
+  - Indian derivatives provider architecture evaluation (Upstox selected as first live adapter).
   - Thread-safe Bearer token abstraction (`market_data/providers/auth.py`) and hardened synchronous HTTPS transport (`market_data/providers/base_http.py` using `httpx.Client` with `trust_env=False`, no redirects, and percent-decoded path/fragment traversal protection).
   - Provider-agnostic O(1)-indexed `InstrumentRegistry` (`market_data/instruments.py`) and offline Upstox BOD JSON / `.json.gz` normalization (`market_data/providers/upstox_instruments.py`) enforcing documented Upstox Field Pattern Appendix segments/keys and strict non-fabrication.
+  - Live Upstox REST API adapter (`UpstoxMarketDataProvider` in `market_data/providers/upstox.py`) integrating `/v2/market/status/{exchange}`, `/v2/user/profile`, `/v3/market-quote/quotes`, `/v3/historical-candle/...`, and `/v2/option/chain` via `HttpMarketDataTransport` and `InstrumentRegistry` (offline-verified via `httpx.MockTransport` without fabricating missing metadata).
 
 ### Partial / Foundational Capabilities
-- **External Provider Connectivity (`market_data/providers/`)**: Reusable HTTPS transport, Bearer auth abstractions, and offline Upstox BOD instrument parsing are implemented, **not live Upstox REST/OAuth API connectivity**.
+- **Authentication Lifecycle (`market_data/providers/`)**: Explicit `SecretStr` daily Bearer access tokens (`OPTIONSLAB_MARKET_DATA_ACCESS_TOKEN`) and `UDAPI100050`/HTTP 401 token invalidation are implemented; interactive OAuth login/token refresh UI and scheduled BOD master refresh remain unimplemented.
 - **Presentation Layer (`app/main.py`)**: Provides system health and sanitized environment metadata only; interactive analytics views are not yet built.
 - **Greeks & Volatility Scope**: Analytical Greeks cover single contracts and positions (not multi-leg strategy aggregation), and volatility surfaces retain discrete observed strikes/expiries without interpolation or arbitrage-free fitting.
 
-### Verification Baseline (`6247cc0`)
-- **Automated Test Suite**: `623 passed`, `0` failed, `0` skipped (`pytest -v --cov=core --cov=market_data --cov-branch --cov-report=term-missing`), with **93%** combined statement and branch coverage across `core/` and `market_data/`.
-- **Linting, Formatting & Typing**: `ruff check .` passed (`0` errors), `ruff format --check .` passed (`89` files formatted), `mypy .` passed (`77` files), and `mypy --strict market_data tests config` passed (`51` files).
+### Verification Baseline (Stage 7.4.4)
+- **Automated Test Suite**: `650 passed`, `0` failed, `0` skipped (`pytest -v --cov=core --cov=market_data --cov-branch --cov-report=term-missing`), with **92%** combined statement and branch coverage across `core/` and `market_data/` (all live-provider tests verified deterministically offline via `httpx.MockTransport`).
+- **Linting, Formatting & Typing**: `ruff check .` passed (`0` errors), `ruff format --check .` passed (`92` files formatted), `mypy .` passed (`80` files), and `mypy --strict market_data tests config` passed (`54` files).
 
 ### Not Yet Completed (Deferred Roadmap)
-- Live Upstox API provider integration, OAuth token lifecycle, and market-quote/option-chain endpoint adapters (Stage 7.4.4+).
-- Angel One SmartAPI provider integration and multi-provider failover.
-- WebSocket streaming market-data feeds and scheduled/background instrument refresh.
+- Automated Upstox OAuth login/refresh orchestration, background BOD master refresh, and Angel One SmartAPI integration / multi-provider failover (Stage 7.4.5+).
+- WebSocket streaming market-data feeds.
 - Multi-leg strategy Greeks aggregation, dividend-adjusted / binomial / Monte Carlo pricing, and volatility surface interpolation/arbitrage checks.
 - Portfolio-level risk analytics (portfolio aggregation, Value at Risk, Expected Shortfall, and stress testing).
 - Interactive Streamlit payoff/Greek/volatility dashboards, Plotly visualizations, and institutional Excel/PDF reporting exports.

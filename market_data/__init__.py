@@ -39,6 +39,7 @@ from market_data.protocols import (
     MarketDataProvider,
 )
 from market_data.providers.mock import MockMarketDataProvider
+from market_data.providers.upstox import UpstoxMarketDataProvider
 from market_data.service import MarketDataService, TimeoutAwareMarketDataProvider
 
 __all__ = [
@@ -62,6 +63,7 @@ __all__ = [
     "TimeoutAwareMarketDataProvider",
     "TimeoutPolicy",
     "UnsupportedInstrumentError",
+    "UpstoxMarketDataProvider",
     "normalize_decimal",
     "normalize_historical_ohlcv_series",
     "normalize_market_quote",

@@ -100,7 +100,7 @@ def _validate_relative_endpoint_path(endpoint_path: object) -> str:
         if (
             "#" in decoded
             or "\\" in decoded
-            or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in decoded)
+            or any((ch.isspace() and ch != " ") or ord(ch) < 32 or ord(ch) == 127 for ch in decoded)
         ):
             raise DomainValidationError(
                 "endpoint_path must not contain fragments, backslashes, whitespace, "

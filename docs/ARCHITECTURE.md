@@ -123,6 +123,7 @@ flowchart TD
   - `market_data/providers/auth.py`: Thread-safe `AccessTokenProvider` and `BearerAccessTokenProvider` (`SecretStr`-backed, zero secret leakage).
   - `market_data/providers/base_http.py`: Synchronous pooled `HttpMarketDataTransport` (`httpx.Client` with `trust_env=False`, `follow_redirects=False`, percent-decoded path/fragment traversal protection, RFC 9110 header validation, per-call `TimeoutPolicy`, and HTTP/network exception translation).
   - `market_data/providers/upstox_instruments.py`: Verified Upstox BOD JSON / `.json.gz` parser and normalizer (`normalize_upstox_instrument_record`, `normalize_upstox_instruments`, `load_upstox_instruments_json`, `load_upstox_instruments_gzip` with bounded gzip decompression against memory exhaustion/zip bombs; no network I/O or background refresh).
+  - `market_data/providers/upstox.py`: Live Upstox REST API provider (`UpstoxMarketDataProvider`) conforming to `MarketDataProvider`, `ClosableMarketDataProvider`, and `TimeoutAwareMarketDataProvider`, orchestrating `HttpMarketDataTransport`, `AccessTokenProvider`, and `InstrumentRegistry` for `/v2/market/status/{exchange}`, `/v2/user/profile`, `/v3/market-quote/quotes`, `/v3/historical-candle/...`, and `/v2/option/chain` without importing `httpx` directly.
   - `market_data/providers/mock.py`: Deterministic, network-free `MockMarketDataProvider`.
 
 ### D. Presentation Layer (`app/`)

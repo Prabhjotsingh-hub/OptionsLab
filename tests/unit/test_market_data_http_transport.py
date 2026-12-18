@@ -183,6 +183,9 @@ class TestRetryAfterAndUrlSecurity:
                 "/v2/%252e%252e/secret",
                 "/v2/%252f..%252fsecret",
                 "/v2/bad\npath",
+                "/v2/bad path",
+                "/v2/bad%09path",
+                "/v2/bad%C2%A0path",
                 "/v2/path#frag",
                 "/v2/path%23frag",
                 "/v2/path%2523frag",
@@ -195,14 +198,15 @@ class TestRetryAfterAndUrlSecurity:
             # Zero HTTP requests were sent for any rejected traversal/URL bypass attempt
             assert recorded_paths == []
 
-            # Legitimate paths and encoded query values succeed
+            # Legitimate paths and encoded query/segment values succeed
             for safe_path in [
                 "/v2/option/chain?instrument_key=NSE_INDEX%7CNifty%2050&expiry_date=2026-06-25",
+                "/v3/historical-candle/NSE_INDEX%7CNifty%2050/days/1/2026-06-18/2026-06-01",
                 "/v2/quotes/foo..bar",
                 "/v2/search?note=a%2e%2eb",
             ]:
                 assert tx.request("GET", safe_path).status_code == 200
-            assert len(recorded_paths) == 3
+            assert len(recorded_paths) == 4
 
             # RFC 9110 header-name token validation (positive and negative)
             assert (
