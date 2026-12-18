@@ -190,6 +190,13 @@ class AngelOneSessionProvider:
 
         self._lock = threading.Lock()
         self._thread_local = threading.local()
+        self._token_generation: int = 0
+
+    @property
+    def token_generation(self) -> int:
+        """Return monotonically increasing token state generation counter."""
+        with self._lock:
+            return self._token_generation
 
     @property
     def has_token(self) -> bool:
@@ -234,9 +241,9 @@ class AngelOneSessionProvider:
             "Accept": "application/json",
             "Content-Type": "application/json",
         }
+        if allow_preauth:
+            return MappingProxyType(headers)
         if jwt is None:
-            if allow_preauth:
-                return MappingProxyType(headers)
             raise ProviderAuthenticationError(
                 "Angel One JWT session token is missing or expired; login or refresh is required."
             )
@@ -258,6 +265,7 @@ class AngelOneSessionProvider:
         jwt_token: SecretStr | str,
         refresh_token: SecretStr | str | None = None,
         feed_token: SecretStr | str | None = None,
+        reset_missing: bool = False,
     ) -> None:
         """Validate and atomically update held session tokens."""
         coerced_jwt = _strip_optional_bearer(_coerce_secret_token(jwt_token, "jwt_token"))
@@ -267,15 +275,43 @@ class AngelOneSessionProvider:
         coerced_feed = _coerce_secret_token(feed_token, "feed_token")
         with self._lock:
             self._jwt_token = coerced_jwt
-            if coerced_refresh is not None:
+            if reset_missing or coerced_refresh is not None:
                 self._refresh_token = coerced_refresh
-            if coerced_feed is not None:
+            if reset_missing or coerced_feed is not None:
                 self._feed_token = coerced_feed
+            self._token_generation += 1
 
-    def invalidate_token(self) -> None:
-        """Clear the held JWT access token so subsequent protected requests require renewal."""
+    def invalidate_token(
+        self,
+        *,
+        expected_authorization_header: str | None = None,
+        expected_generation: int | None = None,
+    ) -> None:
+        """Clear held JWT only if still matching the invalidated token/generation."""
         with self._lock:
-            self._jwt_token = None
+            if expected_generation is not None and self._token_generation != expected_generation:
+                return
+            if expected_authorization_header is not None:
+                if self._jwt_token is None:
+                    return
+                if f"Bearer {self._jwt_token.get_secret_value()}" != expected_authorization_header:
+                    return
+            if self._jwt_token is not None:
+                self._jwt_token = None
+                self._token_generation += 1
+
+    def clear_session_tokens_if_refresh_matches(self, expected_refresh: SecretStr) -> None:
+        """Clear session tokens only if refresh token has not been rotated concurrently."""
+        target_val = expected_refresh.get_secret_value()
+        with self._lock:
+            if (
+                self._refresh_token is not None
+                and self._refresh_token.get_secret_value() == target_val
+            ):
+                self._jwt_token = None
+                self._refresh_token = None
+                self._feed_token = None
+                self._token_generation += 1
 
     def clear_all_session_tokens(self) -> None:
         """Clear JWT, refresh, and feed tokens completely (preserving API key only)."""
@@ -283,6 +319,7 @@ class AngelOneSessionProvider:
             self._jwt_token = None
             self._refresh_token = None
             self._feed_token = None
+            self._token_generation += 1
 
     def __repr__(self) -> str:
         return (
@@ -413,7 +450,7 @@ def _classify_smartapi_error(
 def _build_angelone_http_error_classifier(
     provider_id: str,
     utc_now_fn: Callable[[], datetime],
-    on_invalidate_token: Callable[[], None] | None = None,
+    on_invalidate_token: Callable[[str | None], None] | None = None,
 ) -> Callable[[Any], MarketDataError | None]:
     def _classifier(response: Any) -> MarketDataError | None:
         try:
@@ -431,7 +468,11 @@ def _build_angelone_http_error_classifier(
             return None
         err, should_invalidate = classified
         if should_invalidate and on_invalidate_token is not None:
-            on_invalidate_token()
+            req = getattr(response, "request", None)
+            req_headers = getattr(req, "headers", None)
+            raw_auth = req_headers.get("Authorization") if req_headers is not None else None
+            auth_hdr = raw_auth if isinstance(raw_auth, str) else None
+            on_invalidate_token(auth_hdr)
         return err
 
     return _classifier
@@ -574,11 +615,14 @@ class AngelOneMarketDataProvider:
                 token_provider=session_provider,
                 default_timeout_policy=default_timeout_policy,
                 transport=http_backend,
+                invalidate_token_on_401=False,
                 utc_now_fn=utc_now_fn,
                 error_classifier=_build_angelone_http_error_classifier(
                     self._provider_id,
                     utc_now_fn,
-                    on_invalidate_token=session_provider.invalidate_token,
+                    on_invalidate_token=lambda auth_hdr: session_provider.invalidate_token(
+                        expected_authorization_header=auth_hdr
+                    ),
                 ),
             )
 
@@ -701,7 +745,13 @@ class AngelOneMarketDataProvider:
         """Apply connect/read/total timeout policy to subsequent calls on this thread."""
         self._transport.apply_timeout_policy(policy)
 
-    def _unwrap_smartapi_response(self, payload: object, endpoint_desc: str) -> Any:
+    def _unwrap_smartapi_response(
+        self,
+        payload: object,
+        endpoint_desc: str,
+        *,
+        expected_generation: int | None = None,
+    ) -> Any:
         if not isinstance(payload, Mapping):
             raise ProviderDataNormalizationError(
                 f"Angel One {endpoint_desc} response must be a JSON object mapping."
@@ -721,7 +771,7 @@ class AngelOneMarketDataProvider:
             if classified is not None:
                 err, should_invalidate = classified
                 if should_invalidate:
-                    self._session_provider.invalidate_token()
+                    self._session_provider.invalidate_token(expected_generation=expected_generation)
                 raise err
             raise ProviderDataNormalizationError(
                 f"Angel One {endpoint_desc} returned status=false without recognized details."
@@ -775,12 +825,21 @@ class AngelOneMarketDataProvider:
             data = self._unwrap_smartapi_response(payload, "loginByPassword")
             jwt, refresh, feed = self._extract_token_bundle(data, "loginByPassword")
             self._session_provider.replace_tokens(
-                jwt_token=jwt, refresh_token=refresh, feed_token=feed
+                jwt_token=jwt,
+                refresh_token=refresh,
+                feed_token=feed,
+                reset_missing=True,
             )
 
-    def refresh_session(self) -> None:
+    def refresh_session(self, *, expected_generation: int | None = None) -> None:
         """Renew JWT access token once using stored `refreshToken` via `generateTokens`."""
         with self._refresh_lock:
+            if (
+                expected_generation is not None
+                and self._session_provider.has_token
+                and self._session_provider.token_generation != expected_generation
+            ):
+                return
             refresh_secret = self._session_provider.get_refresh_token_secret()
             with self._session_provider._preauth_headers_context():
                 try:
@@ -792,7 +851,7 @@ class AngelOneMarketDataProvider:
                     data = self._unwrap_smartapi_response(payload, "generateTokens")
                     jwt, new_refresh, feed = self._extract_token_bundle(data, "generateTokens")
                 except ProviderAuthenticationError:
-                    self._session_provider.clear_all_session_tokens()
+                    self._session_provider.clear_session_tokens_if_refresh_matches(refresh_secret)
                     raise
                 except MarketDataError:
                     raise
@@ -827,15 +886,28 @@ class AngelOneMarketDataProvider:
         endpoint_desc: str,
         json_body: object | None = None,
     ) -> Any:
+        gen_before = self._session_provider.token_generation
         try:
             payload = self._transport.request_json(method, endpoint_path, json_body=json_body)
-            return self._unwrap_smartapi_response(payload, endpoint_desc)
+            return self._unwrap_smartapi_response(
+                payload, endpoint_desc, expected_generation=gen_before
+            )
         except ProviderAuthenticationError:
-            if not self._auto_refresh or not self._session_provider.has_refresh_token:
+            if not self._auto_refresh:
                 raise
-            self.refresh_session()
+            already_refreshed = (
+                self._session_provider.has_token
+                and self._session_provider.token_generation != gen_before
+            )
+            if not already_refreshed:
+                if not self._session_provider.has_refresh_token:
+                    raise
+                self.refresh_session(expected_generation=gen_before)
+            gen_retry = self._session_provider.token_generation
             payload = self._transport.request_json(method, endpoint_path, json_body=json_body)
-            return self._unwrap_smartapi_response(payload, endpoint_desc)
+            return self._unwrap_smartapi_response(
+                payload, endpoint_desc, expected_generation=gen_retry
+            )
 
     def _validate_active_spot_record(
         self,
@@ -980,9 +1052,17 @@ class AngelOneMarketDataProvider:
                     "Angel One market quote 'data.unfetched' must be a sequence when present."
                 )
             for fail_item in unfetched:
-                if isinstance(fail_item, Mapping) and (
-                    fail_item.get("symbolToken") == rec.exchange_token
-                    or fail_item.get("token") == rec.exchange_token
+                if not isinstance(fail_item, Mapping):
+                    continue
+                raw_fail_tok = fail_item.get("symbolToken")
+                if raw_fail_tok is None:
+                    raw_fail_tok = fail_item.get("token")
+                if raw_fail_tok is None or str(raw_fail_tok).strip() != rec.exchange_token:
+                    continue
+                raw_fail_exch = fail_item.get("exchange")
+                if raw_fail_exch is None or str(raw_fail_exch).strip().upper() in (
+                    rec.segment,
+                    rec.exchange,
                 ):
                     raise SymbolNotFoundError(
                         f"Angel One returned '{rec.instrument_key}' in unfetched quote list."

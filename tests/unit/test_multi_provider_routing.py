@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -472,3 +473,51 @@ class TestFailoverRouterCoreAndValidation:
         with pytest.raises(SymbolNotFoundError):
             strict_router.get_option_chain("SBIN")
         assert p1.call_count("get_option_chain") == 1
+
+    def test_deadline_bounded_child_lock_prevents_unbounded_wait(self) -> None:
+        entered = threading.Event()
+        release_t1 = threading.Event()
+
+        class _SlowTimeoutAwareMock(MockMarketDataProvider):
+            def apply_timeout_policy(self, policy: TimeoutPolicy) -> None:
+                _ = policy
+
+            def get_underlying_quote(self, _symbol: str) -> UnderlyingQuote:
+                entered.set()
+                release_t1.wait(timeout=3.0)
+                return _mock_quote(self.provider_id, "781")
+
+        primary_slow = _SlowTimeoutAwareMock(provider_id="slow-ta")
+        backup = MockMarketDataProvider(
+            provider_id="backup-ta",
+            underlying_quotes={"SBIN": _mock_quote("backup-ta", "782")},
+        )
+        router = FailoverMarketDataProvider(
+            [primary_slow, backup],
+            default_timeout_policy=TimeoutPolicy(
+                connect_timeout_seconds=Decimal("0.04"),
+                read_timeout_seconds=Decimal("0.04"),
+                total_timeout_seconds=Decimal("0.04"),
+            ),
+            utc_now_fn=lambda: _NOW,
+        )
+
+        def _run_slow_t1() -> UnderlyingQuote:
+            router.apply_timeout_policy(
+                TimeoutPolicy(
+                    connect_timeout_seconds=Decimal("5"),
+                    read_timeout_seconds=Decimal("5"),
+                    total_timeout_seconds=Decimal("5"),
+                )
+            )
+            return router.get_underlying_quote("SBIN")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            t1 = pool.submit(_run_slow_t1)
+            assert entered.wait(timeout=2.0)
+            with pytest.raises(ProviderTimeoutError, match="timed out waiting for provider lock"):
+                router.get_underlying_quote("SBIN")
+            assert backup.call_count("get_underlying_quote") == 0
+            release_t1.set()
+            res1 = t1.result(timeout=3.0)
+        assert res1.quote.source == "slow-ta"

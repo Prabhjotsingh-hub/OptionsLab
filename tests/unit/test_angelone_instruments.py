@@ -185,3 +185,12 @@ class TestAngelOneScripMasterNormalization:
             load_angelone_instruments_json(batch_bytes, max_bytes=10)
         with pytest.raises(ProviderDataNormalizationError, match="max_records"):
             normalize_angelone_instruments([_base_option_row(), _base_option_row()], max_records=1)
+
+        # Locale-independent DDMMMYYYY leap-year validation
+        leap = normalize_angelone_instrument_record(
+            _base_option_row(expiry="29FEB2024"),
+            reference_date=date(2024, 2, 1),
+        )
+        assert leap.expiration_date == date(2024, 2, 29)
+        with pytest.raises(ProviderDataNormalizationError):
+            normalize_angelone_instrument_record(_base_option_row(expiry="29FEB2026"))

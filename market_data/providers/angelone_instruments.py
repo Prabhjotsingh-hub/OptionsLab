@@ -6,7 +6,7 @@ import json
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date
 from decimal import Decimal, localcontext
 from typing import Any, Literal
 
@@ -31,7 +31,21 @@ ANGELONE_INSTRUMENTS_VERIFIED_DATE = "2026-12-18"
 
 _DEFAULT_MAX_JSON_BYTES = 128 * 1024 * 1024
 _DEFAULT_MAX_RECORDS = 500_000
-_DDMMMYYYY_PATTERN = re.compile(r"^\d{2}[A-Z]{3}\d{4}\Z")
+_DDMMMYYYY_PATTERN = re.compile(r"^(\d{2})([A-Z]{3})(\d{4})\Z")
+_DDMMMYYYY_MONTHS: Mapping[str, int] = {
+    "JAN": 1,
+    "FEB": 2,
+    "MAR": 3,
+    "APR": 4,
+    "MAY": 5,
+    "JUN": 6,
+    "JUL": 7,
+    "AUG": 8,
+    "SEP": 9,
+    "OCT": 10,
+    "NOV": 11,
+    "DEC": 12,
+}
 _NUMERIC_TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9_]+\Z")
 
 # Official Angel One SmartAPI `exch_seg` -> canonical exchange code mapping.
@@ -140,9 +154,16 @@ def _parse_angelone_expiry(raw_expiry: object, *, required: bool) -> date | None
             raise ProviderDataNormalizationError("Angel One derivative record has empty 'expiry'.")
         return None
     upper_exp = cleaned.upper()
-    if _DDMMMYYYY_PATTERN.fullmatch(upper_exp):
+    ddmmm_match = _DDMMMYYYY_PATTERN.fullmatch(upper_exp)
+    if ddmmm_match is not None:
+        day_str, mon_str, year_str = ddmmm_match.groups()
+        month_num = _DDMMMYYYY_MONTHS.get(mon_str)
+        if month_num is None:
+            raise ProviderDataNormalizationError(
+                f"Invalid Angel One DDMMMYYYY expiry month '{cleaned}'."
+            )
         try:
-            return datetime.strptime(f"{upper_exp} +0530", "%d%b%Y %z").date()
+            return date(int(year_str), month_num, int(day_str))
         except ValueError as exc:
             raise ProviderDataNormalizationError(
                 f"Invalid Angel One DDMMMYYYY expiry '{cleaned}': {exc}"

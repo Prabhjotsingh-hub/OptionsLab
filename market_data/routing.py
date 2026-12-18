@@ -50,7 +50,11 @@ from market_data.instruments import (
 )
 from market_data.policies import TimeoutPolicy
 from market_data.protocols import ClosableMarketDataProvider, MarketDataProvider
-from market_data.service import TimeoutAwareMarketDataProvider
+from market_data.service import (
+    TimeoutAwareMarketDataProvider,
+    _DeadlineAwareRLock,
+    _get_provider_timeout_lock,
+)
 
 T = TypeVar("T")
 
@@ -271,9 +275,6 @@ class FailoverMarketDataProvider:
         self._capabilities = _merge_capabilities(self._provider_id, self._providers)
 
         self._thread_local = threading.local()
-        self._child_locks: dict[str, threading.RLock] = {
-            p.provider_id: threading.RLock() for p in self._providers
-        }
         self._history_lock = threading.Lock()
         self._history: deque[FailoverEvent] = deque(maxlen=max_history)
         self._lifecycle_lock = threading.Lock()
@@ -419,32 +420,61 @@ class FailoverMarketDataProvider:
                     raise timeout_exc from failures[0]
                 raise timeout_exc
 
-            attempted.append(provider.provider_id)
-            lock = self._child_locks[provider.provider_id]
-            try:
-                with lock:
-                    if base_policy is not None and isinstance(
-                        provider, TimeoutAwareMarketDataProvider
-                    ):
-                        if remaining is not None:
-                            rem_dec = Decimal(str(remaining))
-                            narrowed = TimeoutPolicy(
-                                connect_timeout_seconds=min(
-                                    base_policy.connect_timeout_seconds, rem_dec
-                                ),
-                                read_timeout_seconds=min(base_policy.read_timeout_seconds, rem_dec),
-                                total_timeout_seconds=rem_dec,
-                            )
-                            provider.apply_timeout_policy(narrowed)
-                        else:
-                            provider.apply_timeout_policy(base_policy)
-                    result = call_fn(provider)
+            provider_lock: _DeadlineAwareRLock | None = (
+                _get_provider_timeout_lock(provider)
+                if isinstance(provider, TimeoutAwareMarketDataProvider)
+                else None
+            )
+            if provider_lock is not None and not provider_lock.acquire_within_budget(
+                _remaining_seconds
+            ):
+                timeout_exc = ProviderTimeoutError(
+                    f"Routing for '{operation}' timed out waiting for provider lock on "
+                    f"'{provider.provider_id}' within TimeoutPolicy.total_timeout_seconds."
+                )
+                if failures:
+                    raise timeout_exc from failures[0]
+                raise timeout_exc
 
-            except _NEVER_FAILOVER_EXCEPTIONS:
-                raise
-            except eligible_errors as exc:
-                failed_meta.append((provider.provider_id, type(exc).__name__))
-                failures.append(exc)
+            failed_this_attempt = False
+            try:
+                post_lock_remaining = _remaining_seconds()
+                if post_lock_remaining is not None and post_lock_remaining <= 0.0:
+                    timeout_exc = ProviderTimeoutError(
+                        f"Routing for '{operation}' exceeded TimeoutPolicy.total_timeout_seconds."
+                    )
+                    if failures:
+                        raise timeout_exc from failures[0]
+                    raise timeout_exc
+
+                attempted.append(provider.provider_id)
+                if base_policy is not None and isinstance(provider, TimeoutAwareMarketDataProvider):
+                    if post_lock_remaining is not None:
+                        rem_dec = Decimal(str(post_lock_remaining))
+                        narrowed = TimeoutPolicy(
+                            connect_timeout_seconds=min(
+                                base_policy.connect_timeout_seconds, rem_dec
+                            ),
+                            read_timeout_seconds=min(base_policy.read_timeout_seconds, rem_dec),
+                            total_timeout_seconds=rem_dec,
+                        )
+                        provider.apply_timeout_policy(narrowed)
+                    else:
+                        provider.apply_timeout_policy(base_policy)
+
+                try:
+                    result = call_fn(provider)
+                except _NEVER_FAILOVER_EXCEPTIONS:
+                    raise
+                except eligible_errors as exc:
+                    failed_meta.append((provider.provider_id, type(exc).__name__))
+                    failures.append(exc)
+                    failed_this_attempt = True
+            finally:
+                if provider_lock is not None:
+                    provider_lock.release()
+
+            if failed_this_attempt:
                 continue
 
             post_remaining = _remaining_seconds()

@@ -137,7 +137,7 @@ Execute the verification suite from the workspace root:
 - **Greeks & Volatility Scope**: Analytical Greeks cover single contracts and positions (not multi-leg strategy aggregation), and volatility surfaces retain discrete observed strikes/expiries without interpolation or arbitrage-free fitting.
 
 ### Verification Baseline (Stage 7.4.5)
-- **Automated Test Suite**: `662 passed`, `0` failed, `0` skipped (`pytest -v --cov=core --cov=market_data --cov-branch --cov-report=term-missing`), with **91%** combined statement and branch coverage across `core/` and `market_data/` (all live-provider tests verified deterministically offline via `httpx.MockTransport`).
+- **Automated Test Suite**: `664 passed`, `0` failed, `0` skipped (`pytest -v --cov=core --cov=market_data --cov-branch --cov-report=term-missing`), with **91%** combined statement and branch coverage across `core/` and `market_data/` (all live-provider tests verified deterministically offline via `httpx.MockTransport`).
 - **Linting, Formatting & Typing**: `ruff check .` passed (`0` errors), `ruff format --check .` passed (`98` files formatted), `mypy .` passed (`86` files), and `mypy --strict market_data tests config` passed (`60` files).
 
 ### Not Yet Completed (Deferred Roadmap)

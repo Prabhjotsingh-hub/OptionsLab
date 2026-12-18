@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -614,3 +615,114 @@ class TestAngelOneErrorsAndAdversarialCases:
         assert q_idx.asset.asset_id == "NSE|99926000"
         assert q_idx.quote.last_price == Decimal("22500.5")
         assert q_idx.quote.bid is None and q_idx.quote.ask is None
+
+    def test_concurrent_single_flight_refresh_delayed_401_and_preauth_header_hygiene(self) -> None:
+        reg = _build_registry()
+        session = AngelOneSessionProvider(
+            api_key=_API_KEY,
+            jwt_token=_JWT_1,
+            refresh_token=_REFRESH_1,
+            feed_token=_FEED_1,
+        )
+        # Re-calling login_with_credentials without refreshToken clears stale refresh/feed tokens
+        relogin_resp_without_refresh = httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                json={"status": True, "data": {"jwtToken": _JWT_1}},
+            )
+        )
+        p_relogin = AngelOneMarketDataProvider(
+            registry=reg,
+            session_provider=session,
+            http_backend=relogin_resp_without_refresh,
+            default_exchange="NSE",
+            utc_now_fn=lambda: _NOW,
+        )
+        p_relogin.login_with_credentials(
+            client_code="C1",
+            password_or_mpin=_PASSWORD_PIN,
+            totp=_TOTP_VAL,
+        )
+        assert session.has_token is True
+        assert session.has_refresh_token is False
+        assert session.has_feed_token is False
+
+        # Concurrent 401 AG8001 burst triggers generateTokens strictly ONCE without clobbering JWT_2
+        concurrent_session = AngelOneSessionProvider(
+            api_key=_API_KEY,
+            jwt_token=_JWT_1,
+            refresh_token=_REFRESH_1,
+            feed_token=_FEED_1,
+        )
+        stale_barrier = threading.Barrier(2)
+        refresh_count_lock = threading.Lock()
+        refresh_calls = 0
+
+        def _concurrent_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal refresh_calls
+            if request.url.path == "/rest/secure/angelbroking/user/v1/getProfile":
+                if request.headers.get("Authorization") == f"Bearer {_JWT_1}":
+                    stale_barrier.wait(timeout=2.0)
+                    return httpx.Response(
+                        401,
+                        json={"status": False, "message": "Invalid Token", "errorcode": "AG8001"},
+                    )
+                assert request.headers.get("Authorization") == f"Bearer {_JWT_2}"
+                return httpx.Response(200, json={"status": True, "data": {"clientcode": "OK"}})
+            if request.url.path == "/rest/auth/angelbroking/jwt/v1/generateTokens":
+                assert "Authorization" not in request.headers
+                with refresh_count_lock:
+                    refresh_calls += 1
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": True,
+                        "data": {
+                            "jwtToken": _JWT_2,
+                            "refreshToken": _REFRESH_2,
+                            "feedToken": _FEED_1,
+                        },
+                    },
+                )
+            return httpx.Response(404, json={"status": False})
+
+        p_conc = AngelOneMarketDataProvider(
+            registry=reg,
+            session_provider=concurrent_session,
+            http_backend=httpx.MockTransport(_concurrent_handler),
+            default_exchange="NSE",
+            utc_now_fn=lambda: _NOW,
+        )
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(p_conc.health_check)
+            f2 = pool.submit(p_conc.health_check)
+            assert f1.result(timeout=5.0).is_healthy is True
+            assert f2.result(timeout=5.0).is_healthy is True
+        assert refresh_calls == 1
+        assert concurrent_session.has_token is True
+
+        # Delayed invalidation matching old JWT_1 must NOT wipe active JWT_2
+        concurrent_session.invalidate_token(expected_authorization_header=f"Bearer {_JWT_1}")
+        assert concurrent_session.has_token is True
+
+        # Manual refresh_session while JWT_2 is present omits stale Authorization header
+        p_conc.refresh_session()
+        assert refresh_calls == 2
+
+        # Whitespace / int symbolToken in data.unfetched is detected strictly
+        p_unfetched_int = AngelOneMarketDataProvider(
+            registry=reg,
+            session_provider=concurrent_session,
+            http_backend=httpx.MockTransport(
+                lambda _r: httpx.Response(
+                    200,
+                    json={
+                        "status": True,
+                        "data": {"fetched": [], "unfetched": [{"symbolToken": 3045}]},
+                    },
+                )
+            ),
+            default_exchange="NSE",
+        )
+        with pytest.raises(SymbolNotFoundError, match="unfetched"):
+            p_unfetched_int.get_underlying_quote("SBIN")
