@@ -38,14 +38,28 @@ from market_data.protocols import (
     MarketDataCache,
     MarketDataProvider,
 )
+from market_data.providers.angelone import (
+    AngelOneMarketDataProvider,
+    AngelOneSessionProvider,
+)
 from market_data.providers.mock import MockMarketDataProvider
 from market_data.providers.upstox import UpstoxMarketDataProvider
+from market_data.routing import (
+    FailoverEvent,
+    FailoverMarketDataProvider,
+    FailoverPolicy,
+)
 from market_data.service import MarketDataService, TimeoutAwareMarketDataProvider
 
 __all__ = [
     "AmbiguousInstrumentError",
+    "AngelOneMarketDataProvider",
+    "AngelOneSessionProvider",
     "CanonicalInstrumentRecord",
     "ClosableMarketDataProvider",
+    "FailoverEvent",
+    "FailoverMarketDataProvider",
+    "FailoverPolicy",
     "InMemoryMarketDataCache",
     "InstrumentKind",
     "InstrumentRegistry",

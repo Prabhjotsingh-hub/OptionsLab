@@ -14,7 +14,7 @@ ROOT_LOGGER_NAME = "optionslab"
 
 _SENSITIVE_KEY_NAME = (
     r"(?:[a-z0-9_-]*?(?:password|passwd|pwd|secret|token|api_key|api-key|apikey|"
-    r"connection_string|auth_code|authorization))"
+    r"privatekey|private_key|private-key|totp|mpin|connection_string|auth_code|authorization))"
 )
 
 _URL_CREDENTIALS_PATTERN = re.compile(r"(?i)([a-z0-9+.-]+://[^:\s/@]+:)([^@\s]+)(@)")

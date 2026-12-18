@@ -36,6 +36,8 @@ _SENSITIVE_HEADER_NAMES = frozenset(
         "x-api-key",
         "api-key",
         "apikey",
+        "x-privatekey",
+        "x-private-key",
         "x-auth-token",
         "access_token",
         "request_token",

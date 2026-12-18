@@ -12,7 +12,7 @@ from core.exceptions import ConfigurationError, DomainValidationError
 from core.validators import validate_non_blank_text
 
 _SEMVER_PATTERN = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
-SUPPORTED_MARKET_DATA_PROVIDERS = ("mock", "upstox")
+SUPPORTED_MARKET_DATA_PROVIDERS = ("mock", "upstox", "angelone")
 
 
 class AppSettings(BaseSettings):
@@ -47,6 +47,7 @@ class AppSettings(BaseSettings):
 
     # Optional market-data provider configuration (Stage 7.3/7.4; mock/offline default)
     market_data_provider: str = "mock"
+    market_data_secondary_provider: str | None = None
     market_data_api_key: SecretStr | None = None
     market_data_api_secret: SecretStr | None = None
     market_data_access_token: SecretStr | None = None
@@ -118,6 +119,22 @@ class AppSettings(BaseSettings):
             )
         return cleaned
 
+    @field_validator("market_data_secondary_provider", mode="before")
+    @classmethod
+    def _validate_market_data_secondary_provider(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if isinstance(value, str) and not value.strip():
+            return None
+        cleaned = validate_non_blank_text(value, "market_data_secondary_provider").lower()
+        if cleaned not in SUPPORTED_MARKET_DATA_PROVIDERS:
+            supported = ", ".join(SUPPORTED_MARKET_DATA_PROVIDERS)
+            raise DomainValidationError(
+                f"Unsupported market_data_secondary_provider '{cleaned}'; "
+                f"expected one of: {supported}."
+            )
+        return cleaned
+
     @field_validator("market_data_access_token", mode="after")
     @classmethod
     def _validate_access_token(cls, value: SecretStr | None) -> SecretStr | None:
@@ -146,6 +163,13 @@ class AppSettings(BaseSettings):
                 raise DomainValidationError(
                     f"Mock market_data_provider does not accept credentials ({fields})."
                 )
+        if (
+            self.market_data_secondary_provider is not None
+            and self.market_data_secondary_provider == self.market_data_provider
+        ):
+            raise DomainValidationError(
+                "market_data_secondary_provider must differ from market_data_provider."
+            )
         if (
             self.market_data_connect_timeout_seconds is not None
             and self.market_data_connect_timeout_seconds > self.market_data_timeout_seconds

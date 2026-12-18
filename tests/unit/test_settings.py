@@ -23,6 +23,7 @@ def test_settings_defaults_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
         "OPTIONSLAB_LOG_LEVEL",
         "OPTIONSLAB_DB_PASSWORD",
         "OPTIONSLAB_MARKET_DATA_PROVIDER",
+        "OPTIONSLAB_MARKET_DATA_SECONDARY_PROVIDER",
         "OPTIONSLAB_MARKET_DATA_API_KEY",
         "OPTIONSLAB_MARKET_DATA_API_SECRET",
         "OPTIONSLAB_MARKET_DATA_ACCESS_TOKEN",
@@ -163,6 +164,22 @@ def test_market_data_provider_and_access_token_settings(
     assert upstox_no_creds.market_data_provider == "upstox"
     assert upstox_no_creds.market_data_access_token is None
 
+    # Angel One + secondary failover provider configuration validation
+    monkeypatch.setenv("OPTIONSLAB_MARKET_DATA_PROVIDER", "angelone")
+    monkeypatch.setenv("OPTIONSLAB_MARKET_DATA_SECONDARY_PROVIDER", "upstox")
+    angel_with_fallback = load_settings()
+    assert angel_with_fallback.market_data_provider == "angelone"
+    assert angel_with_fallback.market_data_secondary_provider == "upstox"
+
+    monkeypatch.setenv("OPTIONSLAB_MARKET_DATA_SECONDARY_PROVIDER", "angelone")
+    with pytest.raises(ConfigurationError, match="Invalid application configuration"):
+        load_settings()
+
+    monkeypatch.setenv("OPTIONSLAB_MARKET_DATA_SECONDARY_PROVIDER", "unknown_vendor")
+    with pytest.raises(ConfigurationError, match="Invalid application configuration"):
+        load_settings()
+    monkeypatch.delenv("OPTIONSLAB_MARKET_DATA_SECONDARY_PROVIDER", raising=False)
+
 
 @pytest.mark.parametrize(
     ("env_key", "field_name"),
@@ -196,6 +213,7 @@ def test_env_example_loads_valid_mock_configuration(monkeypatch: pytest.MonkeyPa
     """Verify copying .env.example to .env yields a valid credential-free mock config (M1)."""
     for key in [
         "OPTIONSLAB_MARKET_DATA_PROVIDER",
+        "OPTIONSLAB_MARKET_DATA_SECONDARY_PROVIDER",
         "OPTIONSLAB_MARKET_DATA_API_KEY",
         "OPTIONSLAB_MARKET_DATA_API_SECRET",
         "OPTIONSLAB_MARKET_DATA_ACCESS_TOKEN",
