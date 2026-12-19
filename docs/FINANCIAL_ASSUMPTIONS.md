@@ -243,7 +243,7 @@ For each leg $i \in \{0, \dots, n - 1\}$ with direction sign $d_i \in \{+1, -1\}
 
 The following capabilities remain deferred to subsequent authorized phases:
 - Automated Upstox OAuth login UI and scheduled BOD/scrip-master refresh (Stage 7.4.7+).
-- Portfolio-level VaR/Expected Shortfall, Monte Carlo simulation, and Historical/Parametric VaR (Stages 8.4–8.5 & Phase 9).
+- Portfolio-level multi-underlying risk aggregation, correlation matrices, and cross-asset VaR/Expected Shortfall (Phase 9).
 - Volatility surface interpolation/extrapolation, dividend-adjusted BSM, binomial trees, database persistence, and Streamlit payoff charts.
 
 ---
@@ -278,3 +278,17 @@ The following capabilities remain deferred to subsequent authorized phases:
   - Inverse standard normal $\Phi^{-1}(p)$ evaluated purely in 55–60 digit `Decimal` via Wichura AS 241 / asymptotic tail seeding plus Halley–bisection refinement against `_norm_cdf_working`.
   - Delta-Normal emits `ZERO_DELTA_GAMMA_WARNING` when $\Delta_{\text{net}} = 0$.
   - Delta-Gamma solves the exact 1D quadratic distribution $L(Z) = q_0 + q_1 Z + q_2 Z^2$ via Anderson-bracketed Newton/bisection radial solvers over disconnected convex ($q_2 > 0$) or bounded concave ($q_2 < 0$) tail regions, preserves quadratic $q_2 Z^2$ curvature in near-linear $|Z^*| > 50$ limits without silent Delta-Normal fallback, raises `RiskCalculationError` on convergence/residual failure, and emits `PARABOLA_EXTRAPOLATION_WARNING` when $|Z^*| < 5$ or implied tail spot reaches $\le 0$.
+
+---
+
+## 9. Phase 8 (Stages 8.5–8.6) Monte Carlo Simulation & Market Data Risk Integration (`core/risk.py`, `market_data/service.py`)
+
+- **Pure-Decimal Monte Carlo PRNG & Normal Inversion (`core/risk.py`)**:
+  - Uses deterministic seeded `random.Random(seed).getrandbits(64)` dyadic uniform draws $(2b + 1) / 2^{65} \in (0, 1)$ mapped via Wichura AS 241 polynomial seeding and Halley/bisection refinement (`prec >= 38` fast path for $q \ge 10^{-5}$; `prec >= 58` fallback in extreme tails) with zero binary `float`.
+  - When `antithetic=True`, odd path counts are explicitly rejected (`RiskConsistencyError`), and $(+Z, -Z)$ pairs share a single quantile evaluation with `standard_error` computed over independent pair averages via scaled two-pass centered variance (`_scaled_two_pass_mean_std_se`).
+- **Diagnostic Pricing vs. Physical Risk Simulation**:
+  - `calculate_monte_carlo_price` enforces `ProbabilityMeasure.RISK_NEUTRAL`, drifts underlying GBM paths at `risk_free_rate`, and rejects horizon parameters or mismatched physical drift/volatility (`RiskConsistencyError`).
+  - `calculate_monte_carlo_var_es` enforces `ProbabilityMeasure.PHYSICAL` with explicit `annualized_drift`, `underlying_volatility`, and `RiskHorizon`. For multi-expiry calendar/diagonal strategies, `_build_mc_event_schedule` constructs strictly sorted unique ACT/365 event times $0 < t_1 < \dots < t_M = h_{\text{cal}}$, settles matured legs via Phase 2 expiry payoff, compounds realized expiry cash flows at per-leg `risk_free_rate` over $(h_{\text{cal}} - T_i)$ without funding charges on $V_0$, and revalues active legs once at $h_{\text{cal}}$ via Phase 4 BSM.
+- **Market Data Service Risk & Scenario Bridges (`market_data/service.py`)**:
+  - `evaluate_historical_var_from_ohlcv`: Rejects `SUSPECT`/`PARTIAL`/`INDICATIVE` bars unconditionally, rejects `STALE` bars unless `allow_stale_bars=True`, verifies target asset/currency alignment, checks equal bar spacing by default (`require_equal_bar_spacing=True`), optionally checks `adjusted_close` without silent fallback to `close`, enforces optional `max_series_age_seconds`, and delegates directly to `calculate_historical_var_es`.
+  - `evaluate_strategy_scenarios_from_chain`: Validates underlying and matched leg quote quality/staleness, matches each leg strictly on exact `(option_type, expiration_date, strike_price)` without nearest-strike or cross-expiry substitution, verifies matching `underlying_asset_id`, `currency`, `exercise_style` (`EUROPEAN`), `settlement_type`, and `multiplier`, requires explicit non-fabricated per-expiry `time_to_expirations` and `risk_free_rates`, inverts implied volatility strictly via Phase 6 `calculate_implied_volatility` (isolating `provider_*` metadata), and delegates to `calculate_strategy_greeks`, `evaluate_strategy_scenario`, and `evaluate_strategy_scenario_grid`.

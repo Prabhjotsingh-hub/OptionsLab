@@ -155,16 +155,16 @@ class TestStage85ExportsAndStaticPurity:
             assert name in risk_models_mod.__all__
             assert name in models_mod.__all__
 
-        # Stage 8.5 engine functions and models remain deferred from core.__init__.py until 8.6
-        for deferred in (
+        # Stage 8.6 completes top-level core.__init__.py exports for Stage 8.5 Monte Carlo
+        for exported in (
             "calculate_monte_carlo_price",
             "calculate_monte_carlo_var_es",
             "MonteCarloConfig",
             "MonteCarloRiskResult",
             "MonteCarloValuationResult",
         ):
-            assert deferred not in core.__all__
-            assert not hasattr(core, deferred)
+            assert exported in core.__all__
+            assert hasattr(core, exported)
 
     def test_core_risk_has_no_float_random_random_or_prohibited_imports(self) -> None:
         root = Path(__file__).resolve().parents[2]

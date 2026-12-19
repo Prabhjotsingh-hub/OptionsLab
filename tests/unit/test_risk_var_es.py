@@ -164,14 +164,10 @@ class TestStage84ExportsAndBoundary:
         assert hasattr(enums_mod, "MultiPeriodReturnMode")
         assert hasattr(enums_mod.RiskEstimationFlag, "PARABOLA_EXTRAPOLATION_WARNING")
 
-        # Top-level core.__init__.py exports remain deferred to Stage 8.6
-        for fn_name in (
-            "compute_empirical_var_es",
-            "calculate_historical_var_es",
-            "calculate_parametric_delta_normal_var_es",
-            "calculate_parametric_delta_gamma_var_es",
-        ):
-            assert fn_name not in core.__all__
+        # Stage 8.6 completes top-level core.__init__.py exports for Stage 8.4 VaR/ES
+        for symbol_name in expected_funcs | expected_models | {"MultiPeriodReturnMode"}:
+            assert symbol_name in core.__all__
+            assert hasattr(core, symbol_name)
 
 
 class TestEmpiricalVarEs:

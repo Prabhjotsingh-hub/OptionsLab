@@ -6,7 +6,8 @@ import threading
 import time
 import weakref
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any, Protocol, TypeVar, runtime_checkable
@@ -14,8 +15,20 @@ from typing import Any, Protocol, TypeVar, runtime_checkable
 from core import (
     BsmGreeksResult,
     BsmPricingResult,
+    HistoricalPriceSeriesInput,
+    HistoricalVarConfig,
     HistoricalVolatilityResult,
     ImpliedVolatilityConfig,
+    ImpliedVolatilityResult,
+    LegMarketContext,
+    OptionPosition,
+    ScenarioEvaluationResult,
+    ScenarioGridResult,
+    ScenarioGridSpec,
+    ScenarioShockSpec,
+    Strategy,
+    StrategyGreeksSummary,
+    VarEsResult,
     VolatilitySkewResult,
     VolatilitySmile,
     VolatilitySurface,
@@ -23,17 +36,29 @@ from core import (
     build_volatility_surface,
     calculate_bsm_contract_greeks,
     calculate_bsm_contract_price,
+    calculate_historical_var_es,
     calculate_historical_volatility_from_observations,
+    calculate_implied_volatility,
+    calculate_strategy_greeks,
     calculate_volatility_skew,
+    evaluate_strategy_scenario,
+    evaluate_strategy_scenario_grid,
+    validate_european_contract,
 )
 from core.enums import BarInterval, DataQualityStatus, OptionType, QuotePriceSource
 from core.exceptions import (
+    CurrencyMismatchError,
     DomainValidationError,
+    MissingRiskMarketDataError,
     ProviderDataNormalizationError,
     ProviderTimeoutError,
     QuoteConsistencyError,
+    RiskConsistencyError,
+    RiskValidationError,
+    UnsupportedContractError,
 )
 from core.models.asset import UnderlyingAsset
+from core.models.market import MarketQuote
 from core.models.market_data import (
     HistoricalOHLCVSeries,
     OptionChainEntry,
@@ -42,6 +67,7 @@ from core.models.market_data import (
     UnderlyingQuote,
 )
 from core.validators import (
+    coerce_strict_decimal,
     normalize_trading_symbol,
     validate_positive_decimal,
     validate_strict_date,
@@ -277,31 +303,38 @@ def _default_utc_now() -> datetime:
     return datetime.now(UTC)
 
 
-def _validate_underlying_quote_for_analytics(
-    quote: UnderlyingQuote,
+def _validate_strict_bool_arg(value: object, field_name: str) -> bool:
+    if not isinstance(value, bool):
+        raise DomainValidationError(f"{field_name} must be a bool, not {type(value).__name__}.")
+    return value
+
+
+def _validate_market_quote_for_analytics(
+    quote: MarketQuote,
     *,
+    role_label: str,
     valuation_timestamp: datetime,
     allow_stale_quotes: bool,
     max_quote_age_seconds: Decimal | int | str | None,
-) -> Decimal:
-    """Validate underlying quote quality/staleness and extract observed positive spot price."""
-    q = quote.quote
-    if q.quality_status in (
+) -> None:
+    """Validate quote quality and age against valuation_timestamp before analytics."""
+    _validate_strict_bool_arg(allow_stale_quotes, "allow_stale_quotes")
+    if quote.quality_status in (
         DataQualityStatus.INDICATIVE,
         DataQualityStatus.PARTIAL,
         DataQualityStatus.SUSPECT,
     ):
         raise QuoteConsistencyError(
-            f"Underlying quote quality_status '{q.quality_status.value}' is disallowed "
-            "for analytics spot resolution."
+            f"{role_label} quote quality_status '{quote.quality_status.value}' is disallowed "
+            "for analytics."
         )
-    if q.quality_status == DataQualityStatus.STALE and not allow_stale_quotes:
+    if quote.quality_status == DataQualityStatus.STALE and not allow_stale_quotes:
         raise QuoteConsistencyError(
-            "STALE underlying quote is disallowed when allow_stale_quotes=False."
+            f"STALE {role_label} quote is disallowed when allow_stale_quotes=False."
         )
-    if q.quote_timestamp > valuation_timestamp:
+    if quote.quote_timestamp > valuation_timestamp:
         raise QuoteConsistencyError(
-            f"Underlying quote timestamp ({q.quote_timestamp.isoformat()}) cannot be after "
+            f"{role_label} quote timestamp ({quote.quote_timestamp.isoformat()}) cannot be after "
             f"valuation_timestamp ({valuation_timestamp.isoformat()})."
         )
     if max_quote_age_seconds is not None:
@@ -311,7 +344,25 @@ def _validate_underlying_quote_for_analytics(
             allow_indicative_quotes=False,
             reject_future_quotes=True,
         )
-        policy.validate_quote(q, reference_timestamp=valuation_timestamp)
+        policy.validate_quote(quote, reference_timestamp=valuation_timestamp)
+
+
+def _validate_underlying_quote_for_analytics(
+    quote: UnderlyingQuote,
+    *,
+    valuation_timestamp: datetime,
+    allow_stale_quotes: bool,
+    max_quote_age_seconds: Decimal | int | str | None,
+) -> Decimal:
+    """Validate underlying quote quality/staleness and extract observed positive spot price."""
+    q = quote.quote
+    _validate_market_quote_for_analytics(
+        q,
+        role_label="Underlying",
+        valuation_timestamp=valuation_timestamp,
+        allow_stale_quotes=allow_stale_quotes,
+        max_quote_age_seconds=max_quote_age_seconds,
+    )
 
     spot = q.mid_price if q.mid_price is not None else q.last_price
     if spot is None or spot <= Decimal("0"):
@@ -320,6 +371,45 @@ def _validate_underlying_quote_for_analytics(
             "(both mid_price and positive last_price are unavailable)."
         )
     return spot
+
+
+def _extract_quote_price_for_source(
+    quote: MarketQuote,
+    price_source: QuotePriceSource,
+    *,
+    leg_index: int,
+) -> Decimal:
+    """Resolve an explicit positive/non-negative option price from `MarketQuote` without IV."""
+    if price_source == QuotePriceSource.MID:
+        extracted = quote.mid_price
+    elif price_source == QuotePriceSource.BID:
+        extracted = quote.bid
+    elif price_source == QuotePriceSource.ASK:
+        extracted = quote.ask
+    else:
+        extracted = quote.last_price
+    if extracted is None:
+        raise QuoteConsistencyError(
+            f"Leg {leg_index} MarketQuote is missing required price for "
+            f"price_source='{price_source.value}'."
+        )
+    return extracted
+
+
+@dataclass(frozen=True, slots=True)
+class ChainScenarioAnalysisResult:
+    """Immutable Phase 8 integration bundle linking an OptionChainSnapshot to Strategy risk."""
+
+    underlying_symbol: str
+    valuation_timestamp: datetime
+    spot_price: Decimal
+    price_source: QuotePriceSource
+    matched_entries: tuple[OptionChainEntry, ...]
+    implied_volatilities: tuple[ImpliedVolatilityResult, ...]
+    leg_contexts: tuple[LegMarketContext, ...]
+    strategy_greeks: StrategyGreeksSummary
+    scenario_result: ScenarioEvaluationResult | None = None
+    grid_result: ScenarioGridResult | None = None
 
 
 class MarketDataService:
@@ -866,6 +956,410 @@ class MarketDataService:
             time_to_expiration=time_to_expiration,
             risk_free_rate=risk_free_rate,
             volatility=volatility,
+        )
+
+    def evaluate_historical_var_from_ohlcv(
+        self,
+        target: OptionPosition | Strategy,
+        *,
+        spot_price: Decimal | int | str,
+        leg_contexts: (
+            LegMarketContext | Sequence[LegMarketContext] | Mapping[str, LegMarketContext]
+        ),
+        config: HistoricalVarConfig,
+        series: HistoricalOHLCVSeries | None = None,
+        symbol: str | None = None,
+        interval: BarInterval | None = None,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        use_adjusted_close: bool = False,
+        use_cache: bool = True,
+        allow_stale_contexts: bool = False,
+        allow_stale_bars: bool = False,
+        max_series_age_seconds: Decimal | int | str | None = None,
+        reference_timestamp: datetime | None = None,
+        require_equal_bar_spacing: bool = True,
+    ) -> VarEsResult:
+        """Compute Historical Simulation VaR/ES from validated OHLCV series via Phase 8 core."""
+        if isinstance(target, OptionPosition):
+            target_asset_id = target.contract.underlying_asset_id
+            target_currency = target.contract.currency
+        elif isinstance(target, Strategy):
+            target_asset_id = target.underlying_asset_id
+            target_currency = target.currency
+        else:
+            raise DomainValidationError("target must be an OptionPosition or Strategy instance.")
+        if not isinstance(config, HistoricalVarConfig):
+            raise RiskValidationError("config must be a HistoricalVarConfig instance.")
+
+        _validate_strict_bool_arg(use_adjusted_close, "use_adjusted_close")
+        _validate_strict_bool_arg(use_cache, "use_cache")
+        _validate_strict_bool_arg(allow_stale_contexts, "allow_stale_contexts")
+        _validate_strict_bool_arg(allow_stale_bars, "allow_stale_bars")
+        _validate_strict_bool_arg(require_equal_bar_spacing, "require_equal_bar_spacing")
+
+        if series is not None:
+            if not isinstance(series, HistoricalOHLCVSeries):
+                raise DomainValidationError("series must be a HistoricalOHLCVSeries instance.")
+            if start is not None or end is not None:
+                raise DomainValidationError(
+                    "Cannot specify start or end when a pre-resolved "
+                    "HistoricalOHLCVSeries is given."
+                )
+            if symbol is not None:
+                norm = normalize_trading_symbol(symbol, "symbol")
+                if norm != series.asset.symbol:
+                    raise DomainValidationError(
+                        f"Supplied symbol '{norm}' does not match series.asset.symbol "
+                        f"'{series.asset.symbol}'."
+                    )
+            if interval is not None:
+                if not isinstance(interval, BarInterval):
+                    raise DomainValidationError("interval must be a BarInterval enum member.")
+                if interval != series.interval:
+                    raise DomainValidationError(
+                        f"Supplied interval '{interval.value}' does not match series.interval "
+                        f"'{series.interval.value}'."
+                    )
+            resolved_series = series
+        else:
+            if symbol is None or interval is None or start is None or end is None:
+                raise DomainValidationError(
+                    "symbol, interval, start, and end are required when series is omitted."
+                )
+            resolved_series = self.get_historical_ohlcv(
+                symbol,
+                interval=interval,
+                start=start,
+                end=end,
+                use_cache=use_cache,
+            )
+
+        if resolved_series.asset.asset_id != target_asset_id:
+            raise DomainValidationError(
+                f"OHLCV series asset_id '{resolved_series.asset.asset_id}' does not match "
+                f"target underlying_asset_id '{target_asset_id}'."
+            )
+        if resolved_series.asset.currency != target_currency:
+            raise CurrencyMismatchError(
+                f"OHLCV series currency '{resolved_series.asset.currency}' does not match "
+                f"target currency '{target_currency}'."
+            )
+
+        bars = resolved_series.bars
+        expected_delta_us: int | None = None
+        for idx, bar in enumerate(bars):
+            if bar.quality_status in (
+                DataQualityStatus.INDICATIVE,
+                DataQualityStatus.PARTIAL,
+                DataQualityStatus.SUSPECT,
+            ):
+                raise QuoteConsistencyError(
+                    f"OHLCV bar[{idx}] quality_status '{bar.quality_status.value}' is disallowed "
+                    "for historical VaR simulation."
+                )
+            if bar.quality_status == DataQualityStatus.STALE and not allow_stale_bars:
+                raise QuoteConsistencyError(
+                    f"STALE OHLCV bar[{idx}] is disallowed when allow_stale_bars=False."
+                )
+            if require_equal_bar_spacing and idx > 0:
+                delta = bar.bar_timestamp - bars[idx - 1].bar_timestamp
+                step_us = (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+                if expected_delta_us is None:
+                    expected_delta_us = step_us
+                elif step_us != expected_delta_us:
+                    raise DomainValidationError(
+                        f"Irregular OHLCV bar spacing at index {idx}: expected exact "
+                        f"{expected_delta_us} microseconds, got {step_us} microseconds."
+                    )
+
+        if max_series_age_seconds is not None:
+            age_policy = StalenessPolicy(
+                max_quote_age_seconds=max_series_age_seconds,  # type: ignore[arg-type]
+                allow_stale_quotes=allow_stale_bars,
+                allow_indicative_quotes=False,
+                reject_future_quotes=True,
+            )
+            ref_ts = self._resolve_reference_timestamp(reference_timestamp)
+            age_policy.evaluate_age_seconds(resolved_series.retrieved_at, ref_ts)
+            latest_age = age_policy.evaluate_age_seconds(bars[-1].bar_timestamp, ref_ts)
+            if latest_age > age_policy.max_quote_age_seconds:
+                raise QuoteConsistencyError(
+                    f"Latest OHLCV bar age ({latest_age}s) exceeds max_series_age_seconds "
+                    f"({age_policy.max_quote_age_seconds}s)."
+                )
+
+        observations = resolved_series.to_price_observations(use_adjusted_close=use_adjusted_close)
+        price_series_input = HistoricalPriceSeriesInput(
+            prices=tuple(obs.price for obs in observations),
+            equally_spaced_confirmed=True,
+        )
+        return calculate_historical_var_es(
+            target,
+            spot_price=spot_price,
+            leg_contexts=leg_contexts,
+            historical_prices_or_returns=price_series_input,
+            config=config,
+            allow_stale_contexts=allow_stale_contexts,
+        )
+
+    def evaluate_strategy_scenarios_from_chain(
+        self,
+        strategy: Strategy,
+        *,
+        time_to_expirations: Mapping[date, Decimal | int | str],
+        risk_free_rates: Mapping[date, Decimal | int | str] | Decimal | int | str,
+        chain: OptionChainSnapshot | None = None,
+        symbol: str | None = None,
+        expiration_date: date | None = None,
+        use_cache: bool = True,
+        reference_timestamp: datetime | None = None,
+        price_source: QuotePriceSource | None = None,
+        iv_config: ImpliedVolatilityConfig | None = None,
+        allow_stale_quotes: bool = False,
+        max_quote_age_seconds: Decimal | int | str | None = None,
+        shock: ScenarioShockSpec | None = None,
+        grid_spec: ScenarioGridSpec | None = None,
+        include_taylor_attribution: bool = True,
+    ) -> ChainScenarioAnalysisResult:
+        """Resolve exact Strategy legs from an OptionChainSnapshot and evaluate Phase 8 risk."""
+        if not isinstance(strategy, Strategy):
+            raise DomainValidationError("strategy must be a Strategy instance.")
+        if not isinstance(time_to_expirations, Mapping) or not time_to_expirations:
+            raise MissingRiskMarketDataError(
+                "time_to_expirations must be a non-empty mapping of expiration_date to T."
+            )
+        if shock is None and grid_spec is None:
+            raise DomainValidationError(
+                "At least one of shock or grid_spec must be supplied for scenario evaluation."
+            )
+        if shock is not None and not isinstance(shock, ScenarioShockSpec):
+            raise RiskValidationError("shock must be a ScenarioShockSpec instance or None.")
+        if grid_spec is not None and not isinstance(grid_spec, ScenarioGridSpec):
+            raise RiskValidationError("grid_spec must be a ScenarioGridSpec instance or None.")
+        _validate_strict_bool_arg(use_cache, "use_cache")
+        _validate_strict_bool_arg(allow_stale_quotes, "allow_stale_quotes")
+        _validate_strict_bool_arg(include_taylor_attribution, "include_taylor_attribution")
+
+        if price_source is not None and not isinstance(price_source, QuotePriceSource):
+            raise DomainValidationError("price_source must be a QuotePriceSource enum or None.")
+        if price_source == QuotePriceSource.EXPLICIT:
+            raise QuoteConsistencyError(
+                "price_source='EXPLICIT' cannot be used with MarketQuote-backed option chains."
+            )
+        if iv_config is not None and not isinstance(iv_config, ImpliedVolatilityConfig):
+            raise DomainValidationError(
+                "iv_config must be an ImpliedVolatilityConfig instance or None."
+            )
+        eff_source = price_source or QuotePriceSource.MID
+
+        if chain is not None:
+            if not isinstance(chain, OptionChainSnapshot):
+                raise DomainValidationError("chain must be an OptionChainSnapshot instance.")
+            if expiration_date is not None:
+                raise DomainValidationError(
+                    "Cannot specify expiration_date when a pre-resolved "
+                    "OptionChainSnapshot is given."
+                )
+            if symbol is not None:
+                norm = normalize_trading_symbol(symbol, "symbol")
+                if norm != chain.underlying.symbol:
+                    raise DomainValidationError(
+                        f"Supplied symbol '{norm}' does not match chain.underlying.symbol "
+                        f"'{chain.underlying.symbol}'."
+                    )
+            resolved_chain = chain
+        else:
+            if symbol is None:
+                raise DomainValidationError("symbol is required when chain is omitted.")
+            resolved_chain = self.get_option_chain(
+                symbol,
+                expiration_date=expiration_date,
+                use_cache=use_cache,
+                reference_timestamp=reference_timestamp,
+            )
+
+        if resolved_chain.underlying.asset_id != strategy.underlying_asset_id:
+            raise RiskConsistencyError(
+                f"OptionChainSnapshot underlying_asset_id '{resolved_chain.underlying.asset_id}' "
+                f"does not match strategy underlying_asset_id '{strategy.underlying_asset_id}'."
+            )
+        if resolved_chain.underlying.currency != strategy.currency:
+            raise CurrencyMismatchError(
+                f"OptionChainSnapshot currency '{resolved_chain.underlying.currency}' does not "
+                f"match strategy currency '{strategy.currency}'."
+            )
+
+        spot = _validate_underlying_quote_for_analytics(
+            resolved_chain.underlying_quote,
+            valuation_timestamp=resolved_chain.valuation_timestamp,
+            allow_stale_quotes=allow_stale_quotes,
+            max_quote_age_seconds=max_quote_age_seconds,
+        )
+
+        # Resolve per-expiry inputs without fabricating missing expirations or rates.
+        uniform_rate: Decimal | None = None
+        if not isinstance(risk_free_rates, Mapping):
+            uniform_rate = coerce_strict_decimal(risk_free_rates, "risk_free_rates")
+
+        matched_entries: list[OptionChainEntry] = []
+        iv_results: list[ImpliedVolatilityResult] = []
+        leg_contexts: list[LegMarketContext] = []
+
+        for idx, leg in enumerate(strategy.legs):
+            contract = leg.contract
+            validate_european_contract(contract)
+
+            coord = (contract.option_type, contract.expiration_date, contract.strike_price)
+            matches = [
+                entry
+                for entry in resolved_chain.entries
+                if (
+                    entry.contract.option_type,
+                    entry.contract.expiration_date,
+                    entry.contract.strike_price,
+                )
+                == coord
+            ]
+            if not matches:
+                raise MissingRiskMarketDataError(
+                    f"No exact option chain entry found for leg {idx} coordinate "
+                    f"({contract.option_type.value}, {contract.expiration_date.isoformat()}, "
+                    f"strike={contract.strike_price})."
+                )
+            if len(matches) > 1:
+                raise RiskConsistencyError(
+                    f"Ambiguous option chain entries ({len(matches)}) for leg {idx} coordinate "
+                    f"{coord}."
+                )
+            entry = matches[0]
+            if entry.contract.underlying_asset_id != contract.underlying_asset_id:
+                raise RiskConsistencyError(
+                    f"Matched chain entry for leg {idx} has underlying_asset_id "
+                    f"'{entry.contract.underlying_asset_id}' != '{contract.underlying_asset_id}'."
+                )
+            if entry.contract.currency != contract.currency:
+                raise CurrencyMismatchError(
+                    f"Matched chain entry for leg {idx} currency '{entry.contract.currency}' "
+                    f"!= '{contract.currency}'."
+                )
+            if entry.contract.exercise_style != contract.exercise_style:
+                raise UnsupportedContractError(
+                    f"Matched chain entry for leg {idx} has exercise_style "
+                    f"'{entry.contract.exercise_style.value}' != '{contract.exercise_style.value}'."
+                )
+            if entry.contract.settlement_type != contract.settlement_type:
+                entry_st = (
+                    entry.contract.settlement_type.value
+                    if entry.contract.settlement_type is not None
+                    else None
+                )
+                leg_st = (
+                    contract.settlement_type.value if contract.settlement_type is not None else None
+                )
+                raise RiskConsistencyError(
+                    f"Matched chain entry for leg {idx} has settlement_type "
+                    f"{entry_st!r} != {leg_st!r}."
+                )
+            if entry.contract.multiplier != contract.multiplier:
+                raise RiskConsistencyError(
+                    f"Matched chain entry for leg {idx} has multiplier "
+                    f"'{entry.contract.multiplier}' != '{contract.multiplier}'."
+                )
+
+            _validate_market_quote_for_analytics(
+                entry.quote,
+                role_label=f"Option leg {idx}",
+                valuation_timestamp=resolved_chain.valuation_timestamp,
+                allow_stale_quotes=allow_stale_quotes,
+                max_quote_age_seconds=max_quote_age_seconds,
+            )
+            option_price = _extract_quote_price_for_source(entry.quote, eff_source, leg_index=idx)
+
+            exp_date = contract.expiration_date
+            if exp_date not in time_to_expirations:
+                raise MissingRiskMarketDataError(
+                    f"time_to_expirations is missing entry for leg {idx} expiration_date "
+                    f"{exp_date.isoformat()}."
+                )
+            t_exp = time_to_expirations[exp_date]
+
+            if isinstance(risk_free_rates, Mapping):
+                if exp_date not in risk_free_rates:
+                    raise MissingRiskMarketDataError(
+                        f"risk_free_rates is missing entry for leg {idx} expiration_date "
+                        f"{exp_date.isoformat()}."
+                    )
+                r_val: Decimal | int | str = risk_free_rates[exp_date]
+            else:
+                assert uniform_rate is not None
+                r_val = uniform_rate
+
+            # Always invert IV strictly via OptionsLab Phase 6 engine (never use provider_iv).
+            iv_res = calculate_implied_volatility(
+                option_type=contract.option_type,
+                market_price=option_price,
+                spot_price=spot,
+                strike_price=contract.strike_price,
+                time_to_expiration=t_exp,
+                risk_free_rate=r_val,
+                config=iv_config,
+            )
+
+            matched_entries.append(entry)
+            iv_results.append(iv_res)
+            leg_contexts.append(
+                LegMarketContext(
+                    contract_id=contract.contract_id,
+                    time_to_expiration=iv_res.time_to_expiration,
+                    risk_free_rate=iv_res.risk_free_rate,
+                    volatility=iv_res.implied_volatility,
+                    data_quality=entry.quote.quality_status,
+                    source=f"{entry.quote.source}:{eff_source.value}",
+                )
+            )
+
+        contexts_tuple = tuple(leg_contexts)
+        strategy_greeks = calculate_strategy_greeks(
+            strategy,
+            spot_price=spot,
+            leg_contexts=contexts_tuple,
+            allow_stale_contexts=allow_stale_quotes,
+        )
+
+        scenario_res: ScenarioEvaluationResult | None = None
+        if shock is not None:
+            scenario_res = evaluate_strategy_scenario(
+                strategy,
+                spot_price=spot,
+                leg_contexts=contexts_tuple,
+                shock=shock,
+                allow_stale_contexts=allow_stale_quotes,
+                include_taylor_attribution=include_taylor_attribution,
+            )
+
+        grid_res: ScenarioGridResult | None = None
+        if grid_spec is not None:
+            grid_res = evaluate_strategy_scenario_grid(
+                strategy,
+                spot_price=spot,
+                leg_contexts=contexts_tuple,
+                grid_spec=grid_spec,
+                allow_stale_contexts=allow_stale_quotes,
+                include_taylor_attribution=include_taylor_attribution,
+            )
+
+        return ChainScenarioAnalysisResult(
+            underlying_symbol=resolved_chain.underlying.symbol,
+            valuation_timestamp=resolved_chain.valuation_timestamp,
+            spot_price=spot,
+            price_source=eff_source,
+            matched_entries=tuple(matched_entries),
+            implied_volatilities=tuple(iv_results),
+            leg_contexts=contexts_tuple,
+            strategy_greeks=strategy_greeks,
+            scenario_result=scenario_res,
+            grid_result=grid_res,
         )
 
 

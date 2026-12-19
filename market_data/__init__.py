@@ -51,7 +51,11 @@ from market_data.routing import (
     FailoverMarketDataProvider,
     FailoverPolicy,
 )
-from market_data.service import MarketDataService, TimeoutAwareMarketDataProvider
+from market_data.service import (
+    ChainScenarioAnalysisResult,
+    MarketDataService,
+    TimeoutAwareMarketDataProvider,
+)
 from market_data.streaming import (
     BackpressurePolicy,
     StreamAdapterFrameResult,
@@ -79,6 +83,7 @@ __all__ = [
     "AngelOneWebSocketStreamAdapter",
     "BackpressurePolicy",
     "CanonicalInstrumentRecord",
+    "ChainScenarioAnalysisResult",
     "ClosableMarketDataProvider",
     "FailoverEvent",
     "FailoverMarketDataProvider",
