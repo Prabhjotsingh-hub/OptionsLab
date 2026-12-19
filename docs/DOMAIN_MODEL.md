@@ -345,3 +345,18 @@ Stage 7.1 establishes pure, provider-independent Pydantic v2 market-data contrac
 - **Stage 8.6 Integration & Top-Level Export Closure (`core/__init__.py`, `market_data/service.py`)**:
   - All Phase 8 enums (`MultiPeriodReturnMode` alongside Stages 8.2–8.3 enums), models, resource-limit constants, and calculation functions are re-exported directly from top-level `core`.
   - `market_data.ChainScenarioAnalysisResult` provides an immutable integration report pairing observed spot/quote resolution, matched `OptionChainEntry` records (keeping `provider_*` metadata distinct), Phase 6 `ImpliedVolatilityResult` objects, resolved `LegMarketContext` inputs, `StrategyGreeksSummary`, and Stage 8.3 `ScenarioEvaluationResult` / `ScenarioGridResult` outputs.
+
+---
+
+## 11. Phase 9.2 Portfolio Domain Models (`core/models/portfolio.py`)
+
+Stage 9.2 establishes the pure-`Decimal`, deeply immutable portfolio domain contracts (`ConfigDict(frozen=True, extra="forbid")`, `MappingProxyType` metadata, `Decimal` significand bounded at `MAX_PORTFOLIO_SIGNIFICAND_DIGITS = 1_000`) while preserving `OptionPosition` and `Strategy` unmodified. Portfolio calculation engines (covariance factorization, valuation, VaR/ES, attribution, and stress engines) remain deferred to Stages 9.3–9.6.
+
+- **Ownership, Bijection & Lifecycle Wrappers**:
+  - `PortfolioPosition`: Wraps an existing `OptionPosition` with `portfolio_position_id`, `portfolio_id`, optional `parent_strategy_id`, `PortfolioPositionStatus` (`OPEN`, `CLOSING`, `EXPIRED`, `EXERCISED`, `ASSIGNED`, `CLOSED`), `opened_at`, and optional `closed_at` (`closed_at` disallowed on active holdings; required `>= opened_at` on inactive holdings).
+  - `PortfolioStrategy`: Wraps an existing single-underlying `Strategy` and enforces strict 1-to-1 ordered bijection against `member_positions` (`contract`, `direction`, `quantity`, `entry_premium`, `transaction_cost`, `portfolio_id`, `parent_strategy_id`), forbidding partial-unwind drift inside `OPEN` strategies without an updated immutable revision.
+  - `Portfolio`: Root aggregate combining `UnderlyingAsset` registry, `standalone_positions` (`parent_strategy_id is None`), `strategies`, and `cash_balances` under strict disjointness (`portfolio_position_id`, `OptionPosition.position_id`, `portfolio_strategy_id`, and `Strategy.strategy_id` globally non-overlapping), `contract.currency == asset.currency` (disallowing quanto contracts), cash double-count isolation (`account_bucket` collision forbidden), and resource limits (`MAX_PORTFOLIO_ASSETS = 50`, `MAX_PORTFOLIO_STRATEGIES = 250`, `MAX_PORTFOLIO_POSITIONS = 1_000`, `MAX_PORTFOLIO_CURRENCIES = 20`).
+- **Cash, FX & Downstream Structural Output Contracts**:
+  - `PortfolioCashBalance`: Explicit signed `Decimal` cash or margin debit balance per `(currency, account_bucket)` without modifying forward MTM option cash flows.
+  - `FxRateQuote`: Positive strict-`Decimal` spot FX quote (`<base_currency>/<quote_currency>`) requiring `rate == 1` on self-pairs and enforcing `quote_currency == portfolio.base_currency` inside `PortfolioValuation` (never defaulting missing FX rates to `1`).
+  - `PortfolioAssetExposure`, `PortfolioCurrencyExposure`, `PortfolioValuation`, `PortfolioRiskContribution`, `PortfolioRiskSummary`, `PortfolioScenarioResult`, & `PortfolioRiskReport`: Immutable structural contracts enforcing currency-level and asset-level equity/P&L sum parity, zero FX sensitivity on base currency, coherent `ES >= VaR` bounds (`MAX_PORTFOLIO_RISK_CONTRIBUTION_ITEMS = 2_000`), exact `local + FX + cross == portfolio_mtm_pnl_base` scenario decomposition, `has_statistical_probability=False` on deterministic/hypothetical stress results, and mandatory model limitation records.

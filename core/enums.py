@@ -259,6 +259,13 @@ class RiskEstimationFlag(StrEnum):
     HETEROGENEOUS_VOLATILITY_SHOCK = "HETEROGENEOUS_VOLATILITY_SHOCK"
     TAYLOR_CROSS_TERMS_OMITTED = "TAYLOR_CROSS_TERMS_OMITTED"
     PARABOLA_EXTRAPOLATION_WARNING = "PARABOLA_EXTRAPOLATION_WARNING"
+    CROSS_TIMEZONE_ALIGNMENT = "CROSS_TIMEZONE_ALIGNMENT"
+    SINGULAR_COVARIANCE_MATRIX = "SINGULAR_COVARIANCE_MATRIX"
+    HIGH_CONDITION_NUMBER_COVARIANCE = "HIGH_CONDITION_NUMBER_COVARIANCE"
+    PSD_PROJECTION_APPLIED = "PSD_PROJECTION_APPLIED"
+    FX_CROSS_TERM_OMITTED = "FX_CROSS_TERM_OMITTED"
+    NON_LINEAR_GAMMA_OMITTED = "NON_LINEAR_GAMMA_OMITTED"
+    NON_EXACT_EMPIRICAL_VAR_ALLOCATION = "NON_EXACT_EMPIRICAL_VAR_ALLOCATION"
 
 
 class MultiPeriodReturnMode(StrEnum):
@@ -280,3 +287,41 @@ class RateShockUnit(StrEnum):
 
     DECIMAL = "DECIMAL"
     BASIS_POINTS = "BASIS_POINTS"
+
+
+class PortfolioPositionStatus(StrEnum):
+    """Lifecycle status of an option holding tracked within a multi-asset portfolio."""
+
+    OPEN = "OPEN"
+    CLOSING = "CLOSING"
+    EXPIRED = "EXPIRED"
+    EXERCISED = "EXERCISED"
+    ASSIGNED = "ASSIGNED"
+    CLOSED = "CLOSED"
+
+
+class PortfolioComponentKind(StrEnum):
+    """Granularity level for portfolio exposure and risk attribution entries."""
+
+    POSITION = "POSITION"
+    STRATEGY = "STRATEGY"
+    ASSET = "ASSET"
+    CURRENCY = "CURRENCY"
+    RISK_FACTOR = "RISK_FACTOR"
+
+
+class PortfolioScenarioKind(StrEnum):
+    """Classification distinguishing probabilistic estimates from deterministic stress runs."""
+
+    DETERMINISTIC_SHOCK = "DETERMINISTIC_SHOCK"
+    HYPOTHETICAL_STRESS = "HYPOTHETICAL_STRESS"
+    HISTORICAL_CRISIS_REPLAY = "HISTORICAL_CRISIS_REPLAY"
+
+
+class RiskFactorType(StrEnum):
+    """Canonical multi-asset risk-factor classification for portfolio factor covariance."""
+
+    SPOT_LOG_RETURN = "SPOT_LOG_RETURN"
+    IMPLIED_VOL_CHANGE = "IMPLIED_VOL_CHANGE"
+    INTEREST_RATE_CHANGE = "INTEREST_RATE_CHANGE"
+    FX_LOG_RETURN = "FX_LOG_RETURN"

@@ -74,6 +74,22 @@ class RiskCalculationError(RiskError):
     """Raised when risk calculations encounter numerical overflow, underflow, or domain errors."""
 
 
+class PortfolioValidationError(RiskValidationError):
+    """Raised when portfolio inputs, FX quotes, cash entries, or lifecycle fields are invalid."""
+
+
+class PortfolioOwnershipError(RiskConsistencyError):
+    """Raised on duplicate ownership, double-counted legs, or strategy bijection violations."""
+
+
+class PortfolioConsistencyError(RiskConsistencyError):
+    """Raised when cross-field portfolio valuation, scenario, or asset invariants fail."""
+
+
+class PortfolioResourceLimitError(RiskResourceLimitError):
+    """Raised when portfolio entities exceed configured computational safety limits."""
+
+
 class ConfigurationError(OptionsLabError):
     """Raised when application settings or environment configuration are invalid."""
 
