@@ -387,3 +387,17 @@ Stage 9.4 adds pure-`Decimal` portfolio market snapshots, position/strategy valu
 - **Deterministic Multi-Factor Scenario Contracts**:
   - `AssetScenarioShock`, `CurrencyRateScenarioShock`, `FxScenarioShock`, & `PortfolioScenarioSpec`: Bound asset spot/IV shifts, per-currency rate shifts, non-base FX shifts, and `liquidity_slippage_penalty_base`, enforcing `has_statistical_probability = False` and separating `PortfolioValuationMethod.FULL_REVALUATION` from `APPROXIMATE_TAYLOR`.
   - `PortfolioScenarioPositionOutcome`, `PortfolioScenarioStrategyOutcome`, `PortfolioScenarioAssetOutcome`, `PortfolioScenarioCurrencyOutcome`, & `PortfolioScenarioEvaluation`: Enforce hierarchical aggregation parity against `PortfolioScenarioResult` including exact `local + FX + cross == total_pnl_base` across option and cash holdings.
+
+---
+
+## 14. Phase 9.5 Portfolio VaR, Expected Shortfall & Attribution Models (`core/models/portfolio_risk.py`)
+
+Stage 9.5 defines the validated pure-`Decimal` configuration, sensitivity, reconciliation, and result models backing portfolio risk estimation (`MAX_PORTFOLIO_MC_PATHS = 10_000`, `MAX_PORTFOLIO_MC_OP_BUDGET = 2_000_000`, `MAX_PORTFOLIO_MC_REVAL_OPS = 200_000`, `MAX_PORTFOLIO_MC_TIME_STEPS = 1_000`, `MAX_PORTFOLIO_HISTORICAL_REVAL_OPS = 500_000`, `MAX_PORTFOLIO_ATTRIBUTION_COMPONENTS = 500`):
+
+- **Attribution & Risk Method Configs**:
+  - `PortfolioAttributionConfig`: Selects component granularities (`ASSET`, `STRATEGY`, `POSITION`, `CURRENCY`, `RISK_FACTOR`), standalone VaR/ES, component VaR/ES, leave-one-out incremental VaR/ES, and Euler marginal risk without duplicate kinds or orphaned marginal flags.
+  - `PortfolioHistoricalVarConfig`: Configures historical horizon/bars, `NON_OVERLAPPING` vs `ROLLING_OVERLAPPING` sampling, `EMPIRICAL_LOWER` vs `LINEAR_TYPE_7` estimators, cash FX inclusion toggle, and rejects unsupported `RISK_FACTOR` attribution.
+  - `PortfolioParametricVarConfig`: Configures confidence level, interior `RiskHorizon`, explicit `covariance_is_annualized` / `bars_per_year` scaling discipline, cash FX toggle, and attribution.
+  - `PortfolioFactorDriftOverride` & `PortfolioMonteCarloConfig`: Enforce `ProbabilityMeasure.PHYSICAL` (rejecting `RISK_NEUTRAL`), explicit integer `seed`, `num_paths >= 100` (even for `antithetic=True`), explicit annualization scaling, and uniqueness across factor drift overrides.
+- **Diagnostics & Canonical Run Output**:
+  - `PortfolioFactorSensitivity`, `PartitionAllocationResidual`, & `PortfolioRiskRunResult`: Pair the canonical Phase 9.2 `PortfolioRiskSummary` with exact theoretical baseline value, annualized/calendar horizon consistency, sample/MC diagnostics (`mc_standard_error_base`, `mc_event_times_years`, `mc_factor_rank`), per-factor sensitivity derivatives, and per-partition Euler allocation residuals.

@@ -37,6 +37,12 @@ from decimal import (
     localcontext,
 )
 
+from core._portfolio_attribution import attribute_portfolio_scenario_losses
+from core._portfolio_var_engines import (
+    run_portfolio_historical_var_es,
+    run_portfolio_monte_carlo_var_es,
+    run_portfolio_parametric_delta_normal_var_es,
+)
 from core.enums import (
     DataQualityStatus,
     OptionMarkBasis,
@@ -62,7 +68,11 @@ from core.exceptions import (
     RiskValidationError,
 )
 from core.greeks import calculate_position_greeks
-from core.models.covariance import RiskFactorKey
+from core.models.covariance import (
+    AlignedFactorReturns,
+    CovarianceMatrixSpec,
+    RiskFactorKey,
+)
 from core.models.greeks import _invariant_precision
 from core.models.market import MarketQuote
 from core.models.portfolio import (
@@ -77,6 +87,12 @@ from core.models.portfolio import (
     PortfolioPosition,
     PortfolioScenarioResult,
     PortfolioValuation,
+)
+from core.models.portfolio_risk import (
+    PortfolioHistoricalVarConfig,
+    PortfolioMonteCarloConfig,
+    PortfolioParametricVarConfig,
+    PortfolioRiskRunResult,
 )
 from core.models.portfolio_valuation import (
     CANONICAL_OMITTED_CROSS_TERMS,
@@ -111,7 +127,11 @@ from core.risk import _exp_working
 from core.validators import CALCULATION_DECIMAL_PRECISION, coerce_strict_decimal
 
 __all__ = [
+    "attribute_portfolio_scenario_losses",
     "build_portfolio_scenario_from_factor_shocks",
+    "calculate_portfolio_historical_var_es",
+    "calculate_portfolio_monte_carlo_var_es",
+    "calculate_portfolio_parametric_delta_normal_var_es",
     "evaluate_portfolio_scenario",
     "evaluate_portfolio_scenario_batch",
     "value_portfolio",
@@ -1841,3 +1861,111 @@ def build_portfolio_scenario_from_factor_shocks(
         fx_shocks=fx_shock_objs,
         liquidity_slippage_penalty_base=slippage_dec,
     )
+
+
+def calculate_portfolio_historical_var_es(
+    portfolio: Portfolio,
+    *,
+    market_snapshot: PortfolioMarketSnapshot,
+    aligned_returns: AlignedFactorReturns,
+    config: PortfolioHistoricalVarConfig,
+) -> PortfolioRiskRunResult:
+    """Calculate multi-asset, multi-currency Historical Simulation Portfolio VaR & ES.
+
+    Evaluates exact forward MTM losses `L = V_0 - V_h` across aligned historical factor
+    returns, translating local BSM / expiry-settlement values to `portfolio.base_currency`
+    under scenario FX shocks and computing exact tie-averaged Euler Component ES,
+    Component VaR, Incremental VaR/ES, and diversification analytics.
+    """
+    if not isinstance(portfolio, Portfolio):
+        raise PortfolioValidationError("portfolio must be a Portfolio instance.")
+    if not isinstance(market_snapshot, PortfolioMarketSnapshot):
+        raise PortfolioValidationError(
+            "market_snapshot must be a PortfolioMarketSnapshot instance."
+        )
+    if not isinstance(aligned_returns, AlignedFactorReturns):
+        raise RiskValidationError("aligned_returns must be an AlignedFactorReturns instance.")
+    if not isinstance(config, PortfolioHistoricalVarConfig):
+        raise RiskValidationError("config must be a PortfolioHistoricalVarConfig instance.")
+
+    with _isolated_work_ctx(operation="Portfolio Historical VaR/ES calculation"):
+        base_val_res = value_portfolio(portfolio, market_snapshot)
+        return run_portfolio_historical_var_es(
+            portfolio=portfolio,
+            snapshot=market_snapshot,
+            base_val_res=base_val_res,
+            aligned_returns=aligned_returns,
+            config=config,
+        )
+
+
+def calculate_portfolio_parametric_delta_normal_var_es(
+    portfolio: Portfolio,
+    *,
+    market_snapshot: PortfolioMarketSnapshot,
+    covariance_spec: CovarianceMatrixSpec,
+    config: PortfolioParametricVarConfig,
+) -> PortfolioRiskRunResult:
+    """Calculate multi-factor Parametric Delta-Normal Portfolio VaR, ES, and Euler attribution.
+
+    Constructs canonical factor sensitivities `g` in `portfolio.base_currency` (equity spot
+    dollar-delta, foreign-currency FX delta, plus optional Vega/Rho exposures when included in
+    `covariance_spec`), validates PSD covariance structure, and computes exact analytical
+    Euler Component VaR/ES, marginal derivatives, standalone risk, and leave-one-out
+    Incremental VaR/ES.
+    """
+    if not isinstance(portfolio, Portfolio):
+        raise PortfolioValidationError("portfolio must be a Portfolio instance.")
+    if not isinstance(market_snapshot, PortfolioMarketSnapshot):
+        raise PortfolioValidationError(
+            "market_snapshot must be a PortfolioMarketSnapshot instance."
+        )
+    if not isinstance(covariance_spec, CovarianceMatrixSpec):
+        raise RiskValidationError("covariance_spec must be a CovarianceMatrixSpec instance.")
+    if not isinstance(config, PortfolioParametricVarConfig):
+        raise RiskValidationError("config must be a PortfolioParametricVarConfig instance.")
+
+    with _isolated_work_ctx(operation="Portfolio Parametric Delta-Normal VaR/ES calculation"):
+        base_val_res = value_portfolio(portfolio, market_snapshot)
+        return run_portfolio_parametric_delta_normal_var_es(
+            portfolio=portfolio,
+            snapshot=market_snapshot,
+            base_val_res=base_val_res,
+            covariance_spec=covariance_spec,
+            config=config,
+        )
+
+
+def calculate_portfolio_monte_carlo_var_es(
+    portfolio: Portfolio,
+    *,
+    market_snapshot: PortfolioMarketSnapshot,
+    covariance_spec: CovarianceMatrixSpec,
+    config: PortfolioMonteCarloConfig,
+) -> PortfolioRiskRunResult:
+    """Calculate correlated Multi-Factor GBM Portfolio Monte Carlo VaR, ES, and attribution.
+
+    Uses Phase 9.3 Complete-Pivoted Cholesky (`B B^T == Sigma`), Phase 8.5 deterministic
+    dyadic uniforms and antithetic variates, and chronological portfolio-wide expiry event
+    stepping with local cash compounding prior to terminal FX translation.
+    """
+    if not isinstance(portfolio, Portfolio):
+        raise PortfolioValidationError("portfolio must be a Portfolio instance.")
+    if not isinstance(market_snapshot, PortfolioMarketSnapshot):
+        raise PortfolioValidationError(
+            "market_snapshot must be a PortfolioMarketSnapshot instance."
+        )
+    if not isinstance(covariance_spec, CovarianceMatrixSpec):
+        raise RiskValidationError("covariance_spec must be a CovarianceMatrixSpec instance.")
+    if not isinstance(config, PortfolioMonteCarloConfig):
+        raise RiskValidationError("config must be a PortfolioMonteCarloConfig instance.")
+
+    with _isolated_work_ctx(operation="Portfolio Monte Carlo VaR/ES calculation"):
+        base_val_res = value_portfolio(portfolio, market_snapshot)
+        return run_portfolio_monte_carlo_var_es(
+            portfolio=portfolio,
+            snapshot=market_snapshot,
+            base_val_res=base_val_res,
+            covariance_spec=covariance_spec,
+            config=config,
+        )

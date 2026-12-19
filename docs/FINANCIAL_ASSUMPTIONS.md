@@ -319,4 +319,16 @@ The following capabilities remain deferred to subsequent authorized phases:
     $$\Delta V_{\text{base}} = \sum_{c}\left[FX_{c,0}\Delta V_c + (FX_{c,s} - FX_{c,0})V_{c,0} + (FX_{c,s} - FX_{c,0})\Delta V_c\right]$$
 - **Full Revaluation vs. Approximate Taylor & Deferrals**:
   - `FULL_REVALUATION` reprices all contracts via Phase 4 BSM or Phase 2 expiry payoff at `horizon_calendar_days / 365 == T_0`; `APPROXIMATE_TAYLOR` applies second-order local Taylor deltas plus FX translation, emits `TAYLOR_CROSS_TERMS_OMITTED`, and discloses `CANONICAL_OMITTED_CROSS_TERMS` + `approximation_note`.
-  - Portfolio Historical/Parametric/MC VaR & ES, component/incremental attribution, stress suites, persistence, UI, and execution remain deferred to Stages 9.5–9.7.
+  - Stress test suites, crisis replay, `MarketDataService` portfolio pipelines, persistence, UI, and execution remain deferred to Stage 9.6+.
+
+---
+
+## 12. Phase 9.5 Portfolio VaR, Expected Shortfall & Risk Attribution (`core/portfolio_risk.py`)
+
+- **Three Pure-`Decimal` Portfolio Risk Engines**:
+  - **Portfolio Historical Simulation (`calculate_portfolio_historical_var_es`)**: Uses aligned multi-asset/FX factor series (`AlignedFactorReturns`, zero lookahead against `valuation_timestamp`), aggregates `bar_horizon_steps` blocks (`NON_OVERLAPPING` or flagged `ROLLING_OVERLAPPING`), revalues options via Phase 4 BSM or Phase 2 expiry payoff at $h_{\text{cal}} == T_i$ in local currency before FX translation plus optional cash FX, rejects $h_{\text{cal}} > \min_i T_i$, and emits `INSUFFICIENT_TAIL_OBSERVATIONS` when $(1 - \alpha) N < 5$.
+  - **Portfolio Parametric Delta-Normal (`calculate_portfolio_parametric_delta_normal_var_es`)**: Builds base-currency factor sensitivity vector $g \in \mathbb{R}^K$ (spot dollar-deltas, FX deltas, cash FX deltas, and optional Vega/Rho), validates global PSD structure via Phase 9.3 `compute_pivoted_cholesky`, scales variance by explicit annualized or per-bar $h_{\text{eff}}$ (`prec >= 80`), enforces interior horizon $h < \min_i T_i$, and emits `NON_LINEAR_GAMMA_OMITTED` and multi-currency `FX_CROSS_TERM_OMITTED`.
+  - **Multi-Factor Portfolio Monte Carlo (`calculate_portfolio_monte_carlo_var_es`)**: Advances correlated GBM equity spot and FX factors across all portfolio option expirations $0 < t_1 < \dots < t_M = h_{\text{cal}}$ using `compute_pivoted_cholesky` (`B B^T = Sigma`), `rng.getrandbits(64)` dyadic uniforms, antithetic pairs, local expiry settlement compounded at local risk-free rates to $h_{\text{cal}}$, and terminal FX translation, subject to strict pre-execution path, op-budget, and revaluation caps.
+- **Exact Euler Attribution, Ties & Leave-One-Out Incremental Risk**:
+  - Component ES under Historical/MC uses tie-group-averaged discrete Euler weights (`EMPIRICAL_LOWER` and linear-knot `LINEAR_TYPE_7`) ensuring permutation invariance and exact $\sum_i \text{CES}_i = \text{ES}_\alpha$ on exhaustive partitions without forced scaling; Parametric Delta-Normal computes analytical $\text{Cov}(L_i, L_p)/\sigma_p$ Euler VaR/ES.
+  - Incremental VaR/ES (`Risk(P) - Risk(P \ {i})`) uses exact leave-one-out portfolio revaluation on identical scenario/path losses; genuine hedge assets may carry negative Component ES and negative Incremental risk while reporting positive Standalone risk. Herfindahl concentration (`hhi_risk_concentration`) uses absolute component ES magnitude shares bounded cleanly in $[0, 1]$.
