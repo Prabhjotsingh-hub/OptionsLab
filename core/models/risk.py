@@ -64,6 +64,11 @@ from core.validators import (
 MAX_RISK_DECIMAL_SIGNIFICAND_DIGITS: int = MAX_GREEKS_DECIMAL_SIGNIFICAND_DIGITS
 MAX_STRATEGY_RISK_LEGS: int = 1_000
 MAX_MONTE_CARLO_SAMPLE_SIZE: int = 50_000
+MAX_MC_EXPIRY_PATHS: int = MAX_MONTE_CARLO_SAMPLE_SIZE
+MAX_MC_HORIZON_PATHS: int = 20_000
+MAX_MC_TIME_STEPS: int = 1_000
+MAX_MC_COMPUTE_OPS: int = 2_000_000
+MAX_MC_CONFIDENCE_LEVELS: int = 50
 MAX_HISTORICAL_LOSS_OBSERVATIONS: int = 25_000
 
 _TRADING_DAYS_PER_YEAR = Decimal("252")
@@ -1202,8 +1207,512 @@ class VarEsResult(BaseModel):
         return self
 
 
+class MonteCarloConfig(BaseModel):
+    """Validated configuration for pure-Decimal GBM Monte Carlo pricing and risk."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    num_paths: int
+    seed: int
+    probability_measure: ProbabilityMeasure
+    antithetic: bool = True
+    annualized_drift: Decimal | None = None
+    underlying_volatility: Decimal | None = None
+    horizon: RiskHorizon | None = None
+    quantile_method: EmpiricalQuantileMethod = EmpiricalQuantileMethod.EMPIRICAL_LOWER
+    max_time_steps: int = 252
+    calculated_at: datetime | None = None
+
+    @field_validator("num_paths", mode="before")
+    @classmethod
+    def _validate_num_paths(cls, value: object) -> int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise RiskValidationError("num_paths must be an integer (bool is disallowed).")
+        if value < 100:
+            raise RiskValidationError(
+                f"Monte Carlo simulation requires num_paths >= 100; received {value}."
+            )
+        if value > MAX_MC_EXPIRY_PATHS:
+            raise RiskResourceLimitError(
+                f"num_paths ({value}) exceeds maximum ({MAX_MC_EXPIRY_PATHS})."
+            )
+        return value
+
+    @field_validator("seed", mode="before")
+    @classmethod
+    def _validate_seed(cls, value: object) -> int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise RiskValidationError("seed must be an explicit integer (bool is disallowed).")
+        return value
+
+    @field_validator("antithetic", mode="before")
+    @classmethod
+    def _validate_antithetic(cls, value: object) -> bool:
+        return _validate_strict_bool(value, "antithetic")
+
+    @field_validator("annualized_drift", mode="before")
+    @classmethod
+    def _validate_annualized_drift(cls, value: object) -> Decimal | None:
+        if value is None:
+            return None
+        return _normalize_risk_zero(_validate_strict_risk_decimal(value, "annualized_drift"))
+
+    @field_validator("underlying_volatility", mode="before")
+    @classmethod
+    def _validate_underlying_vol(cls, value: object) -> Decimal | None:
+        if value is None:
+            return None
+        return _normalize_risk_zero(
+            _validate_non_negative_risk_decimal(value, "underlying_volatility")
+        )
+
+    @field_validator("max_time_steps", mode="before")
+    @classmethod
+    def _validate_max_steps(cls, value: object) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise RiskValidationError("max_time_steps must be an integer >= 1.")
+        if value > MAX_MC_TIME_STEPS:
+            raise RiskResourceLimitError(
+                f"max_time_steps ({value}) exceeds maximum ({MAX_MC_TIME_STEPS})."
+            )
+        return value
+
+    @field_validator("calculated_at", mode="before")
+    @classmethod
+    def _validate_calculated_at(cls, value: object) -> datetime | None:
+        if value is None:
+            return None
+        return validate_utc_timestamp(value, "calculated_at")
+
+    @model_validator(mode="after")
+    def _validate_mc_config_invariants(self) -> MonteCarloConfig:
+        if self.antithetic and self.num_paths % 2 != 0:
+            raise RiskConsistencyError(
+                f"antithetic=True requires an even num_paths; received {self.num_paths}. "
+                "Odd counts are rejected rather than silently altered."
+            )
+        if (
+            self.probability_measure == ProbabilityMeasure.PHYSICAL
+            and self.annualized_drift is None
+        ):
+            raise RiskConsistencyError(
+                "PHYSICAL Monte Carlo configuration requires explicit annualized_drift."
+            )
+        return self
+
+
+class MonteCarloValuationResult(BaseModel):
+    """Diagnostic risk-neutral Monte Carlo option price and analytical BSM comparison."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    contract_id: str
+    option_type: OptionType
+    currency: str
+    methodology: RiskMethodology = RiskMethodology.MONTE_CARLO
+    probability_measure: ProbabilityMeasure = ProbabilityMeasure.RISK_NEUTRAL
+    spot_price: Decimal
+    strike_price: Decimal
+    time_to_expiration: Decimal
+    risk_free_rate: Decimal
+    volatility: Decimal
+    seed: int
+    requested_paths: int
+    effective_paths: int
+    antithetic: bool
+    independent_sample_units: int
+    estimated_price: Decimal
+    standard_error: Decimal
+    ci_95_lower: Decimal
+    ci_95_upper: Decimal
+    bsm_analytical_price: Decimal
+    abs_diff_vs_bsm: Decimal
+    z_score_vs_bsm: Decimal | None = None
+    calculated_at: datetime
+    assumptions: CalculationAssumptions
+    estimation_flags: tuple[RiskEstimationFlag, ...] = Field(default=())
+    warnings: tuple[CalculationWarning, ...] = Field(default=())
+
+    @field_validator("contract_id", mode="before")
+    @classmethod
+    def _validate_contract_id(cls, value: object) -> str:
+        return validate_non_blank_text(value, "contract_id")
+
+    @field_validator("currency", mode="before")
+    @classmethod
+    def _validate_currency(cls, value: object) -> str:
+        return validate_currency_code(value, "currency")
+
+    @field_validator("spot_price", "strike_price", mode="before")
+    @classmethod
+    def _validate_pos_prices(cls, value: object, info: object) -> Decimal:
+        return _validate_positive_risk_decimal(value, getattr(info, "field_name", "value"))
+
+    @field_validator(
+        "time_to_expiration",
+        "volatility",
+        "estimated_price",
+        "standard_error",
+        "bsm_analytical_price",
+        "abs_diff_vs_bsm",
+        mode="before",
+    )
+    @classmethod
+    def _validate_non_neg_decimals(cls, value: object, info: object) -> Decimal:
+        return _normalize_risk_zero(
+            _validate_non_negative_risk_decimal(value, getattr(info, "field_name", "value"))
+        )
+
+    @field_validator("risk_free_rate", "ci_95_lower", "ci_95_upper", mode="before")
+    @classmethod
+    def _validate_signed_decimals(cls, value: object, info: object) -> Decimal:
+        return _normalize_risk_zero(
+            _validate_strict_risk_decimal(value, getattr(info, "field_name", "value"))
+        )
+
+    @field_validator("z_score_vs_bsm", mode="before")
+    @classmethod
+    def _validate_z_score(cls, value: object) -> Decimal | None:
+        if value is None:
+            return None
+        return _normalize_risk_zero(_validate_non_negative_risk_decimal(value, "z_score_vs_bsm"))
+
+    @field_validator("seed", mode="before")
+    @classmethod
+    def _validate_seed(cls, value: object) -> int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise RiskValidationError("seed must be an integer.")
+        return value
+
+    @field_validator(
+        "requested_paths", "effective_paths", "independent_sample_units", mode="before"
+    )
+    @classmethod
+    def _validate_path_counts(cls, value: object, info: object) -> int:
+        name = getattr(info, "field_name", "paths")
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise RiskValidationError(f"{name} must be a positive integer.")
+        if value > MAX_MC_EXPIRY_PATHS:
+            raise RiskResourceLimitError(f"{name} ({value}) exceeds {MAX_MC_EXPIRY_PATHS}.")
+        return value
+
+    @field_validator("antithetic", mode="before")
+    @classmethod
+    def _validate_antithetic(cls, value: object) -> bool:
+        return _validate_strict_bool(value, "antithetic")
+
+    @field_validator("calculated_at", mode="before")
+    @classmethod
+    def _validate_calculated_at(cls, value: object) -> datetime:
+        return validate_utc_timestamp(value, "calculated_at")
+
+    @field_validator("estimation_flags", mode="before")
+    @classmethod
+    def _validate_flags_seq(cls, value: object) -> tuple[object, ...]:
+        if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+            raise RiskValidationError("estimation_flags must be a sequence of flags.")
+        return tuple(value)
+
+    @field_validator("warnings", mode="before")
+    @classmethod
+    def _validate_warnings_seq(cls, value: object) -> tuple[object, ...]:
+        if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+            raise RiskValidationError("warnings must be a sequence of CalculationWarning.")
+        return tuple(value)
+
+    @model_validator(mode="after")
+    def _validate_mc_valuation_invariants(self) -> MonteCarloValuationResult:
+        if self.methodology != RiskMethodology.MONTE_CARLO:
+            raise RiskConsistencyError(
+                "MonteCarloValuationResult requires methodology=MONTE_CARLO."
+            )
+        if self.probability_measure != ProbabilityMeasure.RISK_NEUTRAL:
+            raise RiskConsistencyError(
+                "MonteCarloValuationResult requires probability_measure=RISK_NEUTRAL."
+            )
+        if self.requested_paths < 100 or self.effective_paths != self.requested_paths:
+            raise RiskConsistencyError("effective_paths must match requested_paths and be >= 100.")
+        expected_units = self.effective_paths // 2 if self.antithetic else self.effective_paths
+        if self.antithetic and self.effective_paths % 2 != 0:
+            raise RiskConsistencyError("antithetic valuation requires even effective_paths.")
+        if self.independent_sample_units != expected_units:
+            raise RiskConsistencyError(
+                f"independent_sample_units ({self.independent_sample_units}) must equal "
+                f"{expected_units}."
+            )
+        if self.standard_error == Decimal("0") and self.z_score_vs_bsm is not None:
+            raise RiskConsistencyError("z_score_vs_bsm must be None when standard_error == 0.")
+        if self.standard_error > Decimal("0") and self.z_score_vs_bsm is None:
+            raise RiskConsistencyError("z_score_vs_bsm must be populated when standard_error > 0.")
+        if len(set(self.estimation_flags)) != len(self.estimation_flags):
+            raise RiskConsistencyError("estimation_flags cannot contain duplicates.")
+
+        prec = _invariant_precision(
+            self.estimated_price,
+            self.standard_error,
+            self.ci_95_lower,
+            self.ci_95_upper,
+            self.bsm_analytical_price,
+            self.abs_diff_vs_bsm,
+        )
+        with _invariant_validation_context(prec):
+            tol_ci = _safe_upper_add(
+                _output_rounding_bound(self.estimated_price),
+                _output_rounding_bound(self.ci_95_lower),
+            )
+            if self.ci_95_lower > self.estimated_price + tol_ci:
+                raise RiskConsistencyError("ci_95_lower cannot exceed estimated_price.")
+            tol_hi = _safe_upper_add(
+                _output_rounding_bound(self.ci_95_upper),
+                _output_rounding_bound(self.estimated_price),
+            )
+            if self.estimated_price > self.ci_95_upper + tol_hi:
+                raise RiskConsistencyError("ci_95_upper cannot lie below estimated_price.")
+            diff_exact = (self.estimated_price - self.bsm_analytical_price).copy_abs()
+            diff_tol = _safe_upper_add(
+                _output_rounding_bound(self.abs_diff_vs_bsm),
+                _safe_upper_add(
+                    _output_rounding_bound(self.estimated_price),
+                    _output_rounding_bound(self.bsm_analytical_price),
+                ),
+            )
+            if (self.abs_diff_vs_bsm - diff_exact).copy_abs() > diff_tol:
+                raise RiskConsistencyError(
+                    "abs_diff_vs_bsm conflicts with |estimated_price - bsm_analytical_price|."
+                )
+        return self
+
+
+class MonteCarloRiskResult(BaseModel):
+    """Immutable physical-measure Monte Carlo MTM VaR, ES & path diagnostics result."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    strategy_id: str
+    underlying_asset_id: str
+    currency: str
+    methodology: RiskMethodology = RiskMethodology.MONTE_CARLO
+    probability_measure: ProbabilityMeasure = ProbabilityMeasure.PHYSICAL
+    spot_price: Decimal
+    baseline_theoretical_value: Decimal
+    annualized_drift: Decimal
+    underlying_volatility: Decimal
+    horizon: RiskHorizon
+    horizon_years_vol: Decimal
+    horizon_years_calendar: Decimal
+    seed: int
+    requested_paths: int
+    effective_paths: int
+    antithetic: bool
+    independent_sample_units: int
+    quantile_method: EmpiricalQuantileMethod
+    confidence_levels: tuple[Decimal, ...]
+    var_es_results: tuple[EmpiricalVarEsResult, ...]
+    mean_mtm_pnl: Decimal
+    pnl_std_dev: Decimal
+    standard_error_mean: Decimal
+    has_multi_expiry_events: bool
+    event_times_calendar_years: tuple[Decimal, ...]
+    settled_leg_count: int
+    active_horizon_leg_count: int
+    metadata: RiskResultMetadata
+
+    @field_validator("strategy_id", "underlying_asset_id", mode="before")
+    @classmethod
+    def _validate_texts(cls, value: object, info: object) -> str:
+        return validate_non_blank_text(value, getattr(info, "field_name", "value"))
+
+    @field_validator("currency", mode="before")
+    @classmethod
+    def _validate_currency(cls, value: object) -> str:
+        return validate_currency_code(value, "currency")
+
+    @field_validator("spot_price", "horizon_years_vol", mode="before")
+    @classmethod
+    def _validate_pos_decimals(cls, value: object, info: object) -> Decimal:
+        return _validate_positive_risk_decimal(value, getattr(info, "field_name", "value"))
+
+    @field_validator(
+        "underlying_volatility",
+        "horizon_years_calendar",
+        "pnl_std_dev",
+        "standard_error_mean",
+        mode="before",
+    )
+    @classmethod
+    def _validate_non_neg_decimals(cls, value: object, info: object) -> Decimal:
+        return _normalize_risk_zero(
+            _validate_non_negative_risk_decimal(value, getattr(info, "field_name", "value"))
+        )
+
+    @field_validator(
+        "baseline_theoretical_value", "annualized_drift", "mean_mtm_pnl", mode="before"
+    )
+    @classmethod
+    def _validate_signed_decimals(cls, value: object, info: object) -> Decimal:
+        return _normalize_risk_zero(
+            _validate_strict_risk_decimal(value, getattr(info, "field_name", "value"))
+        )
+
+    @field_validator("seed", mode="before")
+    @classmethod
+    def _validate_seed(cls, value: object) -> int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise RiskValidationError("seed must be an integer.")
+        return value
+
+    @field_validator(
+        "requested_paths", "effective_paths", "independent_sample_units", mode="before"
+    )
+    @classmethod
+    def _validate_path_counts(cls, value: object, info: object) -> int:
+        name = getattr(info, "field_name", "paths")
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise RiskValidationError(f"{name} must be a positive integer.")
+        if value > MAX_MC_EXPIRY_PATHS:
+            raise RiskResourceLimitError(f"{name} ({value}) exceeds {MAX_MC_EXPIRY_PATHS}.")
+        return value
+
+    @field_validator("antithetic", "has_multi_expiry_events", mode="before")
+    @classmethod
+    def _validate_bools(cls, value: object, info: object) -> bool:
+        return _validate_strict_bool(value, getattr(info, "field_name", "flag"))
+
+    @field_validator("settled_leg_count", "active_horizon_leg_count", mode="before")
+    @classmethod
+    def _validate_leg_counts(cls, value: object, info: object) -> int:
+        name = getattr(info, "field_name", "count")
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise RiskValidationError(f"{name} must be a non-negative integer.")
+        if value > MAX_STRATEGY_RISK_LEGS:
+            raise RiskResourceLimitError(f"{name} ({value}) exceeds {MAX_STRATEGY_RISK_LEGS}.")
+        return value
+
+    @field_validator("confidence_levels", mode="before")
+    @classmethod
+    def _validate_alphas(cls, value: object) -> tuple[Decimal, ...]:
+        if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+            raise RiskValidationError("confidence_levels must be a non-empty sequence.")
+        raw = tuple(value)
+        if len(raw) == 0:
+            raise RiskValidationError("confidence_levels must contain at least 1 confidence level.")
+        if len(raw) > MAX_MC_CONFIDENCE_LEVELS:
+            raise RiskResourceLimitError(
+                f"confidence_levels count ({len(raw)}) exceeds {MAX_MC_CONFIDENCE_LEVELS}."
+            )
+        return tuple(_validate_confidence_decimal(item) for item in raw)
+
+    @field_validator("var_es_results", mode="before")
+    @classmethod
+    def _validate_var_es_seq(cls, value: object) -> tuple[object, ...]:
+        if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+            raise RiskValidationError("var_es_results must be a sequence of EmpiricalVarEsResult.")
+        return tuple(value)
+
+    @field_validator("event_times_calendar_years", mode="before")
+    @classmethod
+    def _validate_event_times(cls, value: object) -> tuple[Decimal, ...]:
+        if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+            raise RiskValidationError("event_times_calendar_years must be a sequence of Decimals.")
+        raw = tuple(value)
+        if len(raw) > MAX_MC_TIME_STEPS:
+            raise RiskResourceLimitError(
+                f"event_times_calendar_years length ({len(raw)}) exceeds {MAX_MC_TIME_STEPS}."
+            )
+        return tuple(
+            _validate_positive_risk_decimal(item, f"event_times[{i}]") for i, item in enumerate(raw)
+        )
+
+    @model_validator(mode="after")
+    def _validate_mc_risk_invariants(self) -> MonteCarloRiskResult:
+        if self.methodology != RiskMethodology.MONTE_CARLO:
+            raise RiskConsistencyError("MonteCarloRiskResult requires methodology=MONTE_CARLO.")
+        if self.probability_measure != ProbabilityMeasure.PHYSICAL:
+            raise RiskConsistencyError(
+                "MonteCarloRiskResult requires probability_measure=PHYSICAL."
+            )
+        if self.requested_paths < 100 or self.effective_paths != self.requested_paths:
+            raise RiskConsistencyError("effective_paths must equal requested_paths and be >= 100.")
+        if self.antithetic and self.effective_paths % 2 != 0:
+            raise RiskConsistencyError("antithetic simulation requires even effective_paths.")
+        expected_units = self.effective_paths // 2 if self.antithetic else self.effective_paths
+        if self.independent_sample_units != expected_units:
+            raise RiskConsistencyError(f"independent_sample_units must equal {expected_units}.")
+        if self.horizon_years_vol != self.horizon.volatility_years:
+            raise RiskConsistencyError("horizon_years_vol must equal horizon.volatility_years.")
+        if self.horizon_years_calendar != self.horizon.calendar_years:
+            raise RiskConsistencyError("horizon_years_calendar must equal horizon.calendar_years.")
+        if len(set(self.confidence_levels)) != len(self.confidence_levels):
+            raise RiskConsistencyError("confidence_levels cannot contain duplicates.")
+        if tuple(sorted(self.confidence_levels)) != self.confidence_levels:
+            raise RiskConsistencyError("confidence_levels must be strictly ascending.")
+        if len(self.var_es_results) != len(self.confidence_levels):
+            raise RiskConsistencyError("var_es_results length must match confidence_levels length.")
+        for idx, (alpha, res_item) in enumerate(
+            zip(self.confidence_levels, self.var_es_results, strict=True)
+        ):
+            if res_item.confidence_level != alpha:
+                raise RiskConsistencyError(
+                    f"var_es_results[{idx}].confidence_level ({res_item.confidence_level}) "
+                    f"does not match confidence_levels[{idx}] ({alpha})."
+                )
+            if res_item.quantile_method != self.quantile_method:
+                raise RiskConsistencyError(
+                    f"var_es_results[{idx}].quantile_method conflicts with result quantile_method."
+                )
+            if res_item.sample_size != self.effective_paths:
+                raise RiskConsistencyError(
+                    f"var_es_results[{idx}].sample_size ({res_item.sample_size}) conflicts with "
+                    f"effective_paths ({self.effective_paths})."
+                )
+
+        if self.settled_leg_count + self.active_horizon_leg_count < 1:
+            raise RiskConsistencyError(
+                "MonteCarloRiskResult must cover at least 1 settled or active leg."
+            )
+        for idx in range(1, len(self.event_times_calendar_years)):
+            if self.event_times_calendar_years[idx] <= self.event_times_calendar_years[idx - 1]:
+                raise RiskConsistencyError("event_times_calendar_years must be strictly ascending.")
+        if self.has_multi_expiry_events and len(self.event_times_calendar_years) < 2:
+            raise RiskConsistencyError(
+                "has_multi_expiry_events=True requires >= 2 distinct calendar event times."
+            )
+        if not self.has_multi_expiry_events and len(self.event_times_calendar_years) > 1:
+            raise RiskConsistencyError(
+                "Multiple calendar event times require has_multi_expiry_events=True."
+            )
+
+        if self.metadata.currency != self.currency:
+            raise CurrencyMismatchError("MonteCarloRiskResult metadata currency mismatch.")
+        calc = self.metadata.calculation
+        if calc.methodology != RiskMethodology.MONTE_CARLO:
+            raise RiskConsistencyError("metadata.calculation.methodology must be MONTE_CARLO.")
+        if calc.probability_measure != ProbabilityMeasure.PHYSICAL:
+            raise RiskConsistencyError("metadata.calculation.probability_measure must be PHYSICAL.")
+        if calc.sample_size != self.effective_paths:
+            raise RiskConsistencyError(
+                "metadata.calculation.sample_size must match effective_paths."
+            )
+        if calc.seed != self.seed:
+            raise RiskConsistencyError("metadata.calculation.seed must match result seed.")
+        if calc.quantile_method != self.quantile_method:
+            raise RiskConsistencyError("metadata.calculation.quantile_method mismatch.")
+        if calc.horizon != self.horizon:
+            raise RiskConsistencyError("metadata.calculation.horizon mismatch.")
+        if calc.confidence_level != self.confidence_levels[-1]:
+            raise RiskConsistencyError(
+                "metadata.calculation.confidence_level must match highest confidence level."
+            )
+        return self
+
+
 __all__ = [
     "MAX_HISTORICAL_LOSS_OBSERVATIONS",
+    "MAX_MC_COMPUTE_OPS",
+    "MAX_MC_CONFIDENCE_LEVELS",
+    "MAX_MC_EXPIRY_PATHS",
+    "MAX_MC_HORIZON_PATHS",
+    "MAX_MC_TIME_STEPS",
     "MAX_MONTE_CARLO_SAMPLE_SIZE",
     "MAX_RISK_DECIMAL_SIGNIFICAND_DIGITS",
     "MAX_STRATEGY_RISK_LEGS",
@@ -1213,6 +1722,9 @@ __all__ = [
     "HistoricalVarConfig",
     "LegGreeksContribution",
     "LegMarketContext",
+    "MonteCarloConfig",
+    "MonteCarloRiskResult",
+    "MonteCarloValuationResult",
     "ParametricVarConfig",
     "RiskCalculationMetadata",
     "RiskHorizon",

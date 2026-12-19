@@ -1,12 +1,14 @@
-"""Pure-Decimal Strategy Greeks & VaR / Expected Shortfall Engine (Stages 8.2 & 8.4).
+"""Pure-Decimal Strategy Greeks, VaR / ES & Monte Carlo Engine (Stages 8.2, 8.4 & 8.5).
 
 Reuses Phase 2 expiry payoff, Phase 4 BSM pricing, Phase 5 analytical BSM Greeks
 (`core.greeks`), and Phase 6 pure-Decimal logarithm primitives inside isolated Decimal
-contexts without mutating global Decimal state or using binary floating-point arithmetic.
+contexts without mutating global Decimal state, calling `random.random()`, or using
+binary floating-point arithmetic.
 """
 
 from __future__ import annotations
 
+import random
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import (
@@ -60,10 +62,15 @@ from core.models.greeks import (
     _ZERO,
     _invariant_precision,
 )
+from core.models.option import OptionContract
 from core.models.position import OptionPosition
 from core.models.result import CalculationAssumptions, CalculationWarning
 from core.models.risk import (
     MAX_HISTORICAL_LOSS_OBSERVATIONS,
+    MAX_MC_COMPUTE_OPS,
+    MAX_MC_CONFIDENCE_LEVELS,
+    MAX_MC_EXPIRY_PATHS,
+    MAX_MC_HORIZON_PATHS,
     MAX_STRATEGY_RISK_LEGS,
     EmpiricalVarEsResult,
     HistoricalPriceSeriesInput,
@@ -71,6 +78,9 @@ from core.models.risk import (
     HistoricalVarConfig,
     LegGreeksContribution,
     LegMarketContext,
+    MonteCarloConfig,
+    MonteCarloRiskResult,
+    MonteCarloValuationResult,
     ParametricVarConfig,
     RiskCalculationMetadata,
     RiskHorizon,
@@ -80,17 +90,24 @@ from core.models.risk import (
     _enforce_risk_significand_limit,
     _normalize_risk_zero,
     _validate_confidence_decimal,
+    _validate_non_negative_risk_decimal,
     _validate_positive_risk_decimal,
     _validate_strict_bool,
     _validate_strict_risk_decimal,
 )
 from core.models.strategy import Strategy, StrategyLeg
-from core.payoff import calculate_contract_expiry_payoff, validate_european_contract
+from core.payoff import (
+    calculate_contract_expiry_payoff,
+    calculate_intrinsic_value_per_unit,
+    validate_european_contract,
+)
 from core.pricing import _norm_cdf_working, _normal_constants_55, calculate_bsm_contract_price
 from core.volatility import _ln_ratio_working
 
 __all__ = [
     "calculate_historical_var_es",
+    "calculate_monte_carlo_price",
+    "calculate_monte_carlo_var_es",
     "calculate_parametric_delta_gamma_var_es",
     "calculate_parametric_delta_normal_var_es",
     "calculate_strategy_greeks",
@@ -511,196 +528,153 @@ def _cdf_interval_probs_working(z_lo: Decimal, z_hi: Decimal) -> tuple[Decimal, 
         return p_in, p_out
 
 
-def _as241_seed_lower_tail(q: Decimal) -> Decimal:
-    """Compute pure-Decimal initial approximation z0 > 0 for Phi(-z0) ~= q on q in (0, 0.5)."""
-    with localcontext(_math_work_context(55)):
-        # For tail probabilities, use pure-Decimal _ln_ratio_working(1, q) -> t = sqrt(-2*ln(q))
-        if q < Decimal("0.075"):
-            neg_ln_q = _ln_ratio_working(_ONE, q, 55)
-            two_neg_ln_q = _TWO * neg_ln_q
-            if two_neg_ln_q <= Decimal("0"):
-                raise RiskCalculationError("Invalid tail probability logarithm in inverse normal.")
-            sqrt_2_pi_val = _normal_constants_55()[0] * _normal_constants_55()[1]
-            t = two_neg_ln_q.sqrt()
-            if q >= Decimal("1e-25"):
-                # Wichura AS 241 intermediate tail rational seed in pure Decimal (r = sqrt(-ln(q)))
-                r = neg_ln_q.sqrt()
-                if r <= Decimal("5"):
-                    s = r - Decimal("1.6")
-                    num = (
-                        (
-                            (
-                                (
-                                    (
-                                        (
-                                            Decimal("7.74545014278341407640e-4") * s
-                                            + Decimal("0.0227238449892691845833")
-                                        )
-                                        * s
-                                        + Decimal("0.241780725177450611770")
-                                    )
-                                    * s
-                                    + Decimal("1.27045825245236838258")
-                                )
-                                * s
-                                + Decimal("3.64784832476320460504")
-                            )
-                            * s
-                            + Decimal("5.76949722146069140550")
-                        )
-                        * s
-                        + Decimal("4.63033784615654529590")
-                    ) * s + Decimal("1.42343711074968357734")
-                    den = (
-                        (
-                            (
-                                (
-                                    (
-                                        (
-                                            Decimal("1.05075007164441684324e-9") * s
-                                            + Decimal("5.47593808499534494600e-4")
-                                        )
-                                        * s
-                                        + Decimal("0.0151986665636164571966")
-                                    )
-                                    * s
-                                    + Decimal("0.163103878926890567154")
-                                )
-                                * s
-                                + Decimal("0.885792079430363042862")
-                            )
-                            * s
-                            + Decimal("2.49000018083987879660")
-                        )
-                        * s
-                        + Decimal("3.14998253437959224148")
-                    ) * s + Decimal("1")
-                    return num / den
-                s = r - Decimal("5")
-                num = (
-                    (
-                        (
-                            (
-                                (
-                                    (
-                                        Decimal("2.01033439929228813265e-7") * s
-                                        + Decimal("2.71155556874348757815e-5")
-                                    )
-                                    * s
-                                    + Decimal("1.24266094738807843860e-3")
-                                )
-                                * s
-                                + Decimal("0.0265321895265761230930")
-                            )
-                            * s
-                            + Decimal("0.296560571828504891230")
-                        )
-                        * s
-                        + Decimal("1.78482653991729133582")
-                    )
-                    * s
-                    + Decimal("5.46378491116411436990")
-                ) * s + Decimal("6.65790464350110377720")
-                den = (
-                    (
-                        (
-                            (
-                                (
-                                    (
-                                        Decimal("2.04426310338993978564e-15") * s
-                                        + Decimal("1.42151175831644588870e-7")
-                                    )
-                                    * s
-                                    + Decimal("1.84631831751005468180e-5")
-                                )
-                                * s
-                                + Decimal("7.86869131144416889100e-4")
-                            )
-                            * s
-                            + Decimal("0.0148753612908506148525")
-                        )
-                        * s
-                        + Decimal("0.136929880922735805310")
-                    )
-                    * s
-                    + Decimal("0.599832206555887937690")
-                ) * s + Decimal("1")
-                return num / den
-            # Extreme asymptotic seed for q < 1e-25: Phi(-z) ~ exp(-z^2/2)/(sqrt(2*pi)*z)
-            ln_term = _ln_ratio_working(sqrt_2_pi_val * t, _ONE, 55)
-            z_seed = t - ln_term / t
-            return z_seed if z_seed > _ONE else _ONE
+_AS241_SPLIT_CENT = Decimal("0.075")
+_AS241_TAIL_CUTOFF = Decimal("1e-25")
+_AS241_CENT_R0 = Decimal("0.180625")
+_AS241_TAIL1_OFFSET = Decimal("1.6")
+_AS241_TAIL_SPLIT_R = Decimal("5")
 
-        # Central rational seed (0.075 <= q < 0.5): AS 241 polynomial in p - 0.5
-        d = _HALF - q
-        r = Decimal("0.180625") - d * d
-        num = (
-            (
-                (
-                    (
-                        (
-                            (
-                                Decimal("2509.0809287301226727") * r
-                                + Decimal("33430.575583588128105")
-                            )
-                            * r
-                            + Decimal("67265.770927008700853")
-                        )
-                        * r
-                        + Decimal("45921.953931549871457")
-                    )
-                    * r
-                    + Decimal("13731.693765509461125")
-                )
-                * r
-                + Decimal("1971.5909503065514427")
-            )
-            * r
-            + Decimal("133.14166789178437745")
-        ) * r + Decimal("3.3871328727963666080")
-        den = (
-            (
-                (
-                    (
-                        (
-                            (
-                                Decimal("5226.4952788528545610") * r
-                                + Decimal("28729.085735721942674")
-                            )
-                            * r
-                            + Decimal("39307.895800092710610")
-                        )
-                        * r
-                        + Decimal("21213.794301586595867")
-                    )
-                    * r
-                    + Decimal("5394.1960214247511077")
-                )
-                * r
-                + Decimal("687.18700749205790830")
-            )
-            * r
-            + Decimal("42.313330701600911252")
-        ) * r + Decimal("1")
-        return d * num / den
+_AS241_CENT_NUM: tuple[Decimal, ...] = (
+    Decimal("2509.0809287301226727"),
+    Decimal("33430.575583588128105"),
+    Decimal("67265.770927008700853"),
+    Decimal("45921.953931549871457"),
+    Decimal("13731.693765509461125"),
+    Decimal("1971.5909503065514427"),
+    Decimal("133.14166789178437745"),
+    Decimal("3.3871328727963666080"),
+)
+_AS241_CENT_DEN: tuple[Decimal, ...] = (
+    Decimal("5226.4952788528545610"),
+    Decimal("28729.085735721942674"),
+    Decimal("39307.895800092710610"),
+    Decimal("21213.794301586595867"),
+    Decimal("5394.1960214247511077"),
+    Decimal("687.18700749205790830"),
+    Decimal("42.313330701600911252"),
+    Decimal("1"),
+)
+_AS241_TAIL1_NUM: tuple[Decimal, ...] = (
+    Decimal("7.74545014278341407640e-4"),
+    Decimal("0.0227238449892691845833"),
+    Decimal("0.241780725177450611770"),
+    Decimal("1.27045825245236838258"),
+    Decimal("3.64784832476320460504"),
+    Decimal("5.76949722146069140550"),
+    Decimal("4.63033784615654529590"),
+    Decimal("1.42343711074968357734"),
+)
+_AS241_TAIL1_DEN: tuple[Decimal, ...] = (
+    Decimal("1.05075007164441684324e-9"),
+    Decimal("5.47593808499534494600e-4"),
+    Decimal("0.0151986665636164571966"),
+    Decimal("0.163103878926890567154"),
+    Decimal("0.885792079430363042862"),
+    Decimal("2.49000018083987879660"),
+    Decimal("3.14998253437959224148"),
+    Decimal("1"),
+)
+_AS241_TAIL2_NUM: tuple[Decimal, ...] = (
+    Decimal("2.01033439929228813265e-7"),
+    Decimal("2.71155556874348757815e-5"),
+    Decimal("1.24266094738807843860e-3"),
+    Decimal("0.0265321895265761230930"),
+    Decimal("0.296560571828504891230"),
+    Decimal("1.78482653991729133582"),
+    Decimal("5.46378491116411436990"),
+    Decimal("6.65790464350110377720"),
+)
+_AS241_TAIL2_DEN: tuple[Decimal, ...] = (
+    Decimal("2.04426310338993978564e-15"),
+    Decimal("1.42151175831644588870e-7"),
+    Decimal("1.84631831751005468180e-5"),
+    Decimal("7.86869131144416889100e-4"),
+    Decimal("0.0148753612908506148525"),
+    Decimal("0.136929880922735805310"),
+    Decimal("0.599832206555887937690"),
+    Decimal("1"),
+)
+_FAST_ICDF_STEP_TOL = Decimal("1e-5")
+_FAST_ICDF_PTOL = Decimal("1e-42")
+_TWO_POW_65 = Decimal(1 << 65)
+_MC_Z_975_PROB = Decimal("0.975")
+
+
+def _horner_eval(coeffs: tuple[Decimal, ...], x: Decimal) -> Decimal:
+    acc = coeffs[0]
+    for coeff in coeffs[1:]:
+        acc = acc * x + coeff
+    return acc
+
+
+def _as241_seed_lower_tail(q: Decimal, sqrt_2_pi_val: Decimal) -> Decimal:
+    """Compute pure-Decimal initial approximation z0 > 0 for Phi(-z0) ~= q on q in (0, 0.5)."""
+    if q < _AS241_SPLIT_CENT:
+        neg_ln_q = _ln_ratio_working(_ONE, q, 55)
+        two_neg_ln_q = _TWO * neg_ln_q
+        if two_neg_ln_q <= Decimal("0"):
+            raise RiskCalculationError("Invalid tail probability logarithm in inverse normal.")
+        t = two_neg_ln_q.sqrt()
+        if q >= _AS241_TAIL_CUTOFF:
+            r = neg_ln_q.sqrt()
+            if r <= _AS241_TAIL_SPLIT_R:
+                s = r - _AS241_TAIL1_OFFSET
+                return _horner_eval(_AS241_TAIL1_NUM, s) / _horner_eval(_AS241_TAIL1_DEN, s)
+            s = r - _AS241_TAIL_SPLIT_R
+            return _horner_eval(_AS241_TAIL2_NUM, s) / _horner_eval(_AS241_TAIL2_DEN, s)
+        ln_term = _ln_ratio_working(sqrt_2_pi_val * t, _ONE, 55)
+        z_seed = t - ln_term / t
+        return z_seed if z_seed > _ONE else _ONE
+
+    d = _HALF - q
+    r = _AS241_CENT_R0 - d * d
+    return d * _horner_eval(_AS241_CENT_NUM, r) / _horner_eval(_AS241_CENT_DEN, r)
 
 
 def _inv_norm_cdf_working(prob: Decimal) -> Decimal:
-    """Compute Phi^{-1}(prob) in pure 55-digit Decimal using Halley + bisection safeguard."""
+    """Compute Phi^{-1}(prob) in pure 58-digit Decimal using Halley + bisection safeguard."""
     if prob <= Decimal("0") or prob >= _ONE:
         raise RiskCalculationError("Inverse normal CDF requires 0 < probability < 1.")
     if prob == _HALF:
         return Decimal("0")
 
-    with localcontext(_math_work_context(60)):
+    with localcontext(_math_work_context(58)):
         sign = _ONE if prob > _HALF else -_ONE
         q = _ONE - prob if prob > _HALF else prob
 
-        z0 = _as241_seed_lower_tail(q)
+        sqrt2, sqrt_pi = _normal_constants_55()
+        sqrt_2_pi = sqrt2 * sqrt_pi
+        z0 = _as241_seed_lower_tail(q, sqrt_2_pi)
         if z0 <= Decimal("0"):
             z0 = Decimal("0.01")
 
-        # Establish strict lower/upper bracket: Phi(-z_lo) >= q >= Phi(-z_hi)
+        # Fast-path cubic Halley refinement: 2 CDF evaluations suffice for ~48 digits from AS 241
+        z_fast = z0
+        for _ in range(2):
+            err_fast = _norm_cdf_working(-z_fast) - q
+            if err_fast.copy_abs() <= q * _FAST_ICDF_PTOL:
+                return sign * z_fast
+            exp_fast = (-(z_fast * z_fast) / _TWO).exp()
+            if exp_fast <= Decimal("0"):
+                break
+            pdf_fast = exp_fast / sqrt_2_pi
+            u_fast = err_fast / pdf_fast
+            if u_fast.copy_abs() > _FAST_ICDF_STEP_TOL * max(_ONE, z_fast):
+                break
+            denom_fast = _ONE - _HALF * z_fast * u_fast
+            if denom_fast <= Decimal("0.1"):
+                break
+            z_fast = z_fast + u_fast / denom_fast
+            if z_fast <= Decimal("0"):
+                break
+
+        if (
+            z_fast > Decimal("0")
+            and (_norm_cdf_working(-z_fast) - q).copy_abs() <= q * _FAST_ICDF_PTOL
+        ):
+            return sign * z_fast
+
+        # Fallback: strictly bracketed Halley + bisection for extreme tails (e.g. q < 1e-25)
         delta = max(Decimal("0.05"), z0 * Decimal("0.05"))
         z_lo = max(Decimal("0"), z0 - delta)
         z_hi = min(_MAX_GAUSSIAN_SEARCH_Z, z0 + delta)
@@ -722,9 +696,6 @@ def _inv_norm_cdf_working(prob: Decimal) -> Decimal:
             z_hi = min(_MAX_GAUSSIAN_SEARCH_Z, z_hi + expand_step)
 
         z = min(max(z0, z_lo), z_hi)
-        sqrt2, sqrt_pi = _normal_constants_55()
-        sqrt_2_pi = sqrt2 * sqrt_pi
-
         for _ in range(_SOLVER_MAX_ITERS):
             cdf_neg_z = _norm_cdf_working(-z)
             err = cdf_neg_z - q
@@ -766,6 +737,38 @@ def _inv_norm_cdf_working(prob: Decimal) -> Decimal:
         raise RiskCalculationError("Inverse normal CDF Halley-bisection solver failed to converge.")
 
 
+_FAST_ICDF_TAIL_CUTOFF = Decimal("1e-5")
+
+
+def _inv_norm_cdf_mc(prob: Decimal) -> Decimal:
+    """Fast >=36-digit Decimal inverse normal CDF for bulk Monte Carlo draws with full fallback."""
+    if prob <= Decimal("0") or prob >= _ONE:
+        raise RiskCalculationError("Inverse normal CDF requires 0 < probability < 1.")
+    if prob == _HALF:
+        return Decimal("0")
+
+    with localcontext(_math_work_context(38)):
+        sign = _ONE if prob > _HALF else -_ONE
+        q = _ONE - prob if prob > _HALF else prob
+        if q >= _FAST_ICDF_TAIL_CUTOFF:
+            sqrt2, sqrt_pi = _normal_constants_55()
+            sqrt_2_pi = sqrt2 * sqrt_pi
+            z0 = _as241_seed_lower_tail(q, sqrt_2_pi)
+            if z0 > Decimal("0"):
+                err = _norm_cdf_working(-z0) - q
+                exp_val = (-(z0 * z0) / _TWO).exp()
+                if exp_val > Decimal("0"):
+                    u_n = err / (exp_val / sqrt_2_pi)
+                    denom = _ONE - _HALF * z0 * u_n
+                    if denom > Decimal("0.1") and u_n.copy_abs() <= _FAST_ICDF_STEP_TOL * max(
+                        _ONE, z0
+                    ):
+                        z_refined = z0 + u_n / denom
+                        if z_refined > Decimal("0"):
+                            return sign * z_refined
+    return _inv_norm_cdf_working(prob)
+
+
 def _coerce_target_strategy_and_contexts(
     target: OptionPosition | Strategy,
     leg_contexts: LegMarketContext | Sequence[LegMarketContext] | Mapping[str, LegMarketContext],
@@ -795,14 +798,14 @@ def _coerce_target_strategy_and_contexts(
     raise RiskValidationError("target must be an OptionPosition or Strategy instance.")
 
 
-def _compute_empirical_var_es_core(
+def _compute_empirical_var_es_from_sorted(
     *,
-    cleaned_losses: list[Decimal],
+    sorted_losses: list[Decimal],
     alpha: Decimal,
     method: EmpiricalQuantileMethod,
 ) -> EmpiricalVarEsResult:
-    """Core discrete sample VaR/ES engine on pre-validated normalized finite Decimals."""
-    n = len(cleaned_losses)
+    """Evaluate empirical VaR/ES from already sorted ascending clean Decimals."""
+    n = len(sorted_losses)
     exact_ctx = Context(
         prec=_EXACT_COMPARE_PRECISION,
         rounding=ROUND_HALF_EVEN,
@@ -813,7 +816,6 @@ def _compute_empirical_var_es_core(
 
     try:
         with localcontext(exact_ctx):
-            sorted_losses = sorted(cleaned_losses)
             min_loss = sorted_losses[0]
             max_loss = sorted_losses[-1]
             n_dec = Decimal(n)
@@ -884,6 +886,29 @@ def _compute_empirical_var_es_core(
         expected_shortfall_loss=es_pub,
         min_loss=min_pub,
         max_loss=max_pub,
+    )
+
+
+def _compute_empirical_var_es_core(
+    *,
+    cleaned_losses: list[Decimal],
+    alpha: Decimal,
+    method: EmpiricalQuantileMethod,
+) -> EmpiricalVarEsResult:
+    """Sort cleaned internal/external losses inside an isolated context and evaluate VaR/ES."""
+    exact_ctx = Context(
+        prec=_EXACT_COMPARE_PRECISION,
+        rounding=ROUND_HALF_EVEN,
+        Emin=MIN_EMIN,
+        Emax=MAX_EMAX,
+        traps=_WORKING_TRAPS,
+    )
+    with localcontext(exact_ctx):
+        sorted_losses = sorted(cleaned_losses)
+    return _compute_empirical_var_es_from_sorted(
+        sorted_losses=sorted_losses,
+        alpha=alpha,
+        method=method,
     )
 
 
@@ -1991,5 +2016,752 @@ def calculate_parametric_delta_gamma_var_es(
         historical_losses=None,
         probability_measure=ProbabilityMeasure.PHYSICAL,
         baseline_greeks=greeks_summary,
+        metadata=metadata,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Stage 8.5: Pure-Decimal Monte Carlo Simulation Engine
+# ---------------------------------------------------------------------------
+
+_MC_VALUATION_ASSUMPTIONS = CalculationAssumptions(
+    model_name="MONTE_CARLO_RISK_NEUTRAL_GBM",
+    day_count_convention="CONTINUOUS_TIME_YEARS",
+    compounding_convention="CONTINUOUS",
+    volatility_convention="DECIMAL_ANNUALIZED",
+    notes=(
+        "Risk-neutral GBM simulation uses random.Random(seed).getrandbits(64) mapped "
+        "onto the open dyadic grid (2*b + 1) / 2^65 in (0, 1); never calls random.random() "
+        "or binary float.",
+        "Antithetic pairs share one pure-Decimal Wichura AS 241 + Halley inverse-normal evaluation "
+        "and compute standard error across independent pair averages.",
+    ),
+)
+
+_MC_RISK_ASSUMPTIONS = CalculationAssumptions(
+    model_name="MONTE_CARLO_PHYSICAL_GBM_FULL_REVALUATION",
+    day_count_convention="ACT/365_AND_TRADING_252",
+    compounding_convention="CONTINUOUS",
+    volatility_convention="DECIMAL_ANNUALIZED",
+    notes=(
+        "Loss convention: L = V_0 - V_h = -PnL_MTM (entry premiums & fees excluded).",
+        "Multi-expiry calendar/diagonal strategies step chronologically through sorted unique "
+        "expirations T_i <= h_cal, settle matured legs via Phase 2 expiry payoff, compound "
+        "cash flows from T_i to h_cal via exp(r_i * (h_cal - T_i)), and revalue active legs "
+        "via Phase 4 BSM at horizon h_cal without funding charge on V_0.",
+        "VaR and Expected Shortfall reuse Stage 8.4 empirical estimators over all simulated path "
+        "losses, while standard_error_mean accounts for independent antithetic pair correlation.",
+    ),
+)
+
+
+def _exp_working(exponent: Decimal, prec: int = 58) -> Decimal:
+    """Evaluate pure-Decimal exp(x) inside an isolated context with explicit range guards."""
+    try:
+        with localcontext(_math_work_context(prec)):
+            result = exponent.exp()
+    except (Overflow, InvalidOperation) as exc:
+        raise RiskCalculationError(
+            "Monte Carlo exponential factor overflows supported Decimal range."
+        ) from exc
+    if result <= Decimal("0"):
+        raise RiskCalculationError(
+            "Monte Carlo exponential factor underflowed to non-positive range."
+        )
+    return result
+
+
+def _generate_dyadic_uniforms(seed: int, count: int) -> tuple[Decimal, ...]:
+    """Generate count deterministic Decimal variates strictly in (0, 1) without float."""
+    if count < 0:
+        raise RiskValidationError("Uniform sample count must be non-negative.")
+    if count == 0:
+        return ()
+    rng = random.Random(seed)
+    with localcontext(_math_work_context(58)):
+        return tuple((Decimal((rng.getrandbits(64) << 1) + 1)) / _TWO_POW_65 for _ in range(count))
+
+
+def _scaled_two_pass_mean_std_se(values: Sequence[Decimal]) -> tuple[Decimal, Decimal, Decimal]:
+    """Compute (mean, sample_std_dev, standard_error) via scaled two-pass centered variance."""
+    m = len(values)
+    if m == 0:
+        raise RiskCalculationError("Cannot compute moments of empty sample sequence.")
+    work_prec = max(
+        58,
+        min(2_050, max(len(val.as_tuple().digits) for val in values) + 50),
+    )
+    with localcontext(_math_work_context(work_prec)):
+        m_dec = Decimal(m)
+        mean_val = sum(values, Decimal("0")) / m_dec
+        if m == 1:
+            return mean_val, Decimal("0"), Decimal("0")
+
+        scale = Decimal("0")
+        for val in values:
+            diff_abs = (val - mean_val).copy_abs()
+            if diff_abs > scale:
+                scale = diff_abs
+        if scale == Decimal("0"):
+            return mean_val, Decimal("0"), Decimal("0")
+
+        sum_sq = Decimal("0")
+        for val in values:
+            normalized = (val - mean_val) / scale
+            sum_sq = sum_sq + normalized * normalized
+
+        sample_var = (scale * scale) * (sum_sq / Decimal(m - 1))
+        sample_std = sample_var.sqrt() if sample_var > Decimal("0") else Decimal("0")
+        se_val = (sample_var / m_dec).sqrt() if sample_var > Decimal("0") else Decimal("0")
+        return mean_val, sample_std, se_val
+
+
+def calculate_monte_carlo_price(
+    contract: OptionContract,
+    *,
+    spot_price: Decimal | int | str,
+    time_to_expiration: Decimal | int | str,
+    risk_free_rate: Decimal | int | str,
+    volatility: Decimal | int | str,
+    config: MonteCarloConfig,
+) -> MonteCarloValuationResult:
+    """Compute diagnostic risk-neutral Monte Carlo option price and analytical BSM comparison.
+
+    Uses `ProbabilityMeasure.RISK_NEUTRAL` with effective drift `risk_free_rate`. Strictly
+    prohibits interpreting physical drift as risk-neutral drift, reuses `getrandbits(64)` dyadic
+    grid + pure-Decimal AS 241 / Halley ICDF, and computes pair-aware scaled two-pass SE.
+    """
+    validate_european_contract(contract)
+    spot = _validate_positive_risk_decimal(spot_price, "spot_price")
+    t_exp = _normalize_risk_zero(
+        _validate_non_negative_risk_decimal(time_to_expiration, "time_to_expiration")
+    )
+    rate = _normalize_risk_zero(_validate_strict_risk_decimal(risk_free_rate, "risk_free_rate"))
+    vol = _normalize_risk_zero(_validate_non_negative_risk_decimal(volatility, "volatility"))
+
+    if not isinstance(config, MonteCarloConfig):
+        raise RiskValidationError("config must be a MonteCarloConfig instance.")
+    if config.probability_measure != ProbabilityMeasure.RISK_NEUTRAL:
+        raise RiskConsistencyError(
+            "calculate_monte_carlo_price requires probability_measure=RISK_NEUTRAL; "
+            "physical drift cannot price risk-neutral claims."
+        )
+    if config.annualized_drift is not None and config.annualized_drift != rate:
+        raise RiskConsistencyError(
+            f"RISK_NEUTRAL config.annualized_drift ({config.annualized_drift}) conflicts with "
+            f"risk_free_rate ({rate})."
+        )
+    if config.underlying_volatility is not None and config.underlying_volatility != vol:
+        raise RiskConsistencyError(
+            f"config.underlying_volatility ({config.underlying_volatility}) conflicts with "
+            f"volatility ({vol})."
+        )
+    if config.horizon is not None:
+        raise RiskConsistencyError(
+            "calculate_monte_carlo_price uses explicit time_to_expiration and cannot accept "
+            "a RiskHorizon in config."
+        )
+    if config.num_paths > MAX_MC_EXPIRY_PATHS:
+        raise RiskResourceLimitError(
+            f"num_paths ({config.num_paths}) exceeds expiry simulation limit "
+            f"({MAX_MC_EXPIRY_PATHS})."
+        )
+
+    flags: list[RiskEstimationFlag] = []
+    if t_exp == Decimal("0"):
+        flags.append(RiskEstimationFlag.AT_EXPIRATION_BOUNDARY)
+        bsm_bench = calculate_intrinsic_value_per_unit(
+            option_type=contract.option_type,
+            strike_price=contract.strike_price,
+            expiry_price=spot,
+        )
+    else:
+        bsm_bench = calculate_bsm_contract_price(
+            contract=contract,
+            spot_price=spot,
+            time_to_expiration=t_exp,
+            risk_free_rate=rate,
+            volatility=vol,
+        ).theoretical_price
+
+    n_paths = config.num_paths
+    n_units = n_paths // 2 if config.antithetic else n_paths
+
+    work_prec = max(58, _invariant_precision(spot, contract.strike_price, t_exp, rate, vol))
+    try:
+        with localcontext(_math_work_context(work_prec)):
+            if t_exp == Decimal("0") or vol == Decimal("0"):
+                df = _ONE if t_exp == Decimal("0") else _exp_working(-(rate * t_exp), work_prec)
+                s_det = spot * (
+                    _ONE if t_exp == Decimal("0") else _exp_working(rate * t_exp, work_prec)
+                )
+                payoff_det = df * calculate_intrinsic_value_per_unit(
+                    option_type=contract.option_type,
+                    strike_price=contract.strike_price,
+                    expiry_price=s_det,
+                )
+                mean_w = payoff_det
+                se_w = Decimal("0")
+            else:
+                df = _exp_working(-(rate * t_exp), work_prec)
+                drift_dt = (rate - _HALF * vol * vol) * t_exp
+                diff_dt = vol * t_exp.sqrt()
+                uniforms = _generate_dyadic_uniforms(config.seed, n_units)
+                unit_payoffs: list[Decimal] = []
+                if config.antithetic:
+                    for u_val in uniforms:
+                        z_val = _inv_norm_cdf_mc(u_val)
+                        s_plus = spot * _exp_working(drift_dt + diff_dt * z_val, work_prec)
+                        s_minus = spot * _exp_working(drift_dt - diff_dt * z_val, work_prec)
+                        p_plus = df * calculate_intrinsic_value_per_unit(
+                            option_type=contract.option_type,
+                            strike_price=contract.strike_price,
+                            expiry_price=s_plus,
+                        )
+                        p_minus = df * calculate_intrinsic_value_per_unit(
+                            option_type=contract.option_type,
+                            strike_price=contract.strike_price,
+                            expiry_price=s_minus,
+                        )
+                        unit_payoffs.append(_HALF * (p_plus + p_minus))
+                else:
+                    for u_val in uniforms:
+                        z_val = _inv_norm_cdf_mc(u_val)
+                        s_term = spot * _exp_working(drift_dt + diff_dt * z_val, work_prec)
+                        unit_payoffs.append(
+                            df
+                            * calculate_intrinsic_value_per_unit(
+                                option_type=contract.option_type,
+                                strike_price=contract.strike_price,
+                                expiry_price=s_term,
+                            )
+                        )
+                mean_w, _, se_w = _scaled_two_pass_mean_std_se(unit_payoffs)
+
+            z_975 = _inv_norm_cdf_working(_MC_Z_975_PROB)
+            ci_lo_w = mean_w - z_975 * se_w
+            ci_hi_w = mean_w + z_975 * se_w
+
+            est_pub = _normalize_risk_zero(_round_public_28(mean_w))
+            se_pub = _normalize_risk_zero(_round_public_28(se_w))
+            ci_lo_pub = _normalize_risk_zero(_round_public_28(ci_lo_w))
+            ci_hi_pub = _normalize_risk_zero(_round_public_28(ci_hi_w))
+            abs_diff_pub = _normalize_risk_zero(_round_public_28((est_pub - bsm_bench).copy_abs()))
+            z_score_pub = (
+                _normalize_risk_zero(_round_public_28(abs_diff_pub / se_pub))
+                if se_pub > Decimal("0")
+                else None
+            )
+    except PricingCalculationError:
+        raise
+    except (Overflow, InvalidOperation, DivisionByZero) as exc:
+        raise RiskCalculationError(
+            "Monte Carlo valuation overflows supported numerical range."
+        ) from exc
+
+    calc_at = config.calculated_at if config.calculated_at is not None else datetime.now(UTC)
+    return MonteCarloValuationResult(
+        contract_id=contract.contract_id,
+        option_type=contract.option_type,
+        currency=contract.currency,
+        methodology=RiskMethodology.MONTE_CARLO,
+        probability_measure=ProbabilityMeasure.RISK_NEUTRAL,
+        spot_price=spot,
+        strike_price=contract.strike_price,
+        time_to_expiration=t_exp,
+        risk_free_rate=rate,
+        volatility=vol,
+        seed=config.seed,
+        requested_paths=n_paths,
+        effective_paths=n_paths,
+        antithetic=config.antithetic,
+        independent_sample_units=n_units,
+        estimated_price=est_pub,
+        standard_error=se_pub,
+        ci_95_lower=ci_lo_pub,
+        ci_95_upper=ci_hi_pub,
+        bsm_analytical_price=bsm_bench,
+        abs_diff_vs_bsm=abs_diff_pub,
+        z_score_vs_bsm=z_score_pub,
+        calculated_at=calc_at,
+        assumptions=_MC_VALUATION_ASSUMPTIONS,
+        estimation_flags=tuple(flags),
+        warnings=(),
+    )
+
+
+def _validate_and_prepare_mc_confidence_levels(
+    confidence_levels: Sequence[Decimal | int | str],
+) -> tuple[Decimal, ...]:
+    """Validate, deduplicate, and ascend-sort requested MC VaR/ES confidence levels."""
+    if isinstance(confidence_levels, (str, bytes)) or not isinstance(confidence_levels, Sequence):
+        raise RiskValidationError("confidence_levels must be a non-empty sequence.")
+    raw = tuple(confidence_levels)
+    if len(raw) == 0:
+        raise RiskValidationError("confidence_levels must contain at least 1 confidence level.")
+    if len(raw) > MAX_MC_CONFIDENCE_LEVELS:
+        raise RiskResourceLimitError(
+            f"confidence_levels count ({len(raw)}) exceeds {MAX_MC_CONFIDENCE_LEVELS}."
+        )
+    validated = [_validate_confidence_decimal(item) for item in raw]
+    if len(set(validated)) != len(validated):
+        raise RiskConsistencyError("confidence_levels cannot contain duplicate values.")
+    return tuple(sorted(validated))
+
+
+def _build_mc_event_schedule(
+    *,
+    resolved_contexts: tuple[LegMarketContext, ...],
+    horizon: RiskHorizon,
+    max_time_steps: int,
+    work_prec: int,
+) -> tuple[
+    tuple[Decimal, ...],
+    tuple[Decimal, ...],
+    list[int],
+    dict[int, list[tuple[int, Decimal]]],
+    list[tuple[int, Decimal]],
+    bool,
+]:
+    """Construct chronological event times & partition strategy legs without double-counting."""
+    vol_divisor = (
+        _CALENDAR_DAYS_PER_YEAR
+        if horizon.day_count == HorizonDayCount.ACT_365
+        else _TRADING_DAYS_PER_YEAR
+    )
+    cal_days = horizon.calendar_days if horizon.calendar_days is not None else horizon.value
+
+    exact_ctx = Context(
+        prec=_EXACT_COMPARE_PRECISION,
+        rounding=ROUND_HALF_EVEN,
+        Emin=MIN_EMIN,
+        Emax=MAX_EMAX,
+        traps=_WORKING_TRAPS,
+    )
+
+    t0_settled: list[int] = []
+    event_settled_raw: list[tuple[int, Decimal]] = []  # (leg_idx, T_i_cal)
+    active_legs: list[tuple[int, Decimal]] = []  # (leg_idx, T_rem_cal)
+
+    try:
+        with localcontext(exact_ctx):
+            h_vol_w = horizon.value / vol_divisor
+            if horizon.include_theta_carry and cal_days > Decimal("0"):
+                h_cal_w = cal_days / _CALENDAR_DAYS_PER_YEAR
+                unique_event_times_set: set[Decimal] = {h_cal_w}
+                for idx, l_ctx in enumerate(resolved_contexts):
+                    t0 = l_ctx.time_to_expiration
+                    if t0 == Decimal("0"):
+                        t0_settled.append(idx)
+                    elif _CALENDAR_DAYS_PER_YEAR * t0 <= cal_days:
+                        unique_event_times_set.add(t0)
+                        event_settled_raw.append((idx, t0))
+                    else:
+                        active_legs.append((idx, t0 - h_cal_w))
+
+                sorted_events = tuple(sorted(unique_event_times_set))
+                if len(sorted_events) > max_time_steps:
+                    raise RiskResourceLimitError(
+                        f"Multi-expiry event step count ({len(sorted_events)}) exceeds "
+                        f"max_time_steps ({max_time_steps})."
+                    )
+                event_index_by_time = {t_val: e_idx for e_idx, t_val in enumerate(sorted_events)}
+                dt_vols: list[Decimal] = []
+                prev_t = Decimal("0")
+                for t_val in sorted_events:
+                    dt_cal = t_val - prev_t
+                    dt_vols.append(h_vol_w * (dt_cal / h_cal_w))
+                    prev_t = t_val
+
+                settled_at_event: dict[int, list[tuple[int, Decimal]]] = {
+                    e_idx: [] for e_idx in range(len(sorted_events))
+                }
+                for leg_idx, t0 in event_settled_raw:
+                    e_idx = event_index_by_time[t0]
+                    carry_dt = h_cal_w - t0
+                    r_i = resolved_contexts[leg_idx].risk_free_rate
+                    carry_factor = (
+                        _ONE
+                        if carry_dt == Decimal("0")
+                        else _exp_working(r_i * carry_dt, work_prec)
+                    )
+                    settled_at_event[e_idx].append((leg_idx, carry_factor))
+
+                return (
+                    sorted_events,
+                    tuple(dt_vols),
+                    t0_settled,
+                    settled_at_event,
+                    active_legs,
+                    False,
+                )
+
+            # Instantaneous volatility horizon (include_theta_carry=False or calendar_days == 0)
+            for idx, l_ctx in enumerate(resolved_contexts):
+                t0 = l_ctx.time_to_expiration
+                if t0 == Decimal("0"):
+                    t0_settled.append(idx)
+                elif not horizon.include_theta_carry and horizon.value >= vol_divisor * t0:
+                    raise RiskConsistencyError(
+                        f"Monte Carlo horizon ({horizon.value}/{vol_divisor} yr) meets or exceeds "
+                        f"leg {idx} time_to_expiration ({t0} yr) with include_theta_carry=False; "
+                        "enable include_theta_carry=True with calendar_days for expiry settlement."
+                    )
+                else:
+                    active_legs.append((idx, t0))
+
+            return (
+                (),
+                (h_vol_w,),
+                t0_settled,
+                {},
+                active_legs,
+                True,
+            )
+    except (Overflow, InvalidOperation, DivisionByZero) as exc:
+        raise RiskCalculationError(
+            "Monte Carlo event schedule construction overflows supported Decimal range."
+        ) from exc
+
+
+def calculate_monte_carlo_var_es(
+    target: OptionPosition | Strategy,
+    *,
+    spot_price: Decimal | int | str,
+    leg_contexts: LegMarketContext | Sequence[LegMarketContext] | Mapping[str, LegMarketContext],
+    mc_config: MonteCarloConfig,
+    confidence_levels: Sequence[Decimal | int | str],
+    allow_stale_contexts: bool = False,
+) -> MonteCarloRiskResult:
+    """Calculate physical-measure Monte Carlo MTM VaR, ES, and path diagnostics.
+
+    Requires `ProbabilityMeasure.PHYSICAL` with explicit `mc_config.annualized_drift`,
+    `mc_config.underlying_volatility`, and `mc_config.horizon`. Supports multi-expiry calendar
+    and diagonal strategies via chronological event stepping with Phase 2 expiry settlement
+    compounded forward to `horizon.calendar_years` and Phase 4 BSM horizon revaluation for active
+    legs. Enforces bounded compute/path resource limits prior to simulation.
+    """
+    if not isinstance(mc_config, MonteCarloConfig):
+        raise RiskValidationError("mc_config must be a MonteCarloConfig instance.")
+    if mc_config.probability_measure != ProbabilityMeasure.PHYSICAL:
+        raise RiskConsistencyError(
+            "calculate_monte_carlo_var_es requires probability_measure=PHYSICAL; "
+            "risk-neutral drift cannot be substituted silently for real-world VaR/ES."
+        )
+    if mc_config.annualized_drift is None:
+        raise RiskConsistencyError(
+            "PHYSICAL Monte Carlo VaR/ES requires explicit annualized_drift."
+        )
+    if mc_config.underlying_volatility is None:
+        raise RiskConsistencyError(
+            "Monte Carlo VaR/ES requires explicit mc_config.underlying_volatility."
+        )
+    if mc_config.horizon is None:
+        raise RiskConsistencyError("Monte Carlo VaR/ES requires explicit mc_config.horizon.")
+
+    sorted_alphas = _validate_and_prepare_mc_confidence_levels(confidence_levels)
+    strategy, spot, resolved_contexts, used_stale, base_prec = _prepare_strategy_contexts_for_var(
+        target=target,
+        spot_price=spot_price,
+        leg_contexts=leg_contexts,
+        allow_stale_contexts=allow_stale_contexts,
+    )
+
+    mu = mc_config.annualized_drift
+    sigma_s = mc_config.underlying_volatility
+    horizon = mc_config.horizon
+    extra_dec: list[Decimal] = [mu, sigma_s, horizon.value, *sorted_alphas]
+    if horizon.calendar_days is not None:
+        extra_dec.append(horizon.calendar_days)
+    work_prec = max(58, base_prec, _invariant_precision(*extra_dec))
+
+    event_times_cal, dt_vols, t0_settled, settled_at_event, active_legs, is_instant = (
+        _build_mc_event_schedule(
+            resolved_contexts=resolved_contexts,
+            horizon=horizon,
+            max_time_steps=mc_config.max_time_steps,
+            work_prec=work_prec,
+        )
+    )
+
+    # Resource cap check strictly BEFORE allocation or RNG generation
+    n_paths = mc_config.num_paths
+    n_steps = len(dt_vols)
+    expiry_only_single_step = not is_instant and len(active_legs) == 0 and len(event_times_cal) == 1
+    path_limit = MAX_MC_EXPIRY_PATHS if expiry_only_single_step else MAX_MC_HORIZON_PATHS
+    if n_paths > path_limit:
+        raise RiskResourceLimitError(
+            f"num_paths ({n_paths}) exceeds Monte Carlo simulation limit ({path_limit})."
+        )
+    compute_ops = n_paths * max(1, n_steps) * len(strategy.legs)
+    if compute_ops > MAX_MC_COMPUTE_OPS:
+        raise RiskResourceLimitError(
+            f"Monte Carlo compute budget ({compute_ops} leg-step evaluations) exceeds "
+            f"maximum ({MAX_MC_COMPUTE_OPS})."
+        )
+
+    base_times = tuple(l_ctx.time_to_expiration for l_ctx in resolved_contexts)
+    base_settled = tuple(t == Decimal("0") for t in base_times)
+    v0_w = _evaluate_strategy_mtm_value_working(
+        strategy=strategy,
+        spot=spot,
+        resolved_contexts=resolved_contexts,
+        times_work=base_times,
+        settled_flags=base_settled,
+        work_prec=work_prec,
+    )
+
+    n_units = n_paths // 2 if mc_config.antithetic else n_paths
+    cal_days = horizon.calendar_days if horizon.calendar_days is not None else horizon.value
+    h_cal_w = (
+        Decimal("0")
+        if (not horizon.include_theta_carry or cal_days == Decimal("0"))
+        else cal_days / _CALENDAR_DAYS_PER_YEAR
+    )
+
+    try:
+        with localcontext(_math_work_context(work_prec)):
+            # Precompute constant t0 settled value compounded forward if any leg began at T=0
+            t0_compounded_val = Decimal("0")
+            for idx in t0_settled:
+                leg = strategy.legs[idx]
+                l_ctx = resolved_contexts[idx]
+                pay0 = calculate_contract_expiry_payoff(
+                    contract=leg.contract,
+                    expiry_price=spot,
+                    quantity=leg.quantity,
+                    direction=leg.direction,
+                )
+                cf_mult = (
+                    _ONE
+                    if h_cal_w == Decimal("0")
+                    else _exp_working(l_ctx.risk_free_rate * h_cal_w, work_prec)
+                )
+                t0_compounded_val = t0_compounded_val + pay0 * cf_mult
+
+            drift_steps = [(mu - _HALF * sigma_s * sigma_s) * dt_v for dt_v in dt_vols]
+            diff_steps = [
+                Decimal("0") if sigma_s == Decimal("0") else sigma_s * dt_v.sqrt()
+                for dt_v in dt_vols
+            ]
+
+            def _eval_active_horizon_bsm(spot_h: Decimal) -> Decimal:
+                total_act = Decimal("0")
+                for leg_idx, rem_t in active_legs:
+                    leg = strategy.legs[leg_idx]
+                    l_ctx = resolved_contexts[leg_idx]
+                    u_h = calculate_bsm_contract_price(
+                        contract=leg.contract,
+                        spot_price=spot_h,
+                        time_to_expiration=rem_t,
+                        risk_free_rate=l_ctx.risk_free_rate,
+                        volatility=l_ctx.volatility,
+                    ).theoretical_price
+                    dir_sign = _ONE if leg.direction == PositionDirection.LONG else -_ONE
+                    total_act = total_act + dir_sign * leg.quantity * leg.contract.multiplier * u_h
+                return total_act
+
+            losses_work: list[Decimal] = []
+            unit_pnls: list[Decimal] = []
+
+            if sigma_s == Decimal("0"):
+                s_det = spot
+                v_h_det = t0_compounded_val
+                for step_idx, d_step in enumerate(drift_steps):
+                    s_det = s_det * _exp_working(d_step, work_prec)
+                    for leg_idx, carry_f in settled_at_event.get(step_idx, ()):
+                        leg = strategy.legs[leg_idx]
+                        v_h_det = v_h_det + carry_f * calculate_contract_expiry_payoff(
+                            contract=leg.contract,
+                            expiry_price=s_det,
+                            quantity=leg.quantity,
+                            direction=leg.direction,
+                        )
+                v_h_det = v_h_det + _eval_active_horizon_bsm(s_det)
+                pnl_det = v_h_det - v0_w
+                loss_det = -pnl_det
+                losses_work = [loss_det] * n_paths
+                unit_pnls = [pnl_det] * n_units
+            else:
+                uniforms = _generate_dyadic_uniforms(mc_config.seed, n_units * n_steps)
+                u_idx = 0
+                for _ in range(n_units):
+                    if mc_config.antithetic:
+                        s_p = spot
+                        s_m = spot
+                        v_p = t0_compounded_val
+                        v_m = t0_compounded_val
+                        for step_idx in range(n_steps):
+                            z_step = _inv_norm_cdf_mc(uniforms[u_idx])
+                            u_idx += 1
+                            d_s = drift_steps[step_idx]
+                            v_s = diff_steps[step_idx] * z_step
+                            s_p = s_p * _exp_working(d_s + v_s, work_prec)
+                            s_m = s_m * _exp_working(d_s - v_s, work_prec)
+                            for leg_idx, carry_f in settled_at_event.get(step_idx, ()):
+                                leg = strategy.legs[leg_idx]
+                                v_p = v_p + carry_f * calculate_contract_expiry_payoff(
+                                    contract=leg.contract,
+                                    expiry_price=s_p,
+                                    quantity=leg.quantity,
+                                    direction=leg.direction,
+                                )
+                                v_m = v_m + carry_f * calculate_contract_expiry_payoff(
+                                    contract=leg.contract,
+                                    expiry_price=s_m,
+                                    quantity=leg.quantity,
+                                    direction=leg.direction,
+                                )
+                        v_p = v_p + _eval_active_horizon_bsm(s_p)
+                        v_m = v_m + _eval_active_horizon_bsm(s_m)
+                        pnl_p = v_p - v0_w
+                        pnl_m = v_m - v0_w
+                        losses_work.append(-pnl_p)
+                        losses_work.append(-pnl_m)
+                        unit_pnls.append(_HALF * (pnl_p + pnl_m))
+                    else:
+                        s_p = spot
+                        v_p = t0_compounded_val
+                        for step_idx in range(n_steps):
+                            z_step = _inv_norm_cdf_mc(uniforms[u_idx])
+                            u_idx += 1
+                            s_p = s_p * _exp_working(
+                                drift_steps[step_idx] + diff_steps[step_idx] * z_step,
+                                work_prec,
+                            )
+                            for leg_idx, carry_f in settled_at_event.get(step_idx, ()):
+                                leg = strategy.legs[leg_idx]
+                                v_p = v_p + carry_f * calculate_contract_expiry_payoff(
+                                    contract=leg.contract,
+                                    expiry_price=s_p,
+                                    quantity=leg.quantity,
+                                    direction=leg.direction,
+                                )
+                        v_p = v_p + _eval_active_horizon_bsm(s_p)
+                        pnl_p = v_p - v0_w
+                        losses_work.append(-pnl_p)
+                        unit_pnls.append(pnl_p)
+
+            mean_pnl_w, _, se_mean_w = _scaled_two_pass_mean_std_se(unit_pnls)
+            path_pnls_w = [-loss_val for loss_val in losses_work]
+            _, path_std_w, _ = _scaled_two_pass_mean_std_se(path_pnls_w)
+    except PricingCalculationError:
+        raise
+    except (Overflow, InvalidOperation, DivisionByZero) as exc:
+        raise RiskCalculationError(
+            "Monte Carlo horizon risk simulation overflows supported numerical range."
+        ) from exc
+
+    # Reuse Stage 8.4 sorted empirical quantile & ES calculations without retaining raw path lists
+    with localcontext(
+        Context(
+            prec=_EXACT_COMPARE_PRECISION,
+            rounding=ROUND_HALF_EVEN,
+            Emin=MIN_EMIN,
+            Emax=MAX_EMAX,
+            traps=_WORKING_TRAPS,
+        )
+    ):
+        sorted_clean_losses = sorted(_normalize_risk_zero(l_val) for l_val in losses_work)
+
+    var_es_items = tuple(
+        _compute_empirical_var_es_from_sorted(
+            sorted_losses=sorted_clean_losses,
+            alpha=alpha,
+            method=mc_config.quantile_method,
+        )
+        for alpha in sorted_alphas
+    )
+
+    settled_count = len(t0_settled) + sum(len(items) for items in settled_at_event.values())
+    active_count = len(active_legs)
+    event_times_pub = tuple(
+        _normalize_risk_zero(_round_public_28(t_ev)) for t_ev in event_times_cal
+    )
+    has_multi_expiry = len(event_times_pub) > 1
+
+    flags: list[RiskEstimationFlag] = []
+    warnings: list[CalculationWarning] = []
+    if not strategy.has_uniform_expiration:
+        flags.append(RiskEstimationFlag.NON_UNIFORM_EXPIRATION)
+    if not strategy.has_uniform_multiplier:
+        flags.append(RiskEstimationFlag.NON_UNIFORM_MULTIPLIER)
+    if settled_count > 0:
+        flags.append(RiskEstimationFlag.AT_EXPIRATION_BOUNDARY)
+    if mu == Decimal("0"):
+        flags.append(RiskEstimationFlag.PHYSICAL_DRIFT_ASSUMED_ZERO)
+    if used_stale:
+        flags.append(RiskEstimationFlag.STALE_INPUT_ALLOWED)
+        warnings.append(
+            CalculationWarning(
+                warning_code="STALE_MARKET_CONTEXT_ALLOWED",
+                message="Monte Carlo VaR evaluated with one or more STALE leg market contexts.",
+            )
+        )
+    min_tail_weight = min(item.tail_effective_weight for item in var_es_items)
+    if min_tail_weight < _TAIL_MIN_EFFECTIVE_OBS:
+        flags.append(RiskEstimationFlag.INSUFFICIENT_TAIL_OBSERVATIONS)
+        warnings.append(
+            CalculationWarning(
+                warning_code="INSUFFICIENT_TAIL_OBSERVATIONS",
+                message=(
+                    f"Effective tail sample count ((1 - alpha) * N = {min_tail_weight}) is below 5."
+                ),
+            )
+        )
+
+    calc_at = mc_config.calculated_at if mc_config.calculated_at is not None else datetime.now(UTC)
+    status = CalculationStatus.WARNING if warnings else CalculationStatus.SUCCESS
+    data_quality = DataQualityStatus.STALE if used_stale else DataQualityStatus.VALID
+
+    metadata = RiskResultMetadata(
+        result_id=f"mc-var-{strategy.strategy_id}",
+        currency=strategy.legs[0].contract.currency,
+        status=status,
+        data_quality=data_quality,
+        calculation=RiskCalculationMetadata(
+            methodology=RiskMethodology.MONTE_CARLO,
+            risk_measure=RiskMeasure.EXPECTED_SHORTFALL,
+            probability_measure=ProbabilityMeasure.PHYSICAL,
+            confidence_level=sorted_alphas[-1],
+            horizon=horizon,
+            quantile_method=mc_config.quantile_method,
+            sample_size=n_paths,
+            seed=mc_config.seed,
+            calculated_at=calc_at,
+            assumptions=_MC_RISK_ASSUMPTIONS,
+            estimation_flags=tuple(flags),
+        ),
+        warnings=tuple(warnings),
+    )
+
+    return MonteCarloRiskResult(
+        strategy_id=strategy.strategy_id,
+        underlying_asset_id=strategy.legs[0].contract.underlying_asset_id,
+        currency=strategy.legs[0].contract.currency,
+        methodology=RiskMethodology.MONTE_CARLO,
+        probability_measure=ProbabilityMeasure.PHYSICAL,
+        spot_price=spot,
+        baseline_theoretical_value=_normalize_risk_zero(_round_public_28(v0_w)),
+        annualized_drift=mu,
+        underlying_volatility=sigma_s,
+        horizon=horizon,
+        horizon_years_vol=horizon.volatility_years,
+        horizon_years_calendar=horizon.calendar_years,
+        seed=mc_config.seed,
+        requested_paths=n_paths,
+        effective_paths=n_paths,
+        antithetic=mc_config.antithetic,
+        independent_sample_units=n_units,
+        quantile_method=mc_config.quantile_method,
+        confidence_levels=sorted_alphas,
+        var_es_results=var_es_items,
+        mean_mtm_pnl=_normalize_risk_zero(_round_public_28(mean_pnl_w)),
+        pnl_std_dev=_normalize_risk_zero(_round_public_28(path_std_w)),
+        standard_error_mean=_normalize_risk_zero(_round_public_28(se_mean_w)),
+        has_multi_expiry_events=has_multi_expiry,
+        event_times_calendar_years=event_times_pub,
+        settled_leg_count=settled_count,
+        active_horizon_leg_count=active_count,
         metadata=metadata,
     )

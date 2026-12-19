@@ -148,7 +148,7 @@ class TestStage84ExportsAndBoundary:
             "calculate_parametric_delta_normal_var_es",
             "calculate_parametric_delta_gamma_var_es",
         }
-        assert set(risk_mod.__all__) == expected_funcs
+        assert expected_funcs.issubset(set(risk_mod.__all__))
 
         expected_models = {
             "MAX_HISTORICAL_LOSS_OBSERVATIONS",

@@ -158,6 +158,8 @@ class TestEnumsAndExceptionsHierarchy:
             "calculate_strategy_greeks",
             "compute_empirical_var_es",
             "calculate_historical_var_es",
+            "calculate_monte_carlo_price",
+            "calculate_monte_carlo_var_es",
             "calculate_parametric_delta_normal_var_es",
             "calculate_parametric_delta_gamma_var_es",
         }
