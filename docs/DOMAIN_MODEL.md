@@ -374,3 +374,16 @@ Stage 9.3 establishes the immutable pure-`Decimal` contracts and computational l
   - `AlignmentDiagnostics` & `AlignedFactorReturns`: Synchronized factor return/change matrix indexed in canonical `RiskFactorKey` order over strictly increasing UTC period boundaries with explicit discarded-observation accounting and alignment flags (`CROSS_TIMEZONE_ALIGNMENT`, `STALE_INPUT_ALLOWED`).
   - `CovarianceConfig`, `CovarianceDiagnostics`, & `CovarianceMatrixSpec`: Validated `SAMPLE_UNBIASED` / `SAMPLE_MLE` / `EWMA` (`0 < ewma_lambda < 1`, default `0.94`, `min_observations >= 2` default `60`) configuration and symmetric $K \times K$ pure-`Decimal` covariance/correlation matrices rejecting missing correlations for positive-variance pairs and fabricated numerical correlations for zero-variance factors.
   - `CholeskyFactorResult` & `JacobiEigenResult`: Immutable factorization outputs encoding $K \times r$ Complete-Pivoted Cholesky factors ($B B^T = \Sigma$), permutation pivots, and optional $K \le 60$ Symmetric Jacobi descending eigenvalues, sign-normalized eigenvectors, effective rank, condition number, and public reconstruction/orthogonality error bounds.
+
+---
+
+## 13. Phase 9.4 Portfolio Valuation & Multi-Asset Scenario Models (`core/models/portfolio_valuation.py`)
+
+Stage 9.4 adds pure-`Decimal` portfolio market snapshots, position/strategy valuation records, lifecycle audit containers, and deterministic multi-asset/FX scenario contracts (`MAX_PORTFOLIO_SCENARIO_POINTS = 1_000`, `MAX_PORTFOLIO_SCENARIO_REVAL_OPS = 50_000`):
+
+- **Market Snapshots & Mark Distinction**:
+  - `PortfolioAssetMarketInput` & `PortfolioMarketSnapshot`: Require explicit positive spot inputs (`Decimal` or `UnderlyingQuote`), `LegMarketContext`, `FxRateQuote`, optional observed `MarketQuote`s (`use_observed_option_quotes`, `OptionMarkBasis`), optional `settlement_spot_prices` for inactive payoff inspection, timestamp checks (`<= valuation_timestamp`), and explicit quality/staleness gates (`allow_stale_inputs`, `max_quote_age_seconds`).
+  - `PositionValuationDetail`, `StrategyValuationDetail`, `InactiveHoldingRecord`, & `PortfolioValuationResult`: Pair canonical `PortfolioValuation` with position-level distinction across `unit_theoretical_value`, `unit_expiry_intrinsic_value`, `unit_current_mark`, signed market/theoretical/expiry values, initial cash flows (`gross`, `transaction_cost`, `net`), unrealized P&L, local Greeks, and non-`OPEN` historical exclusions (`included_in_active_mtm = False`).
+- **Deterministic Multi-Factor Scenario Contracts**:
+  - `AssetScenarioShock`, `CurrencyRateScenarioShock`, `FxScenarioShock`, & `PortfolioScenarioSpec`: Bound asset spot/IV shifts, per-currency rate shifts, non-base FX shifts, and `liquidity_slippage_penalty_base`, enforcing `has_statistical_probability = False` and separating `PortfolioValuationMethod.FULL_REVALUATION` from `APPROXIMATE_TAYLOR`.
+  - `PortfolioScenarioPositionOutcome`, `PortfolioScenarioStrategyOutcome`, `PortfolioScenarioAssetOutcome`, `PortfolioScenarioCurrencyOutcome`, & `PortfolioScenarioEvaluation`: Enforce hierarchical aggregation parity against `PortfolioScenarioResult` including exact `local + FX + cross == total_pnl_base` across option and cash holdings.

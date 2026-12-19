@@ -305,3 +305,18 @@ The following capabilities remain deferred to subsequent authorized phases:
 - **Complete-Pivoted Cholesky & Symmetric Jacobi**:
   - `compute_pivoted_cholesky` builds $B \in \mathbb{R}^{K \times r}$ ($B B^T = \Sigma$) in canonical factor order with zero diagonal jitter, scans unpivoted Schur residuals $R_{uv} = \Sigma_{uv} - \sum_{s<r} B_{us}B_{vs}$ upon stopping so indefinite matrices (including zero-diagonal traps) fail explicitly with `RiskCalculationError`.
   - `compute_jacobi_eigendecomposition` supports $K \le 60$ using exact algebraic Givens updates ($t = \operatorname{sgn}(\tau)/(|\tau| + \sqrt{1+\tau^2})$) within `prec >= 80` isolated `ROUND_HALF_EVEN` arithmetic without trigonometric calls or indefinite projection; singular PSD matrices report `condition_number=None` alongside `SINGULAR_COVARIANCE_MATRIX`.
+
+---
+
+## 11. Phase 9.4 Portfolio Valuation & Multi-Asset Scenarios (`core/portfolio_risk.py`)
+
+- **Ownership, Lifecycle & Valuation Separation**:
+  - Only active `OPEN` standalone positions and `OPEN` strategies enter forward MTM valuation and Greeks aggregation; `CLOSING` strategies with `OPEN` member legs raise `PortfolioConsistencyError`. Closed/expired/exercised/assigned holdings remain excluded from MTM and recorded in `InactiveHoldingRecord`.
+  - Preserves strict separation among theoretical BSM value, expiry payoff (`calculate_contract_expiry_payoff` at $T=0$), observed market quote mark, initial signed premium cash flow (`-total_entry_premium` LONG / `+total_entry_premium` SHORT), transaction costs, unrealized P&L, and explicit `PortfolioCashBalance` entries.
+- **Local-Before-FX Translation & Cross-Term Identity**:
+  - All European option legs are valued in `contract.currency == asset.currency` first (never pre-scaling strike or spot by FX), then translated once to `portfolio.base_currency` via correctly oriented `FxRateQuote` (`quote_currency == portfolio.base_currency`; reversed pairs raise `CurrencyMismatchError`; missing foreign FX raises `MissingRiskMarketDataError`).
+  - Scenario P&L preserves the exact discrete identity over options plus cash balances in every currency $c$:
+    $$\Delta V_{\text{base}} = \sum_{c}\left[FX_{c,0}\Delta V_c + (FX_{c,s} - FX_{c,0})V_{c,0} + (FX_{c,s} - FX_{c,0})\Delta V_c\right]$$
+- **Full Revaluation vs. Approximate Taylor & Deferrals**:
+  - `FULL_REVALUATION` reprices all contracts via Phase 4 BSM or Phase 2 expiry payoff at `horizon_calendar_days / 365 == T_0`; `APPROXIMATE_TAYLOR` applies second-order local Taylor deltas plus FX translation, emits `TAYLOR_CROSS_TERMS_OMITTED`, and discloses `CANONICAL_OMITTED_CROSS_TERMS` + `approximation_note`.
+  - Portfolio Historical/Parametric/MC VaR & ES, component/incremental attribution, stress suites, persistence, UI, and execution remain deferred to Stages 9.5–9.7.

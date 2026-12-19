@@ -340,3 +340,18 @@ class CovarianceEstimatorKind(StrEnum):
     SAMPLE_UNBIASED = "SAMPLE_UNBIASED"
     SAMPLE_MLE = "SAMPLE_MLE"
     EWMA = "EWMA"
+
+
+class OptionMarkBasis(StrEnum):
+    """Basis used to determine an active option position's current market value mark."""
+
+    THEORETICAL_BSM = "THEORETICAL_BSM"
+    EXPIRY_SETTLEMENT = "EXPIRY_SETTLEMENT"
+    OBSERVED_MARKET_QUOTE = "OBSERVED_MARKET_QUOTE"
+
+
+class PortfolioValuationMethod(StrEnum):
+    """Revaluation methodology applied to deterministic multi-asset portfolio scenarios."""
+
+    FULL_REVALUATION = "FULL_REVALUATION"
+    APPROXIMATE_TAYLOR = "APPROXIMATE_TAYLOR"
