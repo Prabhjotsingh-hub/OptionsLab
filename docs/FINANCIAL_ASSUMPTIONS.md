@@ -265,3 +265,16 @@ The following capabilities remain deferred to subsequent authorized phases:
   - Uses baseline `StrategyGreeksSummary` units (`delta` per `+1.00` spot, `gamma` curvature, `vega` per `1.00` decimal vol, `theta = -dV/dT = dV/dt` per `1.00` year, `rho` per `1.00` decimal rate):
     $$\Delta P \approx \Delta_{\text{net}}\,\Delta S + \tfrac{1}{2}\Gamma_{\text{net}}(\Delta S)^2 + \sum_{i} \mathcal{V}_i\,\Delta\sigma_i + \Theta_{\text{net}}\,\Delta t + \rho_{\text{net}}\,\Delta r$$
   - Cross terms (`Vanna`, `Volga`, `Charm`, `Veta`, `Vera`) and higher-order derivatives are explicitly omitted and documented in `omitted_cross_terms` and `higher_order_residual = mark_to_model_pnl - total_estimated_pnl`.
+
+## 8. Phase 8 (Stage 8.4) VaR & Expected Shortfall Conventions (`core/risk.py`)
+
+- **Loss Sign & Cash-Flow Convention**: Portfolio loss is strictly $L = V_0 - V_{\text{future}} = -\text{PnL}_{\text{MTM}}$. Entry premiums and transaction costs are excluded from MTM VaR/ES; profitable tails yield negative `var_loss`/`expected_shortfall_loss` without clamping to zero.
+- **Empirical Quantiles & Coherent Expected Shortfall (`compute_empirical_var_es`)**:
+  - `EMPIRICAL_LOWER`: Order statistic $k^* = \lceil \alpha N \rceil$ paired with exact Acerbi–Tasche convex tail weighting $\text{ES}_\alpha = \frac{(k^* - \alpha N)L_{(k^*)} + \sum_{i=k^*+1}^N L_{(i)}}{(1 - \alpha)N}$, guaranteeing $\text{ES}_\alpha \ge \text{VaR}_\alpha$ for all sample sizes and fractional $(1-\alpha)N$.
+  - `LINEAR_TYPE_7`: Hyndman–Fan Type 7 piecewise-linear quantile $1 + \alpha(N - 1)$ paired with the exact integral $\frac{1}{1-\alpha}\int_\alpha^1 q_{\text{T7}}(p)\,dp$ over linear knot segments.
+- **Historical Simulation (`calculate_historical_var_es`)**: Full BSM / Phase-2 expiry revaluation over exact historical spot ratios $S_0(P_{\text{end}}/P_{\text{start}})$ or 55-digit `Decimal.exp()` compounded return blocks (`NON_OVERLAPPING` default vs. explicit `ROLLING_OVERLAPPING` with `OVERLAPPING_HORIZON_RETURNS` warning). Emits `INSUFFICIENT_TAIL_OBSERVATIONS` whenever $(1-\alpha)N < 5$. Rejects `h_cal > min_leg_T` (`RiskConsistencyError`) and settles cleanly at exact `h_cal == T_leg`.
+- **Parametric Delta-Normal & Exact 1D Quadratic Delta-Gamma (`calculate_parametric_delta_normal_var_es`, `calculate_parametric_delta_gamma_var_es`)**:
+  - Enforces strict interior horizons $h < \min_i T_{i,0}$ (`RiskConsistencyError` on $\ge$).
+  - Inverse standard normal $\Phi^{-1}(p)$ evaluated purely in 55–60 digit `Decimal` via Wichura AS 241 / asymptotic tail seeding plus Halley–bisection refinement against `_norm_cdf_working`.
+  - Delta-Normal emits `ZERO_DELTA_GAMMA_WARNING` when $\Delta_{\text{net}} = 0$.
+  - Delta-Gamma solves the exact 1D quadratic distribution $L(Z) = q_0 + q_1 Z + q_2 Z^2$ via Anderson-bracketed Newton/bisection radial solvers over disconnected convex ($q_2 > 0$) or bounded concave ($q_2 < 0$) tail regions, preserves quadratic $q_2 Z^2$ curvature in near-linear $|Z^*| > 50$ limits without silent Delta-Normal fallback, raises `RiskCalculationError` on convergence/residual failure, and emits `PARABOLA_EXTRAPOLATION_WARNING` when $|Z^*| < 5$ or implied tail spot reaches $\le 0$.

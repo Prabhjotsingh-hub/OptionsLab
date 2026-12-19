@@ -20,6 +20,7 @@ from core.enums import (
     DataQualityStatus,
     EmpiricalQuantileMethod,
     HorizonDayCount,
+    MultiPeriodReturnMode,
     OptionType,
     PositionDirection,
     ProbabilityMeasure,
@@ -63,6 +64,7 @@ from core.validators import (
 MAX_RISK_DECIMAL_SIGNIFICAND_DIGITS: int = MAX_GREEKS_DECIMAL_SIGNIFICAND_DIGITS
 MAX_STRATEGY_RISK_LEGS: int = 1_000
 MAX_MONTE_CARLO_SAMPLE_SIZE: int = 50_000
+MAX_HISTORICAL_LOSS_OBSERVATIONS: int = 25_000
 
 _TRADING_DAYS_PER_YEAR = Decimal("252")
 _MIN_CONFIDENCE = Decimal("0")
@@ -764,14 +766,457 @@ class StrategyGreeksSummary(BaseModel):
         return _scale_risk_property(self.net_rho, _PERCENT_DIVISOR)
 
 
+def _normalize_risk_zero(value: Decimal) -> Decimal:
+    return value.copy_abs() if value == Decimal("0") else value
+
+
+def _validate_confidence_decimal(value: object) -> Decimal:
+    alpha = _validate_strict_risk_decimal(value, "confidence_level")
+    if alpha <= _MIN_CONFIDENCE or alpha >= _MAX_CONFIDENCE:
+        raise RiskValidationError(
+            f"confidence_level must satisfy 0 < confidence_level < 1; received {alpha}."
+        )
+    return alpha
+
+
+class EmpiricalVarEsResult(BaseModel):
+    """Result returned by `compute_empirical_var_es` on a discrete sample of losses."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    quantile_method: EmpiricalQuantileMethod
+    confidence_level: Decimal
+    sample_size: int
+    tail_order_index: int | None = None
+    tail_effective_weight: Decimal
+    var_loss: Decimal
+    expected_shortfall_loss: Decimal
+    min_loss: Decimal
+    max_loss: Decimal
+
+    @field_validator("confidence_level", mode="before")
+    @classmethod
+    def _validate_alpha(cls, value: object) -> Decimal:
+        return _validate_confidence_decimal(value)
+
+    @field_validator("sample_size", mode="before")
+    @classmethod
+    def _validate_n(cls, value: object) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise RiskValidationError("sample_size must be a positive integer (>= 1).")
+        if value > MAX_HISTORICAL_LOSS_OBSERVATIONS:
+            raise RiskResourceLimitError(
+                f"sample_size ({value}) exceeds maximum ({MAX_HISTORICAL_LOSS_OBSERVATIONS})."
+            )
+        return value
+
+    @field_validator("tail_order_index", mode="before")
+    @classmethod
+    def _validate_k_star(cls, value: object) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise RiskValidationError("tail_order_index must be >= 1 when present.")
+        return value
+
+    @field_validator("tail_effective_weight", mode="before")
+    @classmethod
+    def _validate_weight(cls, value: object) -> Decimal:
+        return _validate_positive_risk_decimal(value, "tail_effective_weight")
+
+    @field_validator("var_loss", "expected_shortfall_loss", "min_loss", "max_loss", mode="before")
+    @classmethod
+    def _validate_losses(cls, value: object, info: object) -> Decimal:
+        return _normalize_risk_zero(
+            _validate_strict_risk_decimal(value, getattr(info, "field_name", "loss"))
+        )
+
+    @model_validator(mode="after")
+    def _validate_empirical_invariants(self) -> EmpiricalVarEsResult:
+        if self.quantile_method == EmpiricalQuantileMethod.EMPIRICAL_LOWER:
+            if self.tail_order_index is None or self.tail_order_index > self.sample_size:
+                raise RiskConsistencyError(
+                    "EMPIRICAL_LOWER requires tail_order_index in [1, sample_size]."
+                )
+        elif self.tail_order_index is not None:
+            raise RiskConsistencyError(
+                "LINEAR_TYPE_7 cannot specify discrete order-statistic tail_order_index."
+            )
+
+        if self.min_loss > self.max_loss:
+            raise RiskConsistencyError("min_loss cannot exceed max_loss.")
+
+        prec = _invariant_precision(
+            self.var_loss, self.expected_shortfall_loss, self.min_loss, self.max_loss
+        )
+        with _invariant_validation_context(prec):
+            ulp_tol = _safe_upper_add(
+                _output_rounding_bound(self.expected_shortfall_loss),
+                _output_rounding_bound(self.var_loss),
+            )
+            if self.expected_shortfall_loss + ulp_tol < self.var_loss:
+                raise RiskConsistencyError(
+                    f"expected_shortfall_loss ({self.expected_shortfall_loss}) cannot be less "
+                    f"than var_loss ({self.var_loss})."
+                )
+            min_tol = _safe_upper_add(
+                _output_rounding_bound(self.min_loss), _output_rounding_bound(self.var_loss)
+            )
+            if self.var_loss + min_tol < self.min_loss:
+                raise RiskConsistencyError("var_loss cannot lie below min_loss.")
+            max_tol = _safe_upper_add(
+                _output_rounding_bound(self.expected_shortfall_loss),
+                _output_rounding_bound(self.max_loss),
+            )
+            if self.expected_shortfall_loss > self.max_loss + max_tol:
+                raise RiskConsistencyError("expected_shortfall_loss cannot exceed max_loss.")
+        return self
+
+
+class HistoricalPriceSeriesInput(BaseModel):
+    """Explicit positive equally spaced historical price series wrapper."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    prices: tuple[Decimal, ...]
+    equally_spaced_confirmed: bool
+
+    @field_validator("equally_spaced_confirmed", mode="before")
+    @classmethod
+    def _validate_spacing_confirmed(cls, value: object) -> bool:
+        flag = _validate_strict_bool(value, "equally_spaced_confirmed")
+        if not flag:
+            raise RiskValidationError(
+                "equally_spaced_confirmed must be True; Historical Simulation requires equally "
+                "spaced chronological prices."
+            )
+        return flag
+
+    @field_validator("prices", mode="before")
+    @classmethod
+    def _validate_prices_seq(cls, value: object) -> tuple[Decimal, ...]:
+        if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+            raise RiskValidationError("prices must be a sequence of positive Decimal values.")
+        raw = tuple(value)
+        if len(raw) < 2:
+            raise RiskValidationError(
+                f"HistoricalPriceSeriesInput requires >= 2 prices; received {len(raw)}."
+            )
+        if len(raw) > MAX_HISTORICAL_LOSS_OBSERVATIONS:
+            raise RiskResourceLimitError(
+                f"Price series length ({len(raw)}) exceeds maximum "
+                f"({MAX_HISTORICAL_LOSS_OBSERVATIONS})."
+            )
+        return tuple(_validate_positive_risk_decimal(v, f"prices[{i}]") for i, v in enumerate(raw))
+
+
+class HistoricalReturnSeriesInput(BaseModel):
+    """Explicit chronological single-period continuously compounded log-return series wrapper."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    log_returns: tuple[Decimal, ...]
+
+    @field_validator("log_returns", mode="before")
+    @classmethod
+    def _validate_returns_seq(cls, value: object) -> tuple[Decimal, ...]:
+        if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+            raise RiskValidationError("log_returns must be a sequence of Decimal values.")
+        raw = tuple(value)
+        if len(raw) < 1:
+            raise RiskValidationError("HistoricalReturnSeriesInput requires >= 1 log return.")
+        if len(raw) > MAX_HISTORICAL_LOSS_OBSERVATIONS:
+            raise RiskResourceLimitError(
+                f"log_returns length ({len(raw)}) exceeds maximum "
+                f"({MAX_HISTORICAL_LOSS_OBSERVATIONS})."
+            )
+        return tuple(
+            _normalize_risk_zero(_validate_strict_risk_decimal(v, f"log_returns[{i}]"))
+            for i, v in enumerate(raw)
+        )
+
+
+class HistoricalVarConfig(BaseModel):
+    """Validated configuration for Historical Simulation full-revaluation VaR & ES."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    confidence_level: Decimal
+    horizon: RiskHorizon
+    bar_horizon_steps: int = 1
+    return_mode: MultiPeriodReturnMode = MultiPeriodReturnMode.NON_OVERLAPPING
+    quantile_method: EmpiricalQuantileMethod = EmpiricalQuantileMethod.EMPIRICAL_LOWER
+    min_return_observations: int = 20
+    calculated_at: datetime | None = None
+
+    @field_validator("confidence_level", mode="before")
+    @classmethod
+    def _validate_alpha(cls, value: object) -> Decimal:
+        return _validate_confidence_decimal(value)
+
+    @field_validator("bar_horizon_steps", mode="before")
+    @classmethod
+    def _validate_steps(cls, value: object) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise RiskValidationError("bar_horizon_steps must be a positive integer (>= 1).")
+        if value > MAX_HISTORICAL_LOSS_OBSERVATIONS:
+            raise RiskResourceLimitError(
+                f"bar_horizon_steps ({value}) exceeds maximum ({MAX_HISTORICAL_LOSS_OBSERVATIONS})."
+            )
+        return value
+
+    @field_validator("min_return_observations", mode="before")
+    @classmethod
+    def _validate_min_obs(cls, value: object) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 2:
+            raise RiskValidationError(
+                "min_return_observations must be an integer >= 2 for historical VaR."
+            )
+        if value > MAX_HISTORICAL_LOSS_OBSERVATIONS:
+            raise RiskResourceLimitError(
+                f"min_return_observations ({value}) exceeds maximum "
+                f"({MAX_HISTORICAL_LOSS_OBSERVATIONS})."
+            )
+        return value
+
+    @field_validator("calculated_at", mode="before")
+    @classmethod
+    def _validate_calc_at(cls, value: object) -> datetime | None:
+        if value is None:
+            return None
+        return validate_utc_timestamp(value, "calculated_at")
+
+
+class ParametricVarConfig(BaseModel):
+    """Validated configuration for Parametric Delta-Normal and Exact Delta-Gamma VaR & ES."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    confidence_level: Decimal
+    horizon: RiskHorizon
+    underlying_volatility: Decimal
+    underlying_drift: Decimal
+    calculated_at: datetime | None = None
+
+    @field_validator("confidence_level", mode="before")
+    @classmethod
+    def _validate_alpha(cls, value: object) -> Decimal:
+        return _validate_confidence_decimal(value)
+
+    @field_validator("underlying_volatility", mode="before")
+    @classmethod
+    def _validate_vol(cls, value: object) -> Decimal:
+        return _validate_positive_risk_decimal(value, "underlying_volatility")
+
+    @field_validator("underlying_drift", mode="before")
+    @classmethod
+    def _validate_drift(cls, value: object) -> Decimal:
+        return _normalize_risk_zero(_validate_strict_risk_decimal(value, "underlying_drift"))
+
+    @field_validator("calculated_at", mode="before")
+    @classmethod
+    def _validate_calc_at(cls, value: object) -> datetime | None:
+        if value is None:
+            return None
+        return validate_utc_timestamp(value, "calculated_at")
+
+
+class VarEsResult(BaseModel):
+    """Unified finite-horizon Value at Risk and Expected Shortfall result model.
+
+    Loss sign convention: `L = V_0 - V_future = -PnL_MTM`. Positive values represent
+    mark-to-model tail losses in `currency`; negative values represent tail gains without
+    silent clamping. Distinct from deterministic stress loss and Phase 2/3 expiry max loss.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    methodology: RiskMethodology
+    currency: str
+    confidence_level: Decimal
+    horizon: RiskHorizon
+    horizon_years_vol: Decimal
+    horizon_years_calendar: Decimal
+    spot_price: Decimal
+    baseline_theoretical_value: Decimal
+    var_loss: Decimal
+    expected_shortfall_loss: Decimal
+    quantile_method: EmpiricalQuantileMethod | None = None
+    sample_size: int | None = None
+    tail_effective_weight: Decimal | None = None
+    historical_losses: tuple[Decimal, ...] | None = None
+    probability_measure: ProbabilityMeasure | None = None
+    baseline_greeks: StrategyGreeksSummary | None = None
+    metadata: RiskResultMetadata
+
+    @field_validator("currency", mode="before")
+    @classmethod
+    def _validate_ccy(cls, value: object) -> str:
+        return validate_currency_code(value, "currency")
+
+    @field_validator("confidence_level", mode="before")
+    @classmethod
+    def _validate_alpha(cls, value: object) -> Decimal:
+        return _validate_confidence_decimal(value)
+
+    @field_validator("horizon_years_vol", "spot_price", mode="before")
+    @classmethod
+    def _validate_pos_fields(cls, value: object, info: object) -> Decimal:
+        return _validate_positive_risk_decimal(value, getattr(info, "field_name", "value"))
+
+    @field_validator("horizon_years_calendar", mode="before")
+    @classmethod
+    def _validate_non_neg_hcal(cls, value: object) -> Decimal:
+        return _normalize_risk_zero(
+            _validate_non_negative_risk_decimal(value, "horizon_years_calendar")
+        )
+
+    @field_validator(
+        "baseline_theoretical_value",
+        "var_loss",
+        "expected_shortfall_loss",
+        mode="before",
+    )
+    @classmethod
+    def _validate_signed_fields(cls, value: object, info: object) -> Decimal:
+        return _normalize_risk_zero(
+            _validate_strict_risk_decimal(value, getattr(info, "field_name", "value"))
+        )
+
+    @field_validator("tail_effective_weight", mode="before")
+    @classmethod
+    def _validate_weight(cls, value: object) -> Decimal | None:
+        if value is None:
+            return None
+        return _validate_positive_risk_decimal(value, "tail_effective_weight")
+
+    @field_validator("sample_size", mode="before")
+    @classmethod
+    def _validate_n(cls, value: object) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or value < 2:
+            raise RiskValidationError("sample_size must be an integer >= 2 when populated.")
+        if value > MAX_MONTE_CARLO_SAMPLE_SIZE:
+            raise RiskResourceLimitError(
+                f"sample_size ({value}) exceeds maximum ({MAX_MONTE_CARLO_SAMPLE_SIZE})."
+            )
+        return value
+
+    @field_validator("historical_losses", mode="before")
+    @classmethod
+    def _validate_hist_losses(cls, value: object) -> tuple[Decimal, ...] | None:
+        if value is None:
+            return None
+        if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+            raise RiskValidationError("historical_losses must be a sequence of Decimal losses.")
+        raw = tuple(value)
+        if len(raw) > MAX_HISTORICAL_LOSS_OBSERVATIONS:
+            raise RiskResourceLimitError(
+                f"historical_losses length ({len(raw)}) exceeds maximum "
+                f"({MAX_HISTORICAL_LOSS_OBSERVATIONS})."
+            )
+        return tuple(
+            _normalize_risk_zero(_validate_strict_risk_decimal(v, f"historical_losses[{i}]"))
+            for i, v in enumerate(raw)
+        )
+
+    @model_validator(mode="after")
+    def _validate_var_es_invariants(self) -> VarEsResult:
+        if self.metadata.currency != self.currency:
+            raise CurrencyMismatchError(
+                f"VarEsResult metadata currency '{self.metadata.currency}' conflicts with "
+                f"'{self.currency}'."
+            )
+        if self.metadata.calculation.methodology != self.methodology:
+            raise RiskConsistencyError("VarEsResult methodology conflicts with metadata.")
+        if self.metadata.calculation.confidence_level != self.confidence_level:
+            raise RiskConsistencyError("VarEsResult confidence_level conflicts with metadata.")
+        if self.metadata.calculation.horizon != self.horizon:
+            raise RiskConsistencyError("VarEsResult horizon conflicts with metadata.")
+        if self.horizon_years_vol != self.horizon.volatility_years:
+            raise RiskConsistencyError(
+                "VarEsResult horizon_years_vol must equal horizon.volatility_years."
+            )
+        if self.horizon_years_calendar != self.horizon.calendar_years:
+            raise RiskConsistencyError(
+                "VarEsResult horizon_years_calendar must equal horizon.calendar_years."
+            )
+
+        prec = _invariant_precision(self.var_loss, self.expected_shortfall_loss)
+        with _invariant_validation_context(prec):
+            tol = _safe_upper_add(
+                _output_rounding_bound(self.expected_shortfall_loss),
+                _output_rounding_bound(self.var_loss),
+            )
+            if self.expected_shortfall_loss + tol < self.var_loss:
+                raise RiskConsistencyError(
+                    f"expected_shortfall_loss ({self.expected_shortfall_loss}) cannot be less "
+                    f"than var_loss ({self.var_loss})."
+                )
+
+        if self.methodology == RiskMethodology.HISTORICAL_SIMULATION:
+            if (
+                self.quantile_method is None
+                or self.sample_size is None
+                or self.tail_effective_weight is None
+                or self.historical_losses is None
+            ):
+                raise RiskConsistencyError(
+                    "HISTORICAL_SIMULATION VarEsResult requires quantile_method, sample_size, "
+                    "tail_effective_weight, and historical_losses."
+                )
+            if len(self.historical_losses) != self.sample_size:
+                raise RiskConsistencyError("historical_losses length must match sample_size.")
+            if self.probability_measure is not None or self.baseline_greeks is not None:
+                raise RiskConsistencyError(
+                    "HISTORICAL_SIMULATION cannot populate probability_measure or baseline_greeks."
+                )
+        elif self.methodology in (
+            RiskMethodology.PARAMETRIC_DELTA_NORMAL,
+            RiskMethodology.PARAMETRIC_DELTA_GAMMA,
+        ):
+            if (
+                self.quantile_method is not None
+                or self.sample_size is not None
+                or self.tail_effective_weight is not None
+                or self.historical_losses is not None
+            ):
+                raise RiskConsistencyError(
+                    f"{self.methodology} cannot populate empirical quantile/sample fields."
+                )
+            if self.probability_measure != ProbabilityMeasure.PHYSICAL:
+                raise RiskConsistencyError(
+                    f"{self.methodology} requires probability_measure=PHYSICAL."
+                )
+            if self.baseline_greeks is None:
+                raise RiskConsistencyError(f"{self.methodology} requires baseline_greeks.")
+            if self.baseline_greeks.currency != self.currency:
+                raise CurrencyMismatchError("baseline_greeks currency mismatch in VarEsResult.")
+            if self.baseline_greeks.spot_price != self.spot_price:
+                raise RiskConsistencyError("baseline_greeks spot_price mismatch in VarEsResult.")
+        else:
+            raise RiskConsistencyError(
+                f"Unsupported VarEsResult methodology '{self.methodology}' for VaR/ES engine."
+            )
+        return self
+
+
 __all__ = [
+    "MAX_HISTORICAL_LOSS_OBSERVATIONS",
     "MAX_MONTE_CARLO_SAMPLE_SIZE",
     "MAX_RISK_DECIMAL_SIGNIFICAND_DIGITS",
     "MAX_STRATEGY_RISK_LEGS",
+    "EmpiricalVarEsResult",
+    "HistoricalPriceSeriesInput",
+    "HistoricalReturnSeriesInput",
+    "HistoricalVarConfig",
     "LegGreeksContribution",
     "LegMarketContext",
+    "ParametricVarConfig",
     "RiskCalculationMetadata",
     "RiskHorizon",
     "RiskResultMetadata",
     "StrategyGreeksSummary",
+    "VarEsResult",
 ]

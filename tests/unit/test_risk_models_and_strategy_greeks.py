@@ -154,7 +154,13 @@ class TestEnumsAndExceptionsHierarchy:
         }
         assert len(core.__all__) == len(set(core.__all__))
         assert len(core_models.__all__) == len(set(core_models.__all__))
-        assert set(risk_mod.__all__) == {"calculate_strategy_greeks"}
+        assert set(risk_mod.__all__) == {
+            "calculate_strategy_greeks",
+            "compute_empirical_var_es",
+            "calculate_historical_var_es",
+            "calculate_parametric_delta_normal_var_es",
+            "calculate_parametric_delta_gamma_var_es",
+        }
         for exported in (
             "RiskMeasure",
             "RiskMethodology",
