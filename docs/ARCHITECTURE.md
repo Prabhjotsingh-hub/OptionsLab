@@ -16,13 +16,15 @@ flowchart TD
     end
 
     subgraph Domain["Core Domain Layer (core/)"]
+        SCEN["core/scenario.py (Deterministic Scenario, Grid & Taylor Attribution Engine)"]
+        RISK["core/risk.py (Risk Models & Strategy Greeks Aggregation Engine)"]
         GRID["core/price_grid.py (Strategy Price Grid & Series Engine)"]
         STRAT["core/strategy_payoff.py (Multi-Leg Strategy Payoff Engine)"]
         PRICE["core/pricing.py (Black-Scholes-Merton Pricing Engine)"]
         GREEK["core/greeks.py (Analytical BSM Greeks Engine)"]
         VOL["core/volatility.py (Historical, Implied, Smile, Skew & Surface Volatility Engine)"]
         PAY["core/payoff.py (Core Options Payoff Engine)"]
-        MOD["core/models/* (Pydantic v2 Domain, Strategy, Grid, Pricing, Greeks & Volatility Models)"]
+        MOD["core/models/* (Pydantic v2 Domain, Strategy, Pricing, Greeks, Volatility & Risk/Scenario Models)"]
         VAL["core/validators.py (Deterministic Validators)"]
         ENUM["core/enums.py (Domain Enumerations)"]
         EXC["core/exceptions.py (Exception Hierarchy)"]
@@ -36,6 +38,12 @@ flowchart TD
     CFG --> VAL
     LOG --> ENUM
     LOG --> EXC
+    SCEN --> RISK
+    SCEN --> PRICE
+    SCEN --> GREEK
+    SCEN --> PAY
+    RISK --> GREEK
+    RISK --> PAY
     GRID --> STRAT
     GRID --> PAY
     GRID --> MOD
@@ -103,7 +111,9 @@ flowchart TD
   - `core/greeks.py`: Pure-`Decimal` analytical BSM Greeks engine (`standard_normal_pdf`, `calculate_bsm_greeks`, `calculate_delta`, `calculate_gamma`, `calculate_theta`, `calculate_vega`, `calculate_rho`, `calculate_bsm_contract_greeks`, `calculate_position_greeks`).
   - `core/volatility.py`: Pure-`Decimal` Phase 6 volatility analytics engine (`calculate_log_returns`, `calculate_historical_volatility`, `calculate_historical_volatility_from_prices`, `calculate_historical_volatility_from_observations`, `calculate_rolling_historical_volatility`, `calculate_implied_volatility`, `build_volatility_smile`, `calculate_volatility_skew`, `build_volatility_surface`). Reuses `core/pricing.py` (`calculate_bsm_price`, `calculate_discount_factor`) and `core/greeks.py` (`calculate_vega`) inside isolated `Decimal` contexts without `float`, `Decimal.ln()`, `Decimal.exp()`, or external numerical libraries.
     - **Stage 6.3 Composition**: `build_volatility_smile` validates homogeneous `OptionQuoteInput` items, resolves quote prices/sources/ages, inverts per-strike IVs via `calculate_implied_volatility`, and emits `VolatilitySmile`; `calculate_volatility_skew` evaluates exact-strike wing skew, log-moneyness slope, and optional ATM butterfly on a `VolatilitySmile`; `build_volatility_surface` validates homogeneity across `VolatilitySmile` slices, sorts expiries ascending, verifies strictly increasing `time_to_expiration`, and emits `VolatilitySurface`.
-  - **Public Package Export Boundary (`core/__init__.py`)**: Top-level `core` re-exports all domain enums (including `QuotePriceSource`), exceptions, all 11 volatility domain models (via `core/models/__init__.py`), and all 9 `core/volatility.py` public functions without circular imports.
+  - `core/models/risk.py` & `core/risk.py`: Pure-`Decimal` Stage 8.2 risk domain models (`LegMarketContext`, `RiskHorizon`, `RiskCalculationMetadata`, `RiskResultMetadata`, `LegGreeksContribution`, `StrategyGreeksSummary`) and Strategy Greeks aggregation engine (`calculate_strategy_greeks` reusing `calculate_position_greeks`).
+  - `core/models/scenario.py` & `core/scenario.py`: Pure-`Decimal` Stage 8.3 deterministic scenario models (`ScenarioShockSpec`, `ShockedMarketAssumptions`, `TaylorPnlAttributionResult`, `LegScenarioValuation`, `ScenarioEvaluationResult`, `ScenarioGridSpec`, `ScenarioGridResult`) and scenario/grid/Taylor engine (`build_scenario_grid_shocks`, `calculate_taylor_pnl_attribution`, `evaluate_strategy_scenario`, `evaluate_strategy_scenario_grid`).
+  - **Public Package Export Boundary (`core/__init__.py`)**: Top-level `core` re-exports all domain enums (including `QuotePriceSource` and Stage 8.2–8.3 risk/scenario enums), exceptions, volatility models/functions, and Stage 8.2–8.3 risk/scenario models and functions without circular imports.
 
 ### B. Configuration & Infrastructure Layer (`config/`)
 - **Responsibility**: Manages environment variable loading, settings validation, secret isolation, and structured logging across the application.

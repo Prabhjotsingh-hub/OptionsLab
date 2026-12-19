@@ -255,3 +255,20 @@ class RiskEstimationFlag(StrEnum):
     NON_UNIFORM_EXPIRATION = "NON_UNIFORM_EXPIRATION"
     NON_UNIFORM_MULTIPLIER = "NON_UNIFORM_MULTIPLIER"
     PHYSICAL_DRIFT_ASSUMED_ZERO = "PHYSICAL_DRIFT_ASSUMED_ZERO"
+    AT_EXPIRATION_BOUNDARY = "AT_EXPIRATION_BOUNDARY"
+    HETEROGENEOUS_VOLATILITY_SHOCK = "HETEROGENEOUS_VOLATILITY_SHOCK"
+    TAYLOR_CROSS_TERMS_OMITTED = "TAYLOR_CROSS_TERMS_OMITTED"
+
+
+class ShockMode(StrEnum):
+    """Unit interpretation mode for spot and volatility scenario shocks."""
+
+    ABSOLUTE = "ABSOLUTE"
+    RELATIVE = "RELATIVE"
+
+
+class RateShockUnit(StrEnum):
+    """Explicit unit convention for interest-rate scenario shifts."""
+
+    DECIMAL = "DECIMAL"
+    BASIS_POINTS = "BASIS_POINTS"

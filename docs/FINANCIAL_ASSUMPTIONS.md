@@ -243,6 +243,25 @@ For each leg $i \in \{0, \dots, n - 1\}$ with direction sign $d_i \in \{+1, -1\}
 
 The following capabilities remain deferred to subsequent authorized phases:
 - Automated Upstox OAuth login UI and scheduled BOD/scrip-master refresh (Stage 7.4.7+).
-- Multi-leg strategy Greeks aggregation and volatility interpolation/extrapolation.
-- Alternative pre-expiry pricing models (dividend-adjusted BSM, binomial trees, Monte Carlo).
-- Database persistence, portfolio VaR/Expected Shortfall, and Streamlit payoff charts.
+- Portfolio-level VaR/Expected Shortfall, Monte Carlo simulation, and Historical/Parametric VaR (Stages 8.4–8.5 & Phase 9).
+- Volatility surface interpolation/extrapolation, dividend-adjusted BSM, binomial trees, database persistence, and Streamlit payoff charts.
+
+---
+
+## 7. Phase 8 (Stages 8.2–8.3) Strategy Greeks & Deterministic Scenario Conventions (`core/risk.py`, `core/scenario.py`)
+
+- **Strategy Greeks Aggregation (Stage 8.2 — `calculate_strategy_greeks`)**:
+  - Reuses Phase 5 `calculate_position_greeks` per leg (`signed_exposure_units = direction_sign * quantity * multiplier` applied strictly once; `entry_premium` and `transaction_cost` excluded) and sums leg Greeks across `0..n-1` inside an isolated wide-exponent `Decimal` context before single 28-digit `ROUND_HALF_EVEN` rounding.
+  - Requires explicit `LegMarketContext` per leg with strictly interior $T > 0$ and $\sigma > 0$; rejects `STALE` contexts unless `allow_stale_contexts=True` and unconditionally rejects `INDICATIVE`/`PARTIAL`/`SUSPECT` (`QuoteConsistencyError`). Supports non-uniform expirations and non-uniform multipliers via explicit `RiskEstimationFlag` markers.
+- **Deterministic Scenario Factor Conventions (Stage 8.3 — `core/scenario.py`)**:
+  - **Spot Shocks (`ShockMode`)**: `ABSOLUTE` shifts $S_s = S_0 + \Delta S$; `RELATIVE` scales $S_s = S_0(1 + \delta_S)$ (decimal fraction, e.g., `-0.10` = `-10%`). Resulting $S_s \le 0$ is rejected (`RiskValidationError`).
+  - **Volatility Shocks (`ShockMode`)**: `ABSOLUTE` adds $\Delta \sigma$ (decimal volatility units, e.g., `+0.05` = +5 vol points); `RELATIVE` scales $\sigma_{i,s} = \sigma_{i,0}(1 + \delta_\sigma)$ per leg (`>= 0`). Negative shocked volatility is rejected (`RiskValidationError`).
+  - **Rate Shocks (`RateShockUnit`)**: `BASIS_POINTS` converts $\Delta r = \text{value} / 10{,}000$; `DECIMAL` adds $\Delta r$ directly.
+  - **Calendar Time Advancement (`ACT/365`)**: Non-negative `horizon_calendar_days` advances calendar time by $\Delta t = \text{days} / 365$, reducing remaining time $T_{i,s} = T_{i,0} - \Delta t$.
+  - **Exact Expiration Horizon Boundary**: Enforced via exact comparison `horizon_calendar_days <= 365 * T_{i,0}` (`RiskConsistencyError` if strictly greater, rejecting horizons beyond any leg's maturity). When `horizon_calendar_days == 365 * T_{i,0}`, leg $i$ settles deterministically at expiry (`remaining_time_to_expiration = 0.00`, `settled_at_expiry = True`) via Phase 2 expiry payoff.
+  - **Mark-to-Model vs. Inception P&L**: Forward scenario risk reports `mark_to_model_pnl = V_s - V_0` separately from `inception_net_pnl = V_s + CF_0`.
+  - **Grid Order & Resource Limits**: Multi-factor grids (`ScenarioGridSpec`) reject empty axes, duplicate axis shocks, and Cartesian products exceeding `MAX_SCENARIO_GRID_POINTS = 10_000` (`MAX_SCENARIO_AXIS_LENGTH = 10_000`) prior to allocation, preserving deterministic lexicographic order `(spot -> vol -> rate -> time)`.
+- **Second-Order Taylor P&L Attribution (`calculate_taylor_pnl_attribution`)**:
+  - Uses baseline `StrategyGreeksSummary` units (`delta` per `+1.00` spot, `gamma` curvature, `vega` per `1.00` decimal vol, `theta = -dV/dT = dV/dt` per `1.00` year, `rho` per `1.00` decimal rate):
+    $$\Delta P \approx \Delta_{\text{net}}\,\Delta S + \tfrac{1}{2}\Gamma_{\text{net}}(\Delta S)^2 + \sum_{i} \mathcal{V}_i\,\Delta\sigma_i + \Theta_{\text{net}}\,\Delta t + \rho_{\text{net}}\,\Delta r$$
+  - Cross terms (`Vanna`, `Volga`, `Charm`, `Veta`, `Vera`) and higher-order derivatives are explicitly omitted and documented in `omitted_cross_terms` and `higher_order_residual = mark_to_model_pnl - total_estimated_pnl`.

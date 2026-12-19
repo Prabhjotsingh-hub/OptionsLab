@@ -55,6 +55,18 @@ from core.models.risk import (
     RiskResultMetadata,
     StrategyGreeksSummary,
 )
+from core.models.scenario import (
+    CANONICAL_OMITTED_CROSS_TERMS,
+    MAX_SCENARIO_AXIS_LENGTH,
+    MAX_SCENARIO_GRID_POINTS,
+    LegScenarioValuation,
+    ScenarioEvaluationResult,
+    ScenarioGridResult,
+    ScenarioGridSpec,
+    ScenarioShockSpec,
+    ShockedMarketAssumptions,
+    TaylorPnlAttributionResult,
+)
 from core.models.strategy import Strategy, StrategyLeg
 from core.models.strategy_payoff import (
     LegPayoffPoint,
@@ -78,9 +90,12 @@ from core.models.volatility import (
 )
 
 __all__ = [
+    "CANONICAL_OMITTED_CROSS_TERMS",
     "MAX_BASE_GRID_POINTS",
     "MAX_MONTE_CARLO_SAMPLE_SIZE",
     "MAX_RISK_DECIMAL_SIGNIFICAND_DIGITS",
+    "MAX_SCENARIO_AXIS_LENGTH",
+    "MAX_SCENARIO_GRID_POINTS",
     "MAX_STRATEGY_RISK_LEGS",
     "MAX_TOTAL_GRID_POINTS",
     "MIN_GRID_POINTS",
@@ -103,6 +118,7 @@ __all__ = [
     "LegGreeksContribution",
     "LegMarketContext",
     "LegPayoffPoint",
+    "LegScenarioValuation",
     "MarketQuote",
     "MetricValue",
     "OHLCVBar",
@@ -125,6 +141,11 @@ __all__ = [
     "RiskResultMetadata",
     "RollingHistoricalVolatilityPoint",
     "RollingHistoricalVolatilityResult",
+    "ScenarioEvaluationResult",
+    "ScenarioGridResult",
+    "ScenarioGridSpec",
+    "ScenarioShockSpec",
+    "ShockedMarketAssumptions",
     "Strategy",
     "StrategyBreakEvenResult",
     "StrategyBreakEvenSegment",
@@ -132,6 +153,7 @@ __all__ = [
     "StrategyLeg",
     "StrategyPayoffPoint",
     "StrategyPayoffReport",
+    "TaylorPnlAttributionResult",
     "UnderlyingAsset",
     "UnderlyingQuote",
     "VolatilitySkewResult",

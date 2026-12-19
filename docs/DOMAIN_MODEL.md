@@ -321,3 +321,16 @@ Stage 7.1 establishes pure, provider-independent Pydantic v2 market-data contrac
 - `OptionChainSnapshot`: Bundles `underlying: UnderlyingAsset`, `underlying_quote: UnderlyingQuote`, UTC `valuation_timestamp` and `retrieved_at` (`valuation_timestamp <= retrieved_at`), non-empty `entries`, `source`, `latency_class`, and `session_status`. Enforces `underlying_quote.asset == underlying`, uniform `underlying_asset_id` and `currency`, rejects duplicate `(option_type, expiration_date, strike_price)` coordinates, and deterministically sorts `entries` ascending by `(expiration_date, option_type.value, strike_price)` without mutating caller input.
 - `expirations() -> tuple[date, ...]`: Returns unique expiration dates in ascending order.
 - `to_quote_inputs(expiration_date: date, option_type: OptionType, price_source: QuotePriceSource | None = None) -> tuple[OptionQuoteInput, ...]`: Extracts a single-expiry, single-option-type slice into Phase 6 `OptionQuoteInput` instances (rejecting `QuotePriceSource.EXPLICIT` and preserving `AMERICAN`/`BERMUDAN` contracts so `OptionQuoteInput` rejects unsupported non-European contracts rather than silently relabeling them).
+
+---
+
+## 10. Phase 8 Risk & Scenario Domain Models (`core/models/risk.py`, `core/models/scenario.py`)
+
+- **Stage 8.2 Risk & Strategy Greeks Models (`core/models/risk.py`)**:
+  - `LegMarketContext`: Binds explicit non-fabricated `(time_to_expiration, risk_free_rate, volatility, data_quality, source)` to a contract (`<= MAX_RISK_DECIMAL_SIGNIFICAND_DIGITS = 1_000` digits).
+  - `RiskHorizon`: Separates `TRADING_252` / `ACT_365` volatility scaling (`volatility_years`) from explicit `ACT/365` calendar theta carry (`calendar_years`), preventing silent trading-day vs. calendar-day mixing.
+  - `RiskCalculationMetadata` & `RiskResultMetadata`: Validate methodology-specific pairings (`HISTORICAL_SIMULATION`, `PARAMETRIC_*`, `MONTE_CARLO`, `ANALYTICAL_GREEKS`), strict `0 < confidence_level < 1`, status invariants (`SUCCESS` / `WARNING` / `FAILED`), and estimation flags.
+  - `LegGreeksContribution` & `StrategyGreeksSummary`: Store per-unit `BsmGreeksResult`, signed leg exposure (`direction_sign * quantity * multiplier`), scaled leg Greeks, and deterministic strategy aggregates (`net_delta`, `net_gamma`, `net_theta`, `net_vega`, `net_rho`) with half-ULP invariant checks inside `_invariant_validation_context`.
+- **Stage 8.3 Deterministic Scenario Models (`core/models/scenario.py`)**:
+  - `ScenarioShockSpec` & `ScenarioGridSpec`: Explicit factor modes (`ShockMode.ABSOLUTE`/`RELATIVE`, `RateShockUnit.BASIS_POINTS`/`DECIMAL`, ACT/365 `horizon_calendar_days`), rejecting duplicate axis values, empty axes, invalid relative bounds, and Cartesian grids exceeding `MAX_SCENARIO_GRID_POINTS = 10_000` before allocation.
+  - `ShockedMarketAssumptions`, `TaylorPnlAttributionResult`, `LegScenarioValuation`, `ScenarioEvaluationResult`, & `ScenarioGridResult`: Frozen Pydantic models verifying shocked state bounds (`shocked_spot > 0`, `volatilities >= 0`, `times_shocked <= times_baseline`), sequential leg indices, Taylor component sum invariants, forward MTM vs. inception P&L consistency, and min/max scenario identification.
