@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from market_data.alignment import (
+    align_market_data_risk_factors,
+    fx_quotes_to_risk_factor_series,
+    ohlcv_series_to_risk_factor_series,
+)
 from market_data.cache import InMemoryMarketDataCache
 from market_data.instruments import (
     AmbiguousInstrumentError,
@@ -123,6 +128,8 @@ __all__ = [
     "UpstoxWebSocketStreamAdapter",
     "WebSocketMarketDataStreamer",
     "WebSocketStreamAdapter",
+    "align_market_data_risk_factors",
+    "fx_quotes_to_risk_factor_series",
     "normalize_decimal",
     "normalize_historical_ohlcv_series",
     "normalize_market_quote",
@@ -134,4 +141,5 @@ __all__ = [
     "normalize_timestamp",
     "normalize_underlying_asset",
     "normalize_underlying_quote",
+    "ohlcv_series_to_risk_factor_series",
 ]

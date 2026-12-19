@@ -360,3 +360,17 @@ Stage 9.2 establishes the pure-`Decimal`, deeply immutable portfolio domain cont
   - `PortfolioCashBalance`: Explicit signed `Decimal` cash or margin debit balance per `(currency, account_bucket)` without modifying forward MTM option cash flows.
   - `FxRateQuote`: Positive strict-`Decimal` spot FX quote (`<base_currency>/<quote_currency>`) requiring `rate == 1` on self-pairs and enforcing `quote_currency == portfolio.base_currency` inside `PortfolioValuation` (never defaulting missing FX rates to `1`).
   - `PortfolioAssetExposure`, `PortfolioCurrencyExposure`, `PortfolioValuation`, `PortfolioRiskContribution`, `PortfolioRiskSummary`, `PortfolioScenarioResult`, & `PortfolioRiskReport`: Immutable structural contracts enforcing currency-level and asset-level equity/P&L sum parity, zero FX sensitivity on base currency, coherent `ES >= VaR` bounds (`MAX_PORTFOLIO_RISK_CONTRIBUTION_ITEMS = 2_000`), exact `local + FX + cross == portfolio_mtm_pnl_base` scenario decomposition, `has_statistical_probability=False` on deterministic/hypothetical stress results, and mandatory model limitation records.
+
+---
+
+## 12. Phase 9.3 Risk-Factor, Alignment & Covariance Models (`core/models/covariance.py`)
+
+Stage 9.3 establishes the immutable pure-`Decimal` contracts and computational limits for multi-asset risk-factor histories, alignment diagnostics, empirical/EWMA covariance matrices, and PSD matrix factorizations (`MAX_RISK_FACTORS = 100`, `MAX_SPECTRAL_DIAG_FACTORS = 60`, `MAX_ALIGNED_OBSERVATIONS = 25_000`, `MAX_JACOBI_SWEEPS = 100`, `MAX_COVARIANCE_SIGNIFICAND_DIGITS = 1_000`):
+
+- **Risk-Factor Identity & Histories**:
+  - `RiskFactorKey`: Canonical identifier over `(factor_type, target_id, quote_currency, tenor_bucket)` with deterministic `sort_key`, validating `FX_LOG_RETURN` non-self currency pairs, forbidding `tenor_bucket` on spot/FX log returns and `quote_currency` on IV/rate changes.
+  - `RiskFactorObservation` & `RiskFactorObservationSeries`: Strictly UTC-ordered level histories enforcing positive levels for `SPOT_LOG_RETURN`/`FX_LOG_RETURN`, non-negative levels for `IMPLIED_VOL_CHANGE`, valid IANA `trading_timezone` metadata, and non-duplicate timestamps.
+- **Alignment & Matrix Contracts**:
+  - `AlignmentDiagnostics` & `AlignedFactorReturns`: Synchronized factor return/change matrix indexed in canonical `RiskFactorKey` order over strictly increasing UTC period boundaries with explicit discarded-observation accounting and alignment flags (`CROSS_TIMEZONE_ALIGNMENT`, `STALE_INPUT_ALLOWED`).
+  - `CovarianceConfig`, `CovarianceDiagnostics`, & `CovarianceMatrixSpec`: Validated `SAMPLE_UNBIASED` / `SAMPLE_MLE` / `EWMA` (`0 < ewma_lambda < 1`, default `0.94`, `min_observations >= 2` default `60`) configuration and symmetric $K \times K$ pure-`Decimal` covariance/correlation matrices rejecting missing correlations for positive-variance pairs and fabricated numerical correlations for zero-variance factors.
+  - `CholeskyFactorResult` & `JacobiEigenResult`: Immutable factorization outputs encoding $K \times r$ Complete-Pivoted Cholesky factors ($B B^T = \Sigma$), permutation pivots, and optional $K \le 60$ Symmetric Jacobi descending eigenvalues, sign-normalized eigenvectors, effective rank, condition number, and public reconstruction/orthogonality error bounds.

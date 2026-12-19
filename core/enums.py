@@ -325,3 +325,18 @@ class RiskFactorType(StrEnum):
     IMPLIED_VOL_CHANGE = "IMPLIED_VOL_CHANGE"
     INTEREST_RATE_CHANGE = "INTEREST_RATE_CHANGE"
     FX_LOG_RETURN = "FX_LOG_RETURN"
+
+
+class AlignmentPolicy(StrEnum):
+    """Temporal alignment policy for multi-asset risk-factor observation histories."""
+
+    EXACT_UTC_TIMESTAMP_INTERSECTION = "EXACT_UTC_TIMESTAMP_INTERSECTION"
+    TRADING_DATE_CUTOFF = "TRADING_DATE_CUTOFF"
+
+
+class CovarianceEstimatorKind(StrEnum):
+    """Variance/covariance estimation weighting methodology across aligned factor returns."""
+
+    SAMPLE_UNBIASED = "SAMPLE_UNBIASED"
+    SAMPLE_MLE = "SAMPLE_MLE"
+    EWMA = "EWMA"
