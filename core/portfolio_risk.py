@@ -38,6 +38,13 @@ from decimal import (
 )
 
 from core._portfolio_attribution import attribute_portfolio_scenario_losses
+from core._portfolio_stress import (
+    _evaluate_portfolio_stress_internal,
+    run_build_historical_crisis_scenario_from_returns,
+    run_reverse_stress_search,
+    run_stress_batch_comparison,
+    run_stress_sensitivity,
+)
 from core._portfolio_var_engines import (
     run_portfolio_historical_var_es,
     run_portfolio_monte_carlo_var_es,
@@ -55,6 +62,7 @@ from core.enums import (
     RiskEstimationFlag,
     RiskFactorType,
     ShockMode,
+    StressScenarioCategory,
 )
 from core.exceptions import (
     CurrencyMismatchError,
@@ -94,6 +102,17 @@ from core.models.portfolio_risk import (
     PortfolioParametricVarConfig,
     PortfolioRiskRunResult,
 )
+from core.models.portfolio_stress import (
+    HistoricalCrisisMetadata,
+    PortfolioStressScenario,
+    ReverseStressResult,
+    StressComparisonResult,
+    StressFactorShock,
+    StressScenarioAssumptions,
+    StressScenarioEvaluation,
+    StressScenarioSet,
+    StressSensitivityResult,
+)
 from core.models.portfolio_valuation import (
     CANONICAL_OMITTED_CROSS_TERMS,
     MAX_PORTFOLIO_SCENARIO_POINTS,
@@ -128,12 +147,18 @@ from core.validators import CALCULATION_DECIMAL_PRECISION, coerce_strict_decimal
 
 __all__ = [
     "attribute_portfolio_scenario_losses",
+    "build_historical_crisis_scenario",
+    "build_historical_crisis_scenario_from_returns",
     "build_portfolio_scenario_from_factor_shocks",
     "calculate_portfolio_historical_var_es",
     "calculate_portfolio_monte_carlo_var_es",
     "calculate_portfolio_parametric_delta_normal_var_es",
     "evaluate_portfolio_scenario",
     "evaluate_portfolio_scenario_batch",
+    "evaluate_portfolio_stress_batch",
+    "evaluate_portfolio_stress_scenario",
+    "evaluate_portfolio_stress_sensitivity",
+    "find_reverse_stress_scenario",
     "value_portfolio",
 ]
 
@@ -1968,4 +1993,299 @@ def calculate_portfolio_monte_carlo_var_es(
             base_val_res=base_val_res,
             covariance_spec=covariance_spec,
             config=config,
+        )
+
+
+def build_historical_crisis_scenario(
+    *,
+    scenario_id: str,
+    name: str,
+    crisis_name: str,
+    crisis_start_date: object,
+    crisis_end_date: object,
+    source: str,
+    factor_shocks: Sequence[StressFactorShock],
+    source_data_quality: DataQualityStatus = DataQualityStatus.VALID,
+    omitted_market_factors: Sequence[RiskFactorKey] = (),
+    horizon_calendar_days: Decimal | int | str = Decimal("0"),
+    liquidity_slippage_penalty_base: Decimal | int | str = Decimal("0.00"),
+    include_cash_in_fx_risk: bool = True,
+    allow_unused_factors: bool = True,
+) -> PortfolioStressScenario:
+    """Construct a validated HISTORICAL replay scenario from explicit observed factor shocks."""
+    with _isolated_work_ctx(operation="Build historical crisis scenario"):
+        if isinstance(factor_shocks, (str, bytes, bytearray)) or not isinstance(
+            factor_shocks, Sequence
+        ):
+            raise PortfolioValidationError("factor_shocks must be a sequence of StressFactorShock.")
+        metadata = HistoricalCrisisMetadata(
+            crisis_name=crisis_name,
+            crisis_start_date=crisis_start_date,  # type: ignore[arg-type]
+            crisis_end_date=crisis_end_date,  # type: ignore[arg-type]
+            source=source,
+            source_data_quality=source_data_quality,
+            omitted_market_factors=tuple(omitted_market_factors),
+        )
+        assumptions = StressScenarioAssumptions(
+            valuation_method=PortfolioValuationMethod.FULL_REVALUATION,
+            horizon_calendar_days=coerce_strict_decimal(
+                horizon_calendar_days, "horizon_calendar_days"
+            ),
+            liquidity_slippage_penalty_base=coerce_strict_decimal(
+                liquidity_slippage_penalty_base, "liquidity_slippage_penalty_base"
+            ),
+            include_cash_in_fx_risk=include_cash_in_fx_risk,
+            allow_unused_factors=allow_unused_factors,
+        )
+        return PortfolioStressScenario(
+            scenario_id=scenario_id,
+            name=name,
+            category=StressScenarioCategory.HISTORICAL,
+            factor_shocks=tuple(factor_shocks),
+            assumptions=assumptions,
+            historical_metadata=metadata,
+            has_statistical_probability=False,
+        )
+
+
+def build_historical_crisis_scenario_from_returns(
+    aligned_returns: AlignedFactorReturns,
+    *,
+    scenario_id: str,
+    name: str,
+    crisis_name: str,
+    source: str,
+    start_period_index: int = 0,
+    end_period_index: int | None = None,
+    omitted_market_factors: Sequence[RiskFactorKey] = (),
+    horizon_calendar_days: Decimal | int | str = Decimal("0"),
+    liquidity_slippage_penalty_base: Decimal | int | str = Decimal("0.00"),
+    include_cash_in_fx_risk: bool = True,
+    allow_unused_factors: bool = True,
+) -> PortfolioStressScenario:
+    """Build a HISTORICAL stress scenario by accumulating real observed AlignedFactorReturns."""
+    with _isolated_work_ctx(operation="Build historical crisis scenario from returns"):
+        return run_build_historical_crisis_scenario_from_returns(
+            aligned_returns,
+            scenario_id=scenario_id,
+            name=name,
+            crisis_name=crisis_name,
+            source=source,
+            start_period_index=start_period_index,
+            end_period_index=end_period_index,
+            omitted_market_factors=omitted_market_factors,
+            horizon_calendar_days=horizon_calendar_days,
+            liquidity_slippage_penalty_base=liquidity_slippage_penalty_base,
+            include_cash_in_fx_risk=include_cash_in_fx_risk,
+            allow_unused_factors=allow_unused_factors,
+        )
+
+
+def evaluate_portfolio_stress_scenario(
+    portfolio: Portfolio,
+    *,
+    market_snapshot: PortfolioMarketSnapshot,
+    scenario: PortfolioStressScenario,
+    baseline_valuation: PortfolioValuationResult | None = None,
+    covariance_spec: CovarianceMatrixSpec | None = None,
+    contract_tenor_buckets: Mapping[str, str] | None = None,
+) -> StressScenarioEvaluation:
+    """Evaluate a multi-factor portfolio stress scenario using full BSM/expiry revaluation."""
+    if not isinstance(portfolio, Portfolio):
+        raise PortfolioValidationError("portfolio must be a Portfolio instance.")
+    if not isinstance(market_snapshot, PortfolioMarketSnapshot):
+        raise PortfolioValidationError(
+            "market_snapshot must be a PortfolioMarketSnapshot instance."
+        )
+    if not isinstance(scenario, PortfolioStressScenario):
+        raise PortfolioValidationError("scenario must be a PortfolioStressScenario instance.")
+    if covariance_spec is not None and not isinstance(covariance_spec, CovarianceMatrixSpec):
+        raise RiskValidationError("covariance_spec must be a CovarianceMatrixSpec or None.")
+
+    with _isolated_work_ctx(operation="Portfolio stress scenario evaluation"):
+        base_res = (
+            baseline_valuation
+            if baseline_valuation is not None
+            else value_portfolio(portfolio, market_snapshot)
+        )
+        if not isinstance(base_res, PortfolioValuationResult):
+            raise PortfolioValidationError(
+                "baseline_valuation must be a PortfolioValuationResult or None."
+            )
+        if base_res.valuation.portfolio_id != portfolio.portfolio_id:
+            raise PortfolioConsistencyError(
+                "baseline_valuation.valuation.portfolio_id conflicts with portfolio.portfolio_id."
+            )
+        if base_res.valuation.valuation_timestamp != market_snapshot.valuation_timestamp:
+            raise PortfolioConsistencyError(
+                "baseline_valuation timestamp conflicts with market_snapshot.valuation_timestamp."
+            )
+        return _evaluate_portfolio_stress_internal(
+            portfolio=portfolio,
+            snapshot=market_snapshot,
+            scenario=scenario,
+            base_res=base_res,
+            covariance_spec=covariance_spec,
+            contract_tenor_buckets=contract_tenor_buckets,
+            value_portfolio_fn=value_portfolio,
+            eval_phase94_fn=evaluate_portfolio_scenario,
+        )
+
+
+def evaluate_portfolio_stress_batch(
+    portfolio: Portfolio,
+    *,
+    market_snapshot: PortfolioMarketSnapshot,
+    scenarios: StressScenarioSet | Sequence[PortfolioStressScenario],
+    covariance_spec: CovarianceMatrixSpec | None = None,
+    contract_tenor_buckets: Mapping[str, str] | None = None,
+) -> StressComparisonResult:
+    """Evaluate and rank a bounded batch of stress scenarios against one shared baseline."""
+    if not isinstance(portfolio, Portfolio):
+        raise PortfolioValidationError("portfolio must be a Portfolio instance.")
+    if not isinstance(market_snapshot, PortfolioMarketSnapshot):
+        raise PortfolioValidationError(
+            "market_snapshot must be a PortfolioMarketSnapshot instance."
+        )
+    if not isinstance(scenarios, StressScenarioSet) and (
+        isinstance(scenarios, (str, bytes, bytearray)) or not isinstance(scenarios, Sequence)
+    ):
+        raise PortfolioValidationError(
+            "scenarios must be a StressScenarioSet or sequence of PortfolioStressScenario."
+        )
+    if covariance_spec is not None and not isinstance(covariance_spec, CovarianceMatrixSpec):
+        raise RiskValidationError("covariance_spec must be a CovarianceMatrixSpec or None.")
+
+    with _isolated_work_ctx(operation="Portfolio stress batch comparison"):
+        base_res = value_portfolio(portfolio, market_snapshot)
+        return run_stress_batch_comparison(
+            portfolio=portfolio,
+            snapshot=market_snapshot,
+            scenarios=scenarios,
+            base_res=base_res,
+            covariance_spec=covariance_spec,
+            contract_tenor_buckets=contract_tenor_buckets,
+            value_portfolio_fn=value_portfolio,
+            eval_phase94_fn=evaluate_portfolio_scenario,
+        )
+
+
+def evaluate_portfolio_stress_sensitivity(
+    portfolio: Portfolio,
+    *,
+    market_snapshot: PortfolioMarketSnapshot,
+    base_scenario: PortfolioStressScenario,
+    target_factor: RiskFactorKey,
+    shock_values: Sequence[Decimal | int | str],
+    contract_id: str | None = None,
+    covariance_spec: CovarianceMatrixSpec | None = None,
+    contract_tenor_buckets: Mapping[str, str] | None = None,
+) -> StressSensitivityResult:
+    """Evaluate a bounded 1D sensitivity curve by sweeping one risk factor around base_scenario."""
+    if not isinstance(portfolio, Portfolio):
+        raise PortfolioValidationError("portfolio must be a Portfolio instance.")
+    if not isinstance(market_snapshot, PortfolioMarketSnapshot):
+        raise PortfolioValidationError(
+            "market_snapshot must be a PortfolioMarketSnapshot instance."
+        )
+    if not isinstance(base_scenario, PortfolioStressScenario):
+        raise PortfolioValidationError("base_scenario must be a PortfolioStressScenario instance.")
+    if not isinstance(target_factor, RiskFactorKey):
+        raise RiskValidationError("target_factor must be a RiskFactorKey instance.")
+    if covariance_spec is not None and not isinstance(covariance_spec, CovarianceMatrixSpec):
+        raise RiskValidationError("covariance_spec must be a CovarianceMatrixSpec or None.")
+
+    with _isolated_work_ctx(operation="Portfolio stress sensitivity curve"):
+        base_res = value_portfolio(portfolio, market_snapshot)
+        return run_stress_sensitivity(
+            portfolio=portfolio,
+            snapshot=market_snapshot,
+            base_scenario=base_scenario,
+            target_factor=target_factor,
+            shock_values=shock_values,
+            contract_id=contract_id,
+            base_res=base_res,
+            covariance_spec=covariance_spec,
+            contract_tenor_buckets=contract_tenor_buckets,
+            value_portfolio_fn=value_portfolio,
+            eval_phase94_fn=evaluate_portfolio_scenario,
+        )
+
+
+def find_reverse_stress_scenario(
+    portfolio: Portfolio,
+    *,
+    market_snapshot: PortfolioMarketSnapshot,
+    scenario_id: str,
+    target_loss_base: Decimal | int | str,
+    direction_shocks: Sequence[StressFactorShock],
+    min_scale: Decimal | int | str = Decimal("0"),
+    max_scale: Decimal | int | str = Decimal("1"),
+    horizon_calendar_days: Decimal | int | str = Decimal("0"),
+    liquidity_slippage_penalty_base: Decimal | int | str = Decimal("0.00"),
+    include_cash_in_fx_risk: bool = True,
+    allow_unused_factors: bool = False,
+    scale_tolerance: Decimal | int | str = Decimal("1e-6"),
+    loss_tolerance: Decimal | int | str = Decimal("0.01"),
+    max_iterations: int = 40,
+    scan_points: int = 21,
+    contract_tenor_buckets: Mapping[str, str] | None = None,
+) -> ReverseStressResult:
+    """Search along a bounded 1D factor ray for the smallest stress hitting target_loss_base."""
+    if not isinstance(portfolio, Portfolio):
+        raise PortfolioValidationError("portfolio must be a Portfolio instance.")
+    if not isinstance(market_snapshot, PortfolioMarketSnapshot):
+        raise PortfolioValidationError(
+            "market_snapshot must be a PortfolioMarketSnapshot instance."
+        )
+    if isinstance(direction_shocks, (str, bytes, bytearray)) or not isinstance(
+        direction_shocks, Sequence
+    ):
+        raise PortfolioValidationError("direction_shocks must be a sequence of StressFactorShock.")
+    for idx, item in enumerate(direction_shocks):
+        if not isinstance(item, StressFactorShock):
+            raise PortfolioValidationError(
+                f"direction_shocks[{idx}] must be a StressFactorShock instance."
+            )
+
+    with _isolated_work_ctx(operation="Reverse stress search"):
+        t_loss = coerce_strict_decimal(target_loss_base, "target_loss_base")
+        s_min = coerce_strict_decimal(min_scale, "min_scale")
+        s_max = coerce_strict_decimal(max_scale, "max_scale")
+        h_days = coerce_strict_decimal(horizon_calendar_days, "horizon_calendar_days")
+        slippage = coerce_strict_decimal(
+            liquidity_slippage_penalty_base, "liquidity_slippage_penalty_base"
+        )
+        s_tol = coerce_strict_decimal(scale_tolerance, "scale_tolerance")
+        l_tol = coerce_strict_decimal(loss_tolerance, "loss_tolerance")
+        if s_tol <= _ZERO:
+            raise RiskValidationError("scale_tolerance must be strictly positive.")
+        if l_tol <= _ZERO:
+            raise RiskValidationError("loss_tolerance must be strictly positive.")
+        if isinstance(max_iterations, bool) or not isinstance(max_iterations, int):
+            raise RiskValidationError("max_iterations must be an integer.")
+        if isinstance(scan_points, bool) or not isinstance(scan_points, int):
+            raise RiskValidationError("scan_points must be an integer.")
+
+        base_res = value_portfolio(portfolio, market_snapshot)
+        return run_reverse_stress_search(
+            portfolio=portfolio,
+            snapshot=market_snapshot,
+            base_res=base_res,
+            scenario_id=scenario_id,
+            target_loss_base=t_loss,
+            direction_shocks=direction_shocks,
+            min_scale=s_min,
+            max_scale=s_max,
+            horizon_calendar_days=h_days,
+            liquidity_slippage_penalty_base=slippage,
+            include_cash_in_fx_risk=include_cash_in_fx_risk,
+            allow_unused_factors=allow_unused_factors,
+            scale_tolerance=s_tol,
+            loss_tolerance=l_tol,
+            max_iterations=max_iterations,
+            scan_points=scan_points,
+            contract_tenor_buckets=contract_tenor_buckets,
+            value_portfolio_fn=value_portfolio,
+            eval_phase94_fn=evaluate_portfolio_scenario,
         )

@@ -401,3 +401,17 @@ Stage 9.5 defines the validated pure-`Decimal` configuration, sensitivity, recon
   - `PortfolioFactorDriftOverride` & `PortfolioMonteCarloConfig`: Enforce `ProbabilityMeasure.PHYSICAL` (rejecting `RISK_NEUTRAL`), explicit integer `seed`, `num_paths >= 100` (even for `antithetic=True`), explicit annualization scaling, and uniqueness across factor drift overrides.
 - **Diagnostics & Canonical Run Output**:
   - `PortfolioFactorSensitivity`, `PartitionAllocationResidual`, & `PortfolioRiskRunResult`: Pair the canonical Phase 9.2 `PortfolioRiskSummary` with exact theoretical baseline value, annualized/calendar horizon consistency, sample/MC diagnostics (`mc_standard_error_base`, `mc_event_times_years`, `mc_factor_rank`), per-factor sensitivity derivatives, and per-partition Euler allocation residuals.
+
+---
+
+## 15. Phase 9.6 Portfolio Stress Testing & Reverse Search Models (`core/models/portfolio_stress.py`)
+
+Stage 9.6 establishes immutable pure-`Decimal` stress-scenario, crisis-replay, hierarchical attribution, batch comparison, 1D sensitivity, and reverse-stress domain contracts (`MAX_STRESS_SCENARIOS_PER_BATCH = 100`, `MAX_STRESS_SHOCKS_PER_SCENARIO = 250`, `MAX_STRESS_REVALUATIONS = 50_000`, `MAX_STRESS_SENSITIVITY_GRID_POINTS = 25`, `MAX_REVERSE_STRESS_ITERATIONS = 80`, `MAX_REVERSE_STRESS_SCAN_POINTS = 41`, `MAX_STRESS_COMPUTE_OPS = 100_000`):
+
+- **Scenario Definition & Historical Metadata**:
+  - `StressFactorShock`: Pairs a canonical `RiskFactorKey` with strict-`Decimal` `shock_value` (bounded within defensible finite log-return, implied-vol, and rate shock caps) and optional `contract_id` override (permitted strictly for `IMPLIED_VOL_CHANGE`).
+  - `StressScenarioAssumptions` & `HistoricalCrisisMetadata`: Enforce `FULL_REVALUATION` primary evaluation, `horizon_calendar_days >= 0`, `liquidity_slippage_penalty_base >= 0`, `include_cash_in_fx_risk`, `allow_unused_factors`, auxiliary `allow_approximate_reference`, crisis window ordering (`crisis_end_date >= crisis_start_date`), data-quality status, and explicit `omitted_market_factors`.
+  - `PortfolioStressScenario` & `StressScenarioSet`: Enforce `has_statistical_probability = False`, require `historical_metadata` cleanly for `StressScenarioCategory.HISTORICAL`, require `>= 2` shocks for `COMBINED`, forbid duplicate `(factor, contract_id)` keys, and prevent `scenario_id` duplicates inside bounded batches.
+- **Reconciled Stress Outcomes, Batch Comparison & Reverse Search**:
+  - `StressPositionOutcome`, `StressStrategyOutcome`, `StressAssetOutcome`, `StressCurrencyOutcome`, `StressPortfolioSummary`, `StressAttributionResult`, & `StressScenarioEvaluation`: Separate entry initial cash flow, current market value, baseline theoretical value, stressed value, unrealized P&L, liquidity slippage penalty, local/FX/cross P&L decomposition, cash FX impact, optional auxiliary Taylor reference, and linear vs. nonlinear convexity impact with exact residual accounting.
+  - `StressComparisonEntry`, `StressComparisonResult`, `StressSensitivityPoint`, `StressSensitivityResult`, & `ReverseStressResult`: Rank worst-to-best stress scenarios across one shared baseline, sweep bounded 1D sensitivity curves, and report 1D-ray reverse stress status (`CONVERGED`, `BOUNDARY_REACHED`, `MULTIPLE_SOLUTIONS`, `FAILED_TO_CONVERGE`), discontinuity flags, alternate crossing intervals, and explicit scope limitations without claiming calibrated probabilities or global optimality.

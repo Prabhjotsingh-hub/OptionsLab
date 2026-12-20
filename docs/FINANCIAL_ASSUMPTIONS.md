@@ -332,3 +332,17 @@ The following capabilities remain deferred to subsequent authorized phases:
 - **Exact Euler Attribution, Ties & Leave-One-Out Incremental Risk**:
   - Component ES under Historical/MC uses tie-group-averaged discrete Euler weights (`EMPIRICAL_LOWER` and linear-knot `LINEAR_TYPE_7`) ensuring permutation invariance and exact $\sum_i \text{CES}_i = \text{ES}_\alpha$ on exhaustive partitions without forced scaling; Parametric Delta-Normal computes analytical $\text{Cov}(L_i, L_p)/\sigma_p$ Euler VaR/ES.
   - Incremental VaR/ES (`Risk(P) - Risk(P \ {i})`) uses exact leave-one-out portfolio revaluation on identical scenario/path losses; genuine hedge assets may carry negative Component ES and negative Incremental risk while reporting positive Standalone risk. Herfindahl concentration (`hhi_risk_concentration`) uses absolute component ES magnitude shares bounded cleanly in $[0, 1]$.
+
+---
+
+## 13. Phase 9.6 Portfolio Stress Testing & Reverse Search (`core/_portfolio_stress.py`, `core/portfolio_risk.py`)
+
+- **Deterministic Non-Probabilistic Stress Principle (`has_statistical_probability = False`)**:
+  - Deterministic hypothetical and historical stress scenarios do not carry calibrated likelihoods or risk-neutral/physical drift calibration; `has_statistical_probability=True` is rejected by schema validators. Optional `covariance_z_scores` use $\Delta x_i / \sqrt{\Sigma_{ii}}$ strictly as dimensionless scale references when a `CovarianceMatrixSpec` is supplied.
+- **Factor Resolution Precedence & Economic FX Invariant**:
+  - Log-return spot and FX shifts use high-precision working `exp(r)` multipliers (`S_0 * exp(lr)` and `FX_0 * exp(lr)`); additive `IMPLIED_VOL_CHANGE` resolves per contract via exact precedence `contract_id > tenor_bucket > asset_id > 0` (`HETEROGENEOUS_VOLATILITY_SHOCK` emitted when strikes/tenors on the same asset differ); `INTEREST_RATE_CHANGE` resolves per currency rejecting ambiguous multiple tenors.
+  - FX shocks must orient `<non_base>/<base>` (`quote_currency == portfolio.base_currency`); reversed pairs raise `CurrencyMismatchError`.
+  - Options settle via Phase 2 expiry payoff at exact `horizon_calendar_days / 365 == T_0`, reprice via Phase 4 BSM for $h < T_0$, and reject post-expiry horizons ($h > T_0$). When uniform asset vol and `include_cash_in_fx_risk=True` hold, outcomes match Phase 9.4 `evaluate_portfolio_scenario` full revaluation identically, preserving exact `local + FX + cross == portfolio_mtm_pnl_base` and subtracting `liquidity_slippage_penalty_base` strictly at the portfolio stressed total level.
+- **Historical Replay, Sensitivity & Bounded 1D-Ray Reverse Stress**:
+  - `build_historical_crisis_scenario_from_returns` accumulates continuous additive log returns ($\sum r_t$) and additive vol/rate changes over closed intervals `[start_period_index..end_period_index]` on `AlignedFactorReturns` and tags `FULL_FACTOR_REPLAY` vs. `PARTIAL_FACTOR_REPLAY` (unshocked active factors or `omitted_market_factors` remain fixed at baseline rather than fabricated).
+  - `find_reverse_stress_scenario` performs a deterministic uniform scan over `[min_scale, max_scale]` followed by bracketed bisection strictly along the caller-supplied 1D ray $s \cdot d$. Multiple sign crossings report `MULTIPLE_SOLUTIONS` (`is_globally_unique=False`) alongside alternate intervals; attainable-boundary shortfalls report `BOUNDARY_REACHED`; `AT_EXPIRATION_BOUNDARY` or unresolved bracket jumps flag `has_discontinuity_near_solution=True` without claiming global minimum-norm optimality.

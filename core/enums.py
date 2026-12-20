@@ -355,3 +355,28 @@ class PortfolioValuationMethod(StrEnum):
 
     FULL_REVALUATION = "FULL_REVALUATION"
     APPROXIMATE_TAYLOR = "APPROXIMATE_TAYLOR"
+
+
+class StressScenarioCategory(StrEnum):
+    """Taxonomy distinguishing historical replay, hypothetical, combined, and reverse stress."""
+
+    HISTORICAL = "HISTORICAL"
+    HYPOTHETICAL = "HYPOTHETICAL"
+    COMBINED = "COMBINED"
+    REVERSE_STRESS = "REVERSE_STRESS"
+
+
+class HistoricalReplayCoverage(StrEnum):
+    """Factor-completeness classification for historical crisis shock replay scenarios."""
+
+    FULL_FACTOR_REPLAY = "FULL_FACTOR_REPLAY"
+    PARTIAL_FACTOR_REPLAY = "PARTIAL_FACTOR_REPLAY"
+
+
+class ReverseStressStatus(StrEnum):
+    """Deterministic convergence classification for bounded reverse stress searches."""
+
+    CONVERGED = "CONVERGED"
+    BOUNDARY_REACHED = "BOUNDARY_REACHED"
+    MULTIPLE_SOLUTIONS = "MULTIPLE_SOLUTIONS"
+    FAILED_TO_CONVERGE = "FAILED_TO_CONVERGE"
