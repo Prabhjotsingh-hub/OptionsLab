@@ -126,3 +126,12 @@ Outside `core/` (in `market_data/historical/protocols.py`), define a read-only c
 - `get_corporate_actions(underlying_symbol: str, start_date: date, end_date: date, as_of_utc: datetime) -> tuple[CorporateActionEvent, ...]`
 
 Every query enforces `requested_time <= as_of_utc` (`causal_clock_utc`) at the protocol/store boundary so strategy logic cannot inspect future bars, future settlement values, or future corporate action revisions even accidentally.
+
+---
+
+## 5. Phase 10.2 Implementation Clarifications & Module Layout
+
+- **Modular Subpackage Structure (`market_data/historical/`):** Rather than placing all historical domain types into one monolithic `models.py`, Stage 10.2 implements focused domain modules (`enums.py`, `exceptions.py`, `instruments.py`, `contracts.py`, `quotes.py`, `calendars.py`, `quality.py`, `validation.py`, internal `_common.py`, and top-level `market_data/historical/__init__.py`) matching `market_data/` subsystem boundaries without altering existing `market_data/__init__.py` or Phase 1–9 `core/`.
+- **Zero-Option-Bid vs. Zero-Ask Policy:** Under `QualityPolicyConfig(reject_zero_price_options=True)`, illiquid deep-OTM option books permit `bid == 0` when paired with positive `ask` (`closing_settlement_price == 0` also permitted cleanly on expired OTM `EXCHANGE_SETTLEMENT` records), whereas `ask <= 0` or `last_price <= 0` triggers `NON_POSITIVE_PRICE` rejection.
+- **Lot Size vs. Contract Multiplier Relationship:** `HistoricalOptionContract` enforces exact `contract_multiplier == instrument.multiplier` and requires `lot_size` to equal either `contract_multiplier` (NSE-style unit lot) or `Decimal("1")` (standardized single-contract minimum lot), preventing silent x-multiplier double-counting errors.
+- **Calendar Authority Flag:** `HistoricalExchangeCalendar` explicitly exposes `is_authoritative_exchange_calendar` / `calendar_authority` (`CONFIGURED_CALENDAR` vs. `AUTHORITATIVE_EXCHANGE_CALENDAR`) so user-supplied session/holiday overrides from `build_nse_default_session_calendar()` are never misrepresented as an official historical holiday feed.
