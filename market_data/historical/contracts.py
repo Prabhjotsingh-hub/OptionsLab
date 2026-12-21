@@ -206,6 +206,18 @@ class HistoricalOptionContract(BaseModel):
         return self.instrument.canonical_instrument_id
 
     @property
+    def effective_available_at_utc(self) -> datetime:
+        """Return contract metadata availability time derived from version metadata."""
+        return self.instrument.effective_available_at_utc
+
+    def is_visible_at(self, clock_utc: datetime) -> bool:
+        """Enforce availability, effective validity, and listed_at_utc <= clock_utc."""
+        ts = validate_bounded_utc_timestamp(clock_utc, "clock_utc")
+        if not self.instrument.is_visible_at(ts):
+            return False
+        return self.listed_at_utc is None or self.listed_at_utc <= ts
+
+    @property
     def is_weekly(self) -> bool:
         """Return True when contract represents a weekly option expiry series."""
         return self.expiry_cadence == ExpiryCadence.WEEKLY

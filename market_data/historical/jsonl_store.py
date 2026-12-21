@@ -389,7 +389,7 @@ class JsonlHistoricalStore:
                     item.source_provider,
                     HistoricalDataGrade.SILVER,
                     item.effective_from_utc,
-                    item.effective_from_utc,
+                    item.effective_available_at_utc,
                     None,
                 )
             )
@@ -417,7 +417,7 @@ class JsonlHistoricalStore:
                     item.instrument.source_provider,
                     HistoricalDataGrade.SILVER,
                     item.instrument.effective_from_utc,
-                    item.instrument.effective_from_utc,
+                    item.effective_available_at_utc,
                     None,
                 )
             )
@@ -586,7 +586,11 @@ class JsonlHistoricalStore:
         for env in self._stream_envelopes():
             if env.record_type != HistoricalRecordType.INSTRUMENT_VERSION:
                 continue
+            if f.clock_utc is not None and env.available_at_utc > f.clock_utc:
+                continue
             ver = HistoricalInstrumentVersion.model_validate(env.payload)
+            if f.clock_utc is not None and not ver.is_visible_at(f.clock_utc):
+                continue
             if (
                 f.canonical_instrument_id
                 and ver.canonical_instrument_id != f.canonical_instrument_id
@@ -608,7 +612,11 @@ class JsonlHistoricalStore:
         for env in self._stream_envelopes():
             if env.record_type != HistoricalRecordType.OPTION_CONTRACT:
                 continue
+            if f.clock_utc is not None and env.available_at_utc > f.clock_utc:
+                continue
             con = HistoricalOptionContract.model_validate(env.payload)
+            if f.clock_utc is not None and not con.is_visible_at(f.clock_utc):
+                continue
             if f.canonical_instrument_id and con.canonical_contract_id != f.canonical_instrument_id:
                 continue
             if f.underlying_id and con.underlying_instrument_id != f.underlying_id:
@@ -774,6 +782,35 @@ class JsonlHistoricalStore:
             if str(env.payload.get("snapshot_id")) == snapshot_id:
                 return HistoricalOptionChainSnapshot.model_validate(env.payload)
         return None
+
+    def query_option_chain_snapshots(
+        self, query: HistoricalQueryFilter | None = None
+    ) -> tuple[HistoricalOptionChainSnapshot, ...]:
+        f = query or HistoricalQueryFilter()
+        out: list[HistoricalOptionChainSnapshot] = []
+        for env in self._stream_envelopes():
+            if env.record_type != HistoricalRecordType.OPTION_CHAIN_SNAPSHOT:
+                continue
+            if f.clock_utc is not None and env.available_at_utc > f.clock_utc:
+                continue
+            if f.sources is not None and env.source not in f.sources:
+                continue
+            snap = HistoricalOptionChainSnapshot.model_validate(env.payload)
+            if f.underlying_id is not None and snap.underlying.underlying_id != f.underlying_id:
+                continue
+            if f.start_utc is not None and snap.observation_timestamp_utc < f.start_utc:
+                continue
+            if f.end_utc is not None and snap.observation_timestamp_utc > f.end_utc:
+                continue
+            out.append(snap)
+        out.sort(
+            key=lambda s: (
+                s.observation_timestamp_utc,
+                s.snapshot_id,
+                s.source,
+            )
+        )
+        return tuple(out[f.offset : f.offset + f.limit])
 
     def save_dataset_snapshot_record(
         self,

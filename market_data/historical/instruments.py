@@ -146,6 +146,7 @@ class HistoricalInstrumentVersion(BaseModel):
     status: InstrumentStatus
     effective_from_utc: datetime
     effective_to_utc: datetime | None = None
+    available_at_utc: datetime | None = None
     isin: str | None = None
     multiplier: Decimal | None = None
     tick_size: Decimal | None = None
@@ -208,12 +209,12 @@ class HistoricalInstrumentVersion(BaseModel):
     def _validate_eff_from(cls, value: object) -> datetime:
         return validate_bounded_utc_timestamp(value, "effective_from_utc")
 
-    @field_validator("effective_to_utc", mode="before")
+    @field_validator("effective_to_utc", "available_at_utc", mode="before")
     @classmethod
-    def _validate_eff_to(cls, value: object) -> datetime | None:
+    def _validate_eff_to(cls, value: object, info: Any) -> datetime | None:
         if value is None:
             return None
-        return validate_bounded_utc_timestamp(value, "effective_to_utc")
+        return validate_bounded_utc_timestamp(value, str(info.field_name))
 
     @field_validator("multiplier", "tick_size", "freeze_quantity", mode="before")
     @classmethod
@@ -268,12 +269,24 @@ class HistoricalInstrumentVersion(BaseModel):
         """Return immutable canonical identity key independent of mutable symbols."""
         return self.canonical_instrument_id
 
+    @property
+    def effective_available_at_utc(self) -> datetime:
+        """Return explicit publication availability time or fallback to effective_from_utc."""
+        return (
+            self.available_at_utc if self.available_at_utc is not None else self.effective_from_utc
+        )
+
     def is_effective_at(self, as_of_utc: datetime) -> bool:
         """Return True iff `as_of_utc` lies within half-open `[effective_from, effective_to)`."""
         ts = validate_bounded_utc_timestamp(as_of_utc, "as_of_utc")
         if ts < self.effective_from_utc:
             return False
         return self.effective_to_utc is None or ts < self.effective_to_utc
+
+    def is_visible_at(self, clock_utc: datetime) -> bool:
+        """Enforce both half-open effective validity and `available_at_utc <= clock_utc`."""
+        ts = validate_bounded_utc_timestamp(clock_utc, "clock_utc")
+        return self.is_effective_at(ts) and self.effective_available_at_utc <= ts
 
     def is_tradable_at(self, as_of_utc: datetime) -> bool:
         """Return True iff version is effective and status is ACTIVE at `as_of_utc`."""
@@ -300,6 +313,7 @@ class HistoricalInstrumentVersion(BaseModel):
         underlying_id: str,
         effective_from_utc: datetime,
         effective_to_utc: datetime | None = None,
+        available_at_utc: datetime | None = None,
         currency: str | None = None,
         revision_link: InstrumentRevisionLink | None = None,
     ) -> HistoricalInstrumentVersion:
@@ -323,6 +337,7 @@ class HistoricalInstrumentVersion(BaseModel):
             status=record.status,
             effective_from_utc=effective_from_utc,
             effective_to_utc=effective_to_utc,
+            available_at_utc=available_at_utc,
             isin=record.isin,
             multiplier=record.multiplier,
             tick_size=record.tick_size,

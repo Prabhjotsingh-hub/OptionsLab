@@ -519,6 +519,12 @@ class HistoricalRepository(Protocol):
         """Retrieve a snapshot by ID, returning None if absent or not visible at clock_utc."""
         ...
 
+    def query_option_chain_snapshots(
+        self, query: HistoricalQueryFilter | None = None
+    ) -> tuple[HistoricalOptionChainSnapshot, ...]:
+        """Return deterministically ordered option chain snapshots obeying clock_utc filter."""
+        ...
+
     def list_conflicts(self, *, limit: int = 1_000) -> tuple[ConflictRecord, ...]:
         """Return deterministically ordered conflict audit entries."""
         ...

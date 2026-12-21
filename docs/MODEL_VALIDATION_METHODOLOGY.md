@@ -121,3 +121,11 @@ Every Stage 10 implementation milestone must pair module unit tests with indepen
 7. **Walk-Forward Purge/Embargo Boundary Oracle:** Synthetic 14-day option trade opening 5 days before `val_start` must be purged cleanly and never leak final day spot returns into training metrics.
 8. **Event Priority Determinism Oracle:** Randomized shuffle of equal-timestamp events produces bit-identical ledger & equity series.
 9. **Kupiec / Christoffersen Exact Oracle:** Known exact Bernoulli stream ($N=250, x=5, p=0.01, n_{11}=2$) verified against closed-form analytical `LR_uc`, `LR_ind`, `LR_cc`, `Z_1`, and `Z_2` formulas to $\le 10^{-18}$.
+
+---
+
+## 5. Phase 10.4 Replay Determinism & Look-Ahead Validation Boundaries
+
+- **Deterministic Replay Trace Verification:** `ReplayCoordinator.run()` produces an immutable `ReplayTrace` whose `trace_sha256` binds `(run_id, start_utc, end_utc, counts, ordered ReplayTraceEntry sequence)`. Across both `SQLiteHistoricalStore` and `JsonlHistoricalStore` and arbitrary seeded random input permutations, identical event streams reproduce identical `ReplayTrace` and `trace_sha256` digests.
+- **Look-Ahead Adversarial Matrix:** Phase 10.4 validates strict repository query-boundary enforcement against: `available_at_utc == clock_utc` (visible), `clock_utc + 1 µs` (invisible), past observation with future availability, future option-chain snapshots, pre-effective and expired metadata (`[effective_from_utc, effective_to_utc)`), effective-yet-unpublished metadata (`effective_from_utc <= clock_utc < available_at_utc`), multi-source staggered publication delays, and defense-in-depth `CausalLeakageError` blocks if any store leaks future records.
+- **Explicit Validity Boundary:** Structural software causality guarantees prevent accidental consumption of future records relative to recorded timestamps, but **never prove look-ahead bias is impossible**: vendor timestamp errors (`available_at_utc` set too early) or out-of-band future inputs remain methodological risks requiring independent dataset provenance audits. Similarly, deterministic replay tests confirm engineering determinism rather than strategy profitability or predictive calibration.

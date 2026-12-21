@@ -208,7 +208,36 @@ class SQLiteHistoricalStore:
                 )
             if current_ver < 1:
                 self._apply_migration_v1(conn)
+            else:
+                self._ensure_metadata_causal_columns(conn)
             return SQLITE_SCHEMA_VERSION
+
+    @staticmethod
+    def _ensure_metadata_causal_columns(conn: sqlite3.Connection) -> None:
+        iv_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(instrument_versions)")}
+        if "avail_ts_us" not in iv_cols:
+            conn.execute("ALTER TABLE instrument_versions ADD COLUMN avail_ts_us INTEGER")
+            conn.execute(
+                "UPDATE instrument_versions SET avail_ts_us = eff_from_us WHERE avail_ts_us IS NULL"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_iv_causal "
+                "ON instrument_versions (avail_ts_us, eff_from_us, eff_to_us)"
+            )
+        oc_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(option_contracts)")}
+        if "eff_to_us" not in oc_cols:
+            conn.execute("ALTER TABLE option_contracts ADD COLUMN eff_to_us INTEGER")
+        if "listed_at_us" not in oc_cols:
+            conn.execute("ALTER TABLE option_contracts ADD COLUMN listed_at_us INTEGER")
+        if "avail_ts_us" not in oc_cols:
+            conn.execute("ALTER TABLE option_contracts ADD COLUMN avail_ts_us INTEGER")
+            conn.execute(
+                "UPDATE option_contracts SET avail_ts_us = eff_from_us WHERE avail_ts_us IS NULL"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_oc_causal "
+                "ON option_contracts (avail_ts_us, eff_from_us, eff_to_us)"
+            )
 
     @staticmethod
     def _apply_migration_v1(conn: sqlite3.Connection) -> None:
@@ -225,6 +254,7 @@ class SQLiteHistoricalStore:
                 status TEXT NOT NULL,
                 eff_from_us INTEGER NOT NULL,
                 eff_to_us INTEGER,
+                avail_ts_us INTEGER NOT NULL,
                 source_provider TEXT NOT NULL,
                 content_sha256 TEXT NOT NULL,
                 schema_version TEXT NOT NULL,
@@ -240,6 +270,10 @@ class SQLiteHistoricalStore:
                 ON instrument_versions (trading_symbol, eff_from_us)
             """,
             """
+            CREATE INDEX IF NOT EXISTS idx_iv_causal
+                ON instrument_versions (avail_ts_us, eff_from_us, eff_to_us)
+            """,
+            """
             CREATE TABLE IF NOT EXISTS option_contracts (
                 canonical_contract_id TEXT PRIMARY KEY,
                 underlying_instrument_id TEXT NOT NULL,
@@ -249,6 +283,9 @@ class SQLiteHistoricalStore:
                 settlement_type TEXT NOT NULL,
                 currency TEXT NOT NULL,
                 eff_from_us INTEGER NOT NULL,
+                eff_to_us INTEGER,
+                listed_at_us INTEGER,
+                avail_ts_us INTEGER NOT NULL,
                 source_provider TEXT NOT NULL,
                 content_sha256 TEXT NOT NULL,
                 schema_version TEXT NOT NULL,
@@ -258,6 +295,10 @@ class SQLiteHistoricalStore:
             """
             CREATE INDEX IF NOT EXISTS idx_oc_und_exp
                 ON option_contracts (underlying_instrument_id, expiration_date)
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_oc_causal
+                ON option_contracts (avail_ts_us, eff_from_us, eff_to_us)
             """,
             """
             CREATE TABLE IF NOT EXISTS option_quotes (
@@ -545,9 +586,9 @@ class SQLiteHistoricalStore:
                     INSERT INTO instrument_versions (
                         canonical_instrument_id, underlying_id, exchange, segment,
                         instrument_kind, trading_symbol, currency, status,
-                        eff_from_us, eff_to_us, source_provider, content_sha256,
+                        eff_from_us, eff_to_us, avail_ts_us, source_provider, content_sha256,
                         schema_version, payload_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         item.canonical_instrument_id,
@@ -562,6 +603,7 @@ class SQLiteHistoricalStore:
                         _dt_to_epoch_us(item.effective_to_utc)
                         if item.effective_to_utc is not None
                         else None,
+                        _dt_to_epoch_us(item.effective_available_at_utc),
                         item.source_provider,
                         sha,
                         HISTORICAL_RECORD_SCHEMA_VERSION,
@@ -630,9 +672,9 @@ class SQLiteHistoricalStore:
                     INSERT INTO option_contracts (
                         canonical_contract_id, underlying_instrument_id, option_type,
                         strike_price, expiration_date, settlement_type, currency,
-                        eff_from_us, source_provider, content_sha256,
-                        schema_version, payload_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        eff_from_us, eff_to_us, listed_at_us, avail_ts_us,
+                        source_provider, content_sha256, schema_version, payload_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         item.canonical_contract_id,
@@ -643,6 +685,13 @@ class SQLiteHistoricalStore:
                         item.settlement_type.value,
                         item.currency,
                         _dt_to_epoch_us(item.instrument.effective_from_utc),
+                        _dt_to_epoch_us(item.instrument.effective_to_utc)
+                        if item.instrument.effective_to_utc is not None
+                        else None,
+                        _dt_to_epoch_us(item.listed_at_utc)
+                        if item.listed_at_utc is not None
+                        else None,
+                        _dt_to_epoch_us(item.effective_available_at_utc),
                         item.instrument.source_provider,
                         sha,
                         HISTORICAL_RECORD_SCHEMA_VERSION,
@@ -1099,6 +1148,12 @@ class SQLiteHistoricalStore:
         if f.underlying_id is not None:
             clauses.append("underlying_id = ?")
             params.append(f.underlying_id)
+        if f.clock_utc is not None:
+            clock_us = _dt_to_epoch_us(f.clock_utc)
+            clauses.append("eff_from_us <= ? AND (eff_to_us IS NULL OR eff_to_us > ?)")
+            params.extend([clock_us, clock_us])
+            clauses.append("avail_ts_us <= ?")
+            params.append(clock_us)
         if f.sources is not None:
             placeholders = ",".join("?" for _ in f.sources)
             clauses.append(f"source_provider IN ({placeholders})")
@@ -1133,6 +1188,14 @@ class SQLiteHistoricalStore:
         if f.expiration_date is not None:
             clauses.append("expiration_date = ?")
             params.append(f.expiration_date.isoformat())
+        if f.clock_utc is not None:
+            clock_us = _dt_to_epoch_us(f.clock_utc)
+            clauses.append("eff_from_us <= ? AND (eff_to_us IS NULL OR eff_to_us > ?)")
+            params.extend([clock_us, clock_us])
+            clauses.append("avail_ts_us <= ?")
+            params.append(clock_us)
+            clauses.append("(listed_at_us IS NULL OR listed_at_us <= ?)")
+            params.append(clock_us)
         if f.sources is not None:
             placeholders = ",".join("?" for _ in f.sources)
             clauses.append(f"source_provider IN ({placeholders})")
@@ -1314,6 +1377,43 @@ class SQLiteHistoricalStore:
             return None
         return HistoricalOptionChainSnapshot.model_validate(
             _safe_json_loads(str(row["payload_json"]), f"snapshot:{snapshot_id}")
+        )
+
+    def query_option_chain_snapshots(
+        self, query: HistoricalQueryFilter | None = None
+    ) -> tuple[HistoricalOptionChainSnapshot, ...]:
+        f = query or HistoricalQueryFilter()
+        clauses: list[str] = []
+        params: list[Any] = []
+        if f.underlying_id is not None:
+            clauses.append("underlying_id = ?")
+            params.append(f.underlying_id)
+        if f.start_utc is not None:
+            clauses.append("obs_ts_us >= ?")
+            params.append(_dt_to_epoch_us(f.start_utc))
+        if f.end_utc is not None:
+            clauses.append("obs_ts_us <= ?")
+            params.append(_dt_to_epoch_us(f.end_utc))
+        if f.clock_utc is not None:
+            clauses.append("avail_ts_us <= ?")
+            params.append(_dt_to_epoch_us(f.clock_utc))
+        if f.sources is not None:
+            placeholders = ",".join("?" for _ in f.sources)
+            clauses.append(f"source IN ({placeholders})")
+            params.extend(f.sources)
+        where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        sql = (
+            f"SELECT payload_json FROM option_chain_snapshots{where_sql} "
+            "ORDER BY obs_ts_us ASC, snapshot_id ASC, source ASC LIMIT ? OFFSET ?"
+        )
+        params.extend([f.limit, f.offset])
+        with self._connection() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return tuple(
+            HistoricalOptionChainSnapshot.model_validate(
+                _safe_json_loads(str(r["payload_json"]), "option_chain_snapshots")
+            )
+            for r in rows
         )
 
     def save_dataset_snapshot_record(
