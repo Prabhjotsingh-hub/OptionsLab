@@ -168,3 +168,20 @@ Designing Phase 10 around an abstract `MarketEventStream` + `ExecutionGateway` p
 Following existing `pyproject.toml` constraints (zero `pyarrow`, `duckdb`, or `sqlalchemy` dependencies installed today), persistence and snapshot storage stay strictly outside `core/` behind a `HistoricalSnapshotStore` protocol:
 - **Zero-Dependency Baseline Adapter (Stage 10.3):** Compressed JSONL manifests + standard-library SQLite (`sqlite3` outside `core/`) indexed by `(underlying_asset_id, observation_timestamp_utc, available_at_utc)` with SHA-256 integrity checks.
 - **Optional Future Columnar Adapter:** If high-frequency multi-year 1-minute option chains are later introduced, an optional Parquet (`pyarrow`/`duckdb`) backend can implement the identical `HistoricalSnapshotStore` protocol without altering simulation or validation logic.
+
+---
+
+## 6. Phase 10.3 Implemented Storage, Serialization & Offline Replay Architecture
+
+Stage 10.3 implements zero-dependency durable persistence, ingestion orchestration, and deterministic snapshot verification strictly outside `core/`:
+
+1. **Pure-Stdlib Dual Storage Backends (`SQLiteHistoricalStore`, `JsonlHistoricalStore`):**
+   - `SQLiteHistoricalStore` (`sqlite_store.py`, `SQLITE_SCHEMA_VERSION = 1`): Parameterized SQLite storage using explicit `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK` transactions (individually executed DDL migrations without implicit `executescript()` commits), integer epoch-microsecond B-tree indexes (`obs_ts_us`, `quote_ts_us`, `avail_ts_us`, `eff_from_us`), `schema_migrations` version verification, `PRAGMA foreign_keys = ON`, `PRAGMA integrity_check`, and per-row SHA-256 verification. `sqlite3` usage is isolated solely to `sqlite_store.py` (enforced by AST tests).
+   - `JsonlHistoricalStore` (`jsonl_store.py`, `JSONL_SCHEMA_VERSION = "1.0.0"`): Append-safe `.jsonl` and `.jsonl.gz` streaming envelopes using staged temp files with `Path.replace()`, bounded line reads (`MAX_JSONL_LINE_BYTES`), and configurable strict vs. diagnostic corrupt-line reporting (`fail_on_corrupt_read` / `verify_integrity()`).
+   - **Canonical Serialization Parity (`serialization.py`):** Both stores persist payloads via `serialize_canonical_payload()` matching `compute_canonical_content_sha256()`, ensuring trailing-zero `Decimal` normalization and datetime UTC ISO representations round-trip cleanly with zero integrity drift.
+2. **Causal Ingestion Pipeline (`providers.py`, `bhavcopy.py`, `ingestion.py`):**
+   - `MockHistoricalDataProvider` supports paginated queries (`cursor`, `MAX_PROVIDER_PAGE_SIZE = 5_000`) and explicit failure injection (`HistoricalProviderError`).
+   - `parse_nse_bhavcopy_file` / `parse_nse_bhavcopy_text` ingest `.csv`, `.csv.gz`, and single-CSV `.zip` NSE F&O Legacy and UDiFF Bhavcopy files under strict archive bounds without fabricating bid/ask/IV.
+   - `HistoricalIngestionCoordinator` executes paginated retrieval or Bhavcopy parsing, routes through Phase 10.2 `validate_option_quote_batch`, applies `IngestionPolicyConfig` (`min_grade_to_persist`, `conflict_policy`, `persist_partial_valid_rows`), and emits structured `IngestionReport` diagnostics.
+3. **Immutable Dataset Snapshots (`snapshot.py`):**
+   - `create_dataset_snapshot()` and `verify_dataset_snapshot()` hash canonical sorted selection criteria, quality policy hash, and sorted `(record_type, record_key, content_sha256)` entries to detect post-snapshot additions (`added_record_keys`), deletions (`missing_record_keys`), or payload tampering (`modified_record_keys`).

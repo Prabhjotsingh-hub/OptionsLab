@@ -8,6 +8,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_EVEN, Decimal, InvalidOperation, Overflow, localcontext
+from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 
 from core.validators import (
@@ -34,6 +35,14 @@ MAX_EXPIRY_RULES: int = 250
 MAX_STRIKE_LADDER_SIZE: int = 1_000
 MAX_CHAIN_QUOTES_PER_SNAPSHOT: int = 5_000
 MAX_VERSION_CHAIN_LENGTH: int = 1_000
+MAX_FILE_BYTES: int = 50 * 1024 * 1024
+MAX_DECOMPRESSED_BYTES: int = 100 * 1024 * 1024
+MAX_CSV_ROWS: int = 100_000
+MAX_QUERY_LIMIT: int = 25_000
+MAX_JSONL_LINE_BYTES: int = 1_048_576
+MAX_SNAPSHOT_RECORDS: int = 100_000
+MAX_PROVIDER_PAGE_SIZE: int = 5_000
+MAX_ZIP_COMPRESSION_RATIO: int = 200
 
 MIN_HISTORICAL_UTC: datetime = datetime(1970, 1, 1, tzinfo=UTC)
 MAX_HISTORICAL_UTC: datetime = datetime(2100, 1, 1, tzinfo=UTC)
@@ -221,3 +230,46 @@ def validate_sha256_hex(value: object, field_name: str = "raw_checksum_sha256") 
 def freeze_metadata_after(value: Mapping[str, str]) -> Mapping[str, str]:
     """Return deeply immutable MappingProxyType copy of validated metadata."""
     return MappingProxyType(dict(value))
+
+
+def validate_safe_file_path(
+    path: str | Path,
+    *,
+    allowed_extensions: frozenset[str] | None = None,
+    base_dir: str | Path | None = None,
+) -> Path:
+    """Validate path safety against traversal, null bytes, unexpected suffixes & symlinks."""
+    raw = str(path)
+    if "\x00" in raw or not raw.strip():
+        raise HistoricalValidationError("File path cannot be blank or contain null bytes.")
+    candidate = Path(path)
+    if ".." in candidate.parts:
+        raise HistoricalValidationError(f"Path traversal segment '..' is disallowed in '{path}'.")
+    resolved = candidate.resolve(strict=False)
+    if base_dir is not None:
+        root_resolved = Path(base_dir).resolve(strict=False)
+        if resolved != root_resolved and root_resolved not in resolved.parents:
+            raise HistoricalValidationError(
+                f"Path '{path}' escapes permitted base directory '{base_dir}'."
+            )
+    if allowed_extensions is not None:
+        lower_name = candidate.name.lower()
+        if not any(lower_name.endswith(ext) for ext in allowed_extensions):
+            raise HistoricalValidationError(
+                f"Unsupported file extension for '{candidate.name}'; "
+                f"expected one of {sorted(allowed_extensions)}."
+            )
+    return resolved
+
+
+def validate_safe_archive_member_name(member_name: str) -> str:
+    """Reject Zip Slip traversal, drive letters, backslashes, and absolute archive entries."""
+    if not member_name or "\x00" in member_name:
+        raise HistoricalValidationError("Invalid empty or null-byte archive entry name.")
+    if member_name.startswith(("/", "\\")) or (len(member_name) >= 2 and member_name[1] == ":"):
+        raise HistoricalValidationError(f"Unsafe absolute archive member path: '{member_name}'.")
+    normalized = member_name.replace("\\", "/")
+    posix = PurePosixPath(normalized)
+    if ".." in posix.parts:
+        raise HistoricalValidationError(f"Unsafe traversal archive member path: '{member_name}'.")
+    return normalized

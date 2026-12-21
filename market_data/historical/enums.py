@@ -5,11 +5,16 @@ from __future__ import annotations
 from enum import StrEnum
 
 __all__ = [
+    "BhavcopyFormat",
+    "ConflictPolicy",
     "CorporateActionType",
     "DataOrigin",
+    "DuplicateResolutionStatus",
     "ExpiryCadence",
     "HistoricalDataGrade",
+    "HistoricalRecordType",
     "HistoricalValidationCode",
+    "StorageBackendKind",
     "ValidationSeverity",
 ]
 
@@ -114,3 +119,44 @@ class HistoricalValidationCode(StrEnum):
     PROVISIONAL_EXCHANGE_CALENDAR = "PROVISIONAL_EXCHANGE_CALENDAR"
     ZERO_VOLUME = "ZERO_VOLUME"
     UNVERIFIED_PROVIDER_ANALYTICS = "UNVERIFIED_PROVIDER_ANALYTICS"
+
+
+class BhavcopyFormat(StrEnum):
+    """Supported official NSE Futures & Options EOD Bhavcopy CSV schemas."""
+
+    NSE_FO_LEGACY_CSV = "NSE_FO_LEGACY_CSV"
+    NSE_FO_UDIFF_CSV = "NSE_FO_UDIFF_CSV"
+
+
+class DuplicateResolutionStatus(StrEnum):
+    """Outcome classification for repository record uniqueness and conflict checks."""
+
+    INSERTED = "INSERTED"
+    EXACT_DUPLICATE_SKIPPED = "EXACT_DUPLICATE_SKIPPED"
+    CONFLICT_DETECTED = "CONFLICT_DETECTED"
+    DISTINCT_SOURCE_ACCEPTED = "DISTINCT_SOURCE_ACCEPTED"
+
+
+class ConflictPolicy(StrEnum):
+    """Policy governing behavior when same-key, same-source observations disagree."""
+
+    FAIL_ON_CONFLICT = "FAIL_ON_CONFLICT"
+    QUARANTINE_AND_SKIP = "QUARANTINE_AND_SKIP"
+
+
+class StorageBackendKind(StrEnum):
+    """Supported durable historical storage backend types."""
+
+    SQLITE = "SQLITE"
+    JSONL = "JSONL"
+
+
+class HistoricalRecordType(StrEnum):
+    """Record categories persisted across historical storage backends and snapshots."""
+
+    INSTRUMENT_VERSION = "INSTRUMENT_VERSION"
+    OPTION_CONTRACT = "OPTION_CONTRACT"
+    OPTION_QUOTE = "OPTION_QUOTE"
+    PRICE_BAR = "PRICE_BAR"
+    UNDERLYING_OBSERVATION = "UNDERLYING_OBSERVATION"
+    OPTION_CHAIN_SNAPSHOT = "OPTION_CHAIN_SNAPSHOT"

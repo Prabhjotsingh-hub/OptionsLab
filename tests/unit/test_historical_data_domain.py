@@ -226,15 +226,22 @@ class TestPublicExportsAndArchitectureBoundary:
             "scipy",
             "pandas",
         }
+        sqlite3_allowed_files = {"sqlite_store.py"}
         hist_dir = _ROOT / "market_data" / "historical"
         for py_file in hist_dir.glob("*.py"):
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
-                        assert alias.name.split(".")[0] not in forbidden_imports
+                        top_pkg = alias.name.split(".")[0]
+                        if top_pkg == "sqlite3" and py_file.name in sqlite3_allowed_files:
+                            continue
+                        assert top_pkg not in forbidden_imports
                 elif isinstance(node, ast.ImportFrom) and node.module:
-                    assert node.module.split(".")[0] not in forbidden_imports
+                    top_pkg = node.module.split(".")[0]
+                    if top_pkg == "sqlite3" and py_file.name in sqlite3_allowed_files:
+                        continue
+                    assert top_pkg not in forbidden_imports
                 elif isinstance(node, ast.Constant) and isinstance(node.value, float):
                     raise AssertionError(f"{py_file.name} contains float literal {node.value!r}")
 
