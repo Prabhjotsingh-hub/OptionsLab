@@ -203,7 +203,11 @@ def _assert_close_decimal(
 ) -> None:
     if not actual.is_finite() or not expected.is_finite():
         raise PortfolioConsistencyError(f"{label} produced non-finite invariant check.")
-    if (actual - expected).copy_abs() > tolerance:
+    prec = _invariant_precision(actual, expected, tolerance)
+    with _invariant_validation_context(prec):
+        diff = (actual - expected).copy_abs()
+        exceeded = diff > tolerance
+    if exceeded:
         raise PortfolioConsistencyError(
             f"{label} invariant failed: actual ({actual}) differs from expected ({expected}) "
             f"beyond tolerance ({tolerance})."
@@ -214,14 +218,40 @@ def _exposure_math_tolerance(
     *values: Decimal,
     reported_output: Decimal,
 ) -> Decimal:
-    """Compute conservative exact-plus-rounding tolerance for exposure aggregation."""
+    """Compute conservative exact-plus-rounding tolerance for 28-digit public fields."""
     prec = _invariant_precision(*values, reported_output)
     term_bound = Decimal("0")
+    two = Decimal("2")
     with _invariant_validation_context(prec):
         for v in values:
-            term_bound = _safe_upper_add(term_bound, _input_working_bound(v, prec))
-        out_bound = _output_rounding_bound(reported_output)
+            term_bound = _safe_upper_add(
+                term_bound,
+                _safe_upper_add(_input_working_bound(v, prec), two * _output_rounding_bound(v)),
+            )
+        out_bound = two * _output_rounding_bound(reported_output)
         return _safe_upper_add(term_bound, out_bound) + Decimal("1e-22")
+
+
+def _product_math_tolerance(
+    left: Decimal,
+    right: Decimal,
+    *difference_components: Decimal,
+    reported_output: Decimal,
+) -> Decimal:
+    """Propagated 28-digit rounding tolerance for products `left * right` (or `(a - b) * c`)."""
+    prec = _invariant_precision(left, right, *difference_components, reported_output)
+    two = Decimal("2")
+    with _invariant_validation_context(prec):
+        left_err = two * _output_rounding_bound(left)
+        for comp in difference_components:
+            left_err = _safe_upper_add(left_err, two * _output_rounding_bound(comp))
+        right_err = two * _output_rounding_bound(right)
+        prop = _safe_upper_add(
+            left.copy_abs() * right_err,
+            _safe_upper_add(right.copy_abs() * left_err, left_err * right_err),
+        )
+        out_err = two * _output_rounding_bound(reported_output)
+        return _safe_upper_add(prop, out_err) + Decimal("1e-22")
 
 
 class PortfolioPosition(BaseModel):
@@ -1056,7 +1086,7 @@ class PortfolioAssetExposure(BaseModel):
         _assert_close_decimal(
             self.market_value_base,
             exp_mv,
-            _exposure_math_tolerance(
+            _product_math_tolerance(
                 self.market_value_local,
                 self.fx_rate_to_base,
                 reported_output=self.market_value_base,
@@ -1066,10 +1096,11 @@ class PortfolioAssetExposure(BaseModel):
         _assert_close_decimal(
             self.dollar_delta_base,
             exp_dd,
-            _exposure_math_tolerance(
+            _product_math_tolerance(
+                self.net_delta_local * self.spot_price,
+                self.fx_rate_to_base,
                 self.net_delta_local,
                 self.spot_price,
-                self.fx_rate_to_base,
                 reported_output=self.dollar_delta_base,
             ),
             "PortfolioAssetExposure.dollar_delta_base",
@@ -1077,7 +1108,7 @@ class PortfolioAssetExposure(BaseModel):
         _assert_close_decimal(
             self.vega_base,
             exp_v,
-            _exposure_math_tolerance(
+            _product_math_tolerance(
                 self.net_vega_local, self.fx_rate_to_base, reported_output=self.vega_base
             ),
             "PortfolioAssetExposure.vega_base",
@@ -1085,7 +1116,7 @@ class PortfolioAssetExposure(BaseModel):
         _assert_close_decimal(
             self.theta_base,
             exp_t,
-            _exposure_math_tolerance(
+            _product_math_tolerance(
                 self.net_theta_local, self.fx_rate_to_base, reported_output=self.theta_base
             ),
             "PortfolioAssetExposure.theta_base",
@@ -1093,7 +1124,7 @@ class PortfolioAssetExposure(BaseModel):
         _assert_close_decimal(
             self.rho_base,
             exp_r,
-            _exposure_math_tolerance(
+            _product_math_tolerance(
                 self.net_rho_local, self.fx_rate_to_base, reported_output=self.rho_base
             ),
             "PortfolioAssetExposure.rho_base",
@@ -1103,7 +1134,10 @@ class PortfolioAssetExposure(BaseModel):
             tol = _exposure_math_tolerance(
                 self.standalone_var_base, reported_output=self.standalone_es_base
             )
-            if self.standalone_es_base < self.standalone_var_base - tol:
+            prec = _invariant_precision(self.standalone_var_base, self.standalone_es_base, tol)
+            with _invariant_validation_context(prec):
+                below = self.standalone_es_base < self.standalone_var_base - tol
+            if below:
                 raise PortfolioConsistencyError(
                     f"standalone_es_base ({self.standalone_es_base}) cannot be strictly below "
                     f"standalone_var_base ({self.standalone_var_base})."
@@ -1189,7 +1223,7 @@ class PortfolioCurrencyExposure(BaseModel):
         _assert_close_decimal(
             self.option_market_value_base,
             exp_opt_base,
-            _exposure_math_tolerance(
+            _product_math_tolerance(
                 self.option_market_value_local,
                 self.fx_rate_to_base,
                 reported_output=self.option_market_value_base,
@@ -1199,7 +1233,7 @@ class PortfolioCurrencyExposure(BaseModel):
         _assert_close_decimal(
             self.cash_balance_base,
             exp_cash_base,
-            _exposure_math_tolerance(
+            _product_math_tolerance(
                 self.cash_balance_local,
                 self.fx_rate_to_base,
                 reported_output=self.cash_balance_base,
@@ -1645,7 +1679,10 @@ class PortfolioRiskContribution(BaseModel):
             )
         if self.standalone_var is not None and self.standalone_es is not None:
             tol = _exposure_math_tolerance(self.standalone_var, reported_output=self.standalone_es)
-            if self.standalone_es < self.standalone_var - tol:
+            prec = _invariant_precision(self.standalone_var, self.standalone_es, tol)
+            with _invariant_validation_context(prec):
+                below = self.standalone_es < self.standalone_var - tol
+            if below:
                 raise PortfolioConsistencyError(
                     f"standalone_es ({self.standalone_es}) cannot be strictly below "
                     f"standalone_var ({self.standalone_var})."
@@ -1775,7 +1812,10 @@ class PortfolioRiskSummary(BaseModel):
         tol = _exposure_math_tolerance(
             self.portfolio_var_loss, reported_output=self.portfolio_es_loss
         )
-        if self.portfolio_es_loss < self.portfolio_var_loss - tol:
+        prec_loss = _invariant_precision(self.portfolio_var_loss, self.portfolio_es_loss, tol)
+        with _invariant_validation_context(prec_loss):
+            es_below_var = self.portfolio_es_loss < self.portfolio_var_loss - tol
+        if es_below_var:
             raise PortfolioConsistencyError(
                 f"portfolio_es_loss ({self.portfolio_es_loss}) cannot be strictly below "
                 f"portfolio_var_loss ({self.portfolio_var_loss})."

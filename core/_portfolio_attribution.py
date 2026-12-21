@@ -99,16 +99,21 @@ def _isolated_ctx(
 
 
 def _round_public_28(value: Decimal) -> Decimal:
-    with localcontext(
-        Context(
-            prec=_PUBLIC_PRECISION,
-            rounding=ROUND_HALF_EVEN,
-            Emin=MIN_EMIN,
-            Emax=MAX_EMAX,
-            traps=_WORKING_TRAPS,
-        )
-    ):
-        rounded = +value
+    ctx = Context(
+        prec=_PUBLIC_PRECISION,
+        rounding=ROUND_HALF_EVEN,
+        Emin=MIN_EMIN,
+        Emax=MAX_EMAX,
+        traps=_WORKING_TRAPS,
+    )
+    try:
+        rounded = ctx.plus(value)
+    except (Overflow, InvalidOperation) as exc:
+        raise RiskCalculationError(
+            "Attributed portfolio risk value overflows supported 28-digit Decimal range."
+        ) from exc
+    if not rounded.is_finite():
+        raise RiskCalculationError("Attributed portfolio risk value is not finite.")
     return _ZERO if rounded == _ZERO else rounded
 
 

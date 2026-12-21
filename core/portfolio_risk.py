@@ -752,6 +752,14 @@ def value_portfolio(
       expiry settlement, then translated once to `portfolio.base_currency` via explicit FX quotes.
     - Explicit cash balances are aggregated per currency separately from option initial premiums.
     """
+    with _isolated_work_ctx(operation="Portfolio valuation"):
+        return _value_portfolio_impl(portfolio, market_snapshot)
+
+
+def _value_portfolio_impl(
+    portfolio: Portfolio,
+    market_snapshot: PortfolioMarketSnapshot,
+) -> PortfolioValuationResult:
     if not isinstance(portfolio, Portfolio):
         raise PortfolioValidationError("portfolio must be a Portfolio instance.")
     if not isinstance(market_snapshot, PortfolioMarketSnapshot):
@@ -1259,6 +1267,19 @@ def evaluate_portfolio_scenario(
     `APPROXIMATE_TAYLOR` (second-order local Taylor expansion plus FX translation), preserving
     exact `local + FX + cross == portfolio_mtm_pnl_base` without omitting cross terms.
     """
+    with _isolated_work_ctx(operation="Portfolio deterministic scenario evaluation"):
+        return _evaluate_portfolio_scenario_impl(
+            portfolio, market_snapshot, scenario, baseline_valuation=baseline_valuation
+        )
+
+
+def _evaluate_portfolio_scenario_impl(
+    portfolio: Portfolio,
+    market_snapshot: PortfolioMarketSnapshot,
+    scenario: PortfolioScenarioSpec,
+    *,
+    baseline_valuation: PortfolioValuationResult | None = None,
+) -> PortfolioScenarioEvaluation:
     if not isinstance(portfolio, Portfolio):
         raise PortfolioValidationError("portfolio must be a Portfolio instance.")
     if not isinstance(market_snapshot, PortfolioMarketSnapshot):
@@ -1760,11 +1781,12 @@ def evaluate_portfolio_scenario_batch(
             f"MAX_PORTFOLIO_SCENARIO_REVAL_OPS ({MAX_PORTFOLIO_SCENARIO_REVAL_OPS})."
         )
 
-    baseline = value_portfolio(portfolio, market_snapshot)
-    return tuple(
-        evaluate_portfolio_scenario(portfolio, market_snapshot, sc, baseline_valuation=baseline)
-        for sc in scen_list
-    )
+    with _isolated_work_ctx(operation="Portfolio scenario batch evaluation"):
+        baseline = value_portfolio(portfolio, market_snapshot)
+        return tuple(
+            evaluate_portfolio_scenario(portfolio, market_snapshot, sc, baseline_valuation=baseline)
+            for sc in scen_list
+        )
 
 
 def build_portfolio_scenario_from_factor_shocks(
@@ -1821,6 +1843,16 @@ def build_portfolio_scenario_from_factor_shocks(
             )
 
         if key.factor_type == RiskFactorType.SPOT_LOG_RETURN:
+            asset_ccys = {a.asset_id: a.currency for a in portfolio.assets}
+            if (
+                key.target_id in asset_ccys
+                and key.quote_currency is not None
+                and key.quote_currency != asset_ccys[key.target_id]
+            ):
+                raise CurrencyMismatchError(
+                    f"Spot factor '{key.label}' quote_currency '{key.quote_currency}' conflicts "
+                    f"with asset currency '{asset_ccys[key.target_id]}'."
+                )
             if key.target_id in spot_shocks:
                 raise PortfolioConsistencyError(f"Duplicate SPOT factor for '{key.target_id}'.")
             with _isolated_work_ctx(operation="Log-return spot conversion") as ctx:
@@ -2119,6 +2151,10 @@ def evaluate_portfolio_stress_scenario(
         if base_res.valuation.valuation_timestamp != market_snapshot.valuation_timestamp:
             raise PortfolioConsistencyError(
                 "baseline_valuation timestamp conflicts with market_snapshot.valuation_timestamp."
+            )
+        if base_res.valuation.active_position_count != portfolio.active_position_count:
+            raise PortfolioConsistencyError(
+                "baseline_valuation active_position_count conflicts with portfolio."
             )
         return _evaluate_portfolio_stress_internal(
             portfolio=portfolio,

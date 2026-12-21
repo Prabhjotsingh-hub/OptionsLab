@@ -42,6 +42,7 @@ from core.models.portfolio import (
     _assert_close_decimal,
     _exposure_math_tolerance,
     _normalize_signed_zero,
+    _product_math_tolerance,
     _validate_currency,
     _validate_flag_tuple,
     _validate_non_negative_portfolio_decimal,
@@ -1298,6 +1299,7 @@ class PortfolioScenarioCurrencyOutcome(BaseModel):
             self.total_pnl_base,
         )
         with _invariant_validation_context(prec):
+            dfx = self.fx_rate_shocked - self.fx_rate_baseline
             exp_loc = self.local_mtm_pnl_in_base
             exp_tot_decomp = (
                 self.local_mtm_pnl_in_base
@@ -1306,15 +1308,13 @@ class PortfolioScenarioCurrencyOutcome(BaseModel):
             )
             exp_tot_eq = self.total_shocked_base - self.total_baseline_base
             exp_fx_eq_loc = self.fx_rate_baseline * self.local_pnl
-            exp_fx_trans = (
-                self.fx_rate_shocked - self.fx_rate_baseline
-            ) * self.total_baseline_local
-            exp_cross = (self.fx_rate_shocked - self.fx_rate_baseline) * self.local_pnl
+            exp_fx_trans = dfx * self.total_baseline_local
+            exp_cross = dfx * self.local_pnl
 
         _assert_close_decimal(
             exp_loc,
             exp_fx_eq_loc,
-            _exposure_math_tolerance(
+            _product_math_tolerance(
                 self.fx_rate_baseline, self.local_pnl, reported_output=self.local_mtm_pnl_in_base
             ),
             "PortfolioScenarioCurrencyOutcome.local_mtm_pnl_in_base",
@@ -1322,10 +1322,11 @@ class PortfolioScenarioCurrencyOutcome(BaseModel):
         _assert_close_decimal(
             self.fx_translation_pnl_base,
             exp_fx_trans,
-            _exposure_math_tolerance(
+            _product_math_tolerance(
+                dfx,
+                self.total_baseline_local,
                 self.fx_rate_shocked,
                 self.fx_rate_baseline,
-                self.total_baseline_local,
                 reported_output=self.fx_translation_pnl_base,
             ),
             "PortfolioScenarioCurrencyOutcome.fx_translation_pnl_base",
@@ -1333,10 +1334,11 @@ class PortfolioScenarioCurrencyOutcome(BaseModel):
         _assert_close_decimal(
             self.fx_mtm_cross_pnl_base,
             exp_cross,
-            _exposure_math_tolerance(
+            _product_math_tolerance(
+                dfx,
+                self.local_pnl,
                 self.fx_rate_shocked,
                 self.fx_rate_baseline,
-                self.local_pnl,
                 reported_output=self.fx_mtm_cross_pnl_base,
             ),
             "PortfolioScenarioCurrencyOutcome.fx_mtm_cross_pnl_base",

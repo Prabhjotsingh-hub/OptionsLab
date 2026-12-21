@@ -142,16 +142,21 @@ def _isolated_ctx(
 
 
 def _round_public_28(value: Decimal) -> Decimal:
-    with localcontext(
-        Context(
-            prec=_PUBLIC_PRECISION,
-            rounding=ROUND_HALF_EVEN,
-            Emin=MIN_EMIN,
-            Emax=MAX_EMAX,
-            traps=_WORKING_TRAPS,
-        )
-    ):
-        rounded = +value
+    ctx = Context(
+        prec=_PUBLIC_PRECISION,
+        rounding=ROUND_HALF_EVEN,
+        Emin=MIN_EMIN,
+        Emax=MAX_EMAX,
+        traps=_WORKING_TRAPS,
+    )
+    try:
+        rounded = ctx.plus(value)
+    except (Overflow, InvalidOperation) as exc:
+        raise RiskCalculationError(
+            "Calculated stress value overflows supported 28-digit public Decimal range."
+        ) from exc
+    if not rounded.is_finite():
+        raise RiskCalculationError("Calculated stress value is not finite.")
     return _ZERO if rounded == _ZERO else rounded
 
 
@@ -217,7 +222,8 @@ def _resolve_stress_factor_maps(
     tuple[RiskFactorKey, ...],  # unshocked active factors
     bool,  # heterogeneous vol across legs of same asset
 ]:
-    registered_assets = {a.asset_id for a in portfolio.assets}
+    registered_assets_map = {a.asset_id: a.currency for a in portfolio.assets}
+    registered_assets = set(registered_assets_map.keys())
     active_asset_ids = {ae.asset_id for ae in base_res.valuation.asset_exposures}
     active_currencies = set(portfolio.active_currencies)
     known_currencies = active_currencies | {a.currency for a in portfolio.assets}
@@ -247,6 +253,12 @@ def _resolve_stress_factor_maps(
                     )
                 ignored_unheld.append(fk)
                 continue
+            if fk.quote_currency is not None and fk.quote_currency != registered_assets_map[aid]:
+                raise CurrencyMismatchError(
+                    f"Scenario '{scenario.scenario_id}' SPOT_LOG_RETURN factor '{fk.label}' "
+                    f"quotes currency '{fk.quote_currency}', which conflicts with asset "
+                    f"currency '{registered_assets_map[aid]}'."
+                )
             if aid not in active_asset_ids:
                 if not allow_unused:
                     raise PortfolioConsistencyError(
@@ -255,6 +267,11 @@ def _resolve_stress_factor_maps(
                     )
                 ignored_unheld.append(fk)
                 continue
+            if aid in spot_shocks:
+                raise PortfolioConsistencyError(
+                    f"Scenario '{scenario.scenario_id}' contains duplicate SPOT_LOG_RETURN shocks "
+                    f"for asset '{aid}'."
+                )
             spot_shocks[aid] = sh.shock_value
 
         elif ft == RiskFactorType.FX_LOG_RETURN:

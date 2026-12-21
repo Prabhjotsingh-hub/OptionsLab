@@ -12,7 +12,7 @@ Provides the three core portfolio risk computation backends invoked by `core.por
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from decimal import (
@@ -54,6 +54,7 @@ from core.enums import (
     RiskMethodology,
 )
 from core.exceptions import (
+    CurrencyMismatchError,
     MissingRiskMarketDataError,
     PortfolioResourceLimitError,
     RiskCalculationError,
@@ -154,16 +155,21 @@ def _isolated_work_ctx(
 
 
 def _round_public_28(value: Decimal) -> Decimal:
-    with localcontext(
-        Context(
-            prec=_PUBLIC_PRECISION,
-            rounding=ROUND_HALF_EVEN,
-            Emin=MIN_EMIN,
-            Emax=MAX_EMAX,
-            traps=_WORKING_TRAPS,
-        )
-    ):
-        rounded = +value
+    ctx = Context(
+        prec=_PUBLIC_PRECISION,
+        rounding=ROUND_HALF_EVEN,
+        Emin=MIN_EMIN,
+        Emax=MAX_EMAX,
+        traps=_WORKING_TRAPS,
+    )
+    try:
+        rounded = ctx.plus(value)
+    except (Overflow, InvalidOperation) as exc:
+        raise RiskCalculationError(
+            "Calculated portfolio risk value overflows supported 28-digit Decimal range."
+        ) from exc
+    if not rounded.is_finite():
+        raise RiskCalculationError("Calculated portfolio risk value is not finite.")
     return _ZERO if rounded == _ZERO else rounded
 
 
@@ -174,6 +180,53 @@ def _normalize_zero(value: Decimal) -> Decimal:
 def _append_unique_flag(flags: list[RiskEstimationFlag], flag: RiskEstimationFlag) -> None:
     if flag not in flags:
         flags.append(flag)
+
+
+def _resolve_spot_factor_indices(
+    *,
+    asset_ids: Sequence[str],
+    asset_currencies: Mapping[str, str],
+    factor_idx_map: Mapping[RiskFactorKey, int],
+    source_label: str,
+) -> dict[str, int]:
+    """Resolve `SPOT_LOG_RETURN` columns accepting unqualified or asset-currency keys."""
+    for fk in factor_idx_map:
+        if (
+            fk.factor_type == RiskFactorType.SPOT_LOG_RETURN
+            and fk.target_id in asset_currencies
+            and fk.quote_currency is not None
+            and fk.quote_currency != asset_currencies[fk.target_id]
+        ):
+            raise CurrencyMismatchError(
+                f"{source_label} factor '{fk.label}' quotes currency '{fk.quote_currency}', "
+                f"which conflicts with asset '{fk.target_id}' currency "
+                f"'{asset_currencies[fk.target_id]}'."
+            )
+
+    resolved: dict[str, int] = {}
+    for aid in sorted(asset_ids):
+        k_plain = RiskFactorKey(factor_type=RiskFactorType.SPOT_LOG_RETURN, target_id=aid)
+        k_curr = RiskFactorKey(
+            factor_type=RiskFactorType.SPOT_LOG_RETURN,
+            target_id=aid,
+            quote_currency=asset_currencies[aid],
+        )
+        has_plain = k_plain in factor_idx_map
+        has_curr = k_curr in factor_idx_map
+        if has_plain and has_curr:
+            raise RiskConsistencyError(
+                f"{source_label} contains ambiguous duplicate SPOT_LOG_RETURN factors for "
+                f"asset '{aid}' (both unqualified and '{asset_currencies[aid]}' keys)."
+            )
+        if has_plain:
+            resolved[aid] = factor_idx_map[k_plain]
+        elif has_curr:
+            resolved[aid] = factor_idx_map[k_curr]
+        else:
+            raise MissingRiskMarketDataError(
+                f"{source_label} is missing required SPOT_LOG_RETURN factor for '{aid}'."
+            )
+    return resolved
 
 
 class _HoldingUnitSpec:
@@ -852,15 +905,14 @@ def run_portfolio_historical_var_es(
     factor_idx_map = {fk: idx for idx, fk in enumerate(aligned_returns.factors)}
     base_ccy = portfolio.base_currency
 
-    spot_col_by_asset: dict[str, int] = {}
+    spot_col_by_asset = _resolve_spot_factor_indices(
+        asset_ids=tuple(baseline.asset_spots0.keys()),
+        asset_currencies=baseline.asset_currencies,
+        factor_idx_map=factor_idx_map,
+        source_label="aligned_returns",
+    )
     iv_col_by_asset: dict[str, int] = {}
     for aid in sorted(baseline.asset_spots0.keys()):
-        spot_key = RiskFactorKey(factor_type=RiskFactorType.SPOT_LOG_RETURN, target_id=aid)
-        if spot_key not in factor_idx_map:
-            raise MissingRiskMarketDataError(
-                f"aligned_returns is missing required SPOT_LOG_RETURN factor for '{aid}'."
-            )
-        spot_col_by_asset[aid] = factor_idx_map[spot_key]
         iv_key = RiskFactorKey(
             factor_type=RiskFactorType.IMPLIED_VOL_CHANGE, target_id=aid, tenor_bucket=None
         )
@@ -1248,12 +1300,12 @@ def run_portfolio_parametric_delta_normal_var_es(
     factor_idx_map = {fk: idx for idx, fk in enumerate(covariance_spec.factors)}
     base_ccy = portfolio.base_currency
 
-    for aid in sorted(baseline.asset_spots0.keys()):
-        sk = RiskFactorKey(factor_type=RiskFactorType.SPOT_LOG_RETURN, target_id=aid)
-        if sk not in factor_idx_map:
-            raise MissingRiskMarketDataError(
-                f"covariance_spec is missing required SPOT_LOG_RETURN factor for '{aid}'."
-            )
+    spot_idx_by_asset = _resolve_spot_factor_indices(
+        asset_ids=tuple(baseline.asset_spots0.keys()),
+        asset_currencies=baseline.asset_currencies,
+        factor_idx_map=factor_idx_map,
+        source_label="covariance_spec",
+    )
     for ccy in baseline.active_currencies_for_fx:
         fk = RiskFactorKey(
             factor_type=RiskFactorType.FX_LOG_RETURN, target_id=ccy, quote_currency=base_ccy
@@ -1369,9 +1421,7 @@ def run_portfolio_parametric_delta_normal_var_es(
             ccy = unit.currency
             fx0 = unit.fx0
             spot0 = unit.spot0
-            spot_idx = factor_idx_map[
-                RiskFactorKey(factor_type=RiskFactorType.SPOT_LOG_RETURN, target_id=aid)
-            ]
+            spot_idx = spot_idx_by_asset[aid]
             fx_idx = (
                 factor_idx_map[
                     RiskFactorKey(
@@ -1882,14 +1932,12 @@ def run_portfolio_monte_carlo_var_es(
     )
 
     base_ccy = portfolio.base_currency
-    spot_factor_by_asset: dict[str, int] = {}
-    for aid in sorted(baseline.asset_spots0.keys()):
-        sk = RiskFactorKey(factor_type=RiskFactorType.SPOT_LOG_RETURN, target_id=aid)
-        if sk not in factor_idx_map:
-            raise MissingRiskMarketDataError(
-                f"covariance_spec is missing required SPOT_LOG_RETURN factor for '{aid}'."
-            )
-        spot_factor_by_asset[aid] = factor_idx_map[sk]
+    spot_factor_by_asset = _resolve_spot_factor_indices(
+        asset_ids=tuple(baseline.asset_spots0.keys()),
+        asset_currencies=baseline.asset_currencies,
+        factor_idx_map=factor_idx_map,
+        source_label="covariance_spec",
+    )
 
     fx_factor_by_ccy: dict[str, int] = {}
     for ccy in baseline.active_currencies_for_fx:
