@@ -1,0 +1,170 @@
+# OptionsLab — Backtesting Engine & Portfolio Accounting Architecture
+
+**Phase:** 10.1 (Design Only — Zero Production Code)  
+**Baseline:** `master` @ `581efd94442d5ae66573fd99e547e1cae129d15c`  
+**Scope:** Subsystem Boundaries, Hybrid Event-Driven Architecture, Deterministic Ordering, Lifecycle & Ledger Accounting, Resource Limits & Paper-Trading Compatibility
+
+---
+
+## 1. Subsystem Boundary & Phase 1–9 Preservation
+
+Per Section 4 & Section 10 invariants, Phase 10 builds around—never inside—the completed pure-`Decimal` quantitative foundation (`core/`):
+
+```mermaid
+flowchart TD
+    subgraph Existing["Protected Phases 1-9 Core (UNMODIFIED pure-Decimal + Pydantic v2)"]
+        PAY["core/payoff.py & core/strategy_payoff.py (Expiry Settlement & Leg Flows)"]
+        PRICE["core/pricing.py & core/greeks.py & core/volatility.py"]
+        RISK["core/portfolio_risk.py & core/covariance.py (Portfolio Valuation, VaR/ES, Attribution, Stress)"]
+        MOD["core/models/* (OptionContract, OptionPosition, Strategy, Portfolio, MarketQuote)"]
+    end
+
+    subgraph HistoricalData["Historical Data Subsystem (market_data/historical/)"]
+        HPROT["protocols.py (HistoricalMarketDataSource causal interface)"]
+        HMOD["models.py (HistoricalInstrumentVersion, HistoricalOptionChainSnapshot, CorporateActionEvent)"]
+        HSTORE["store.py (Read-only Parquet/SQLite snapshot store + SHA-256 verification)"]
+        HPROV["providers/ (Bhavcopy normalizer, recorded snapshots, MockHistoricalDataProvider)"]
+    end
+
+    subgraph BacktestingEngine["Backtesting & Validation Subsystem (backtesting/)"]
+        CLK["clock.py & events.py (Deterministic Causal EventQueue)"]
+        SIM["execution.py & fees.py (ExecutionSimulator, Depth Walk, Multi-Leg & VersionedFeeSchedule)"]
+        ACCT["accounting.py & margin.py (Cash, Position, Trade, Order/Fill Ledgers + Expiry/Margin)"]
+        RUN["engine.py & strategy_api.py (BacktestEngine + CausalContext)"]
+        EVAL["performance.py & walk_forward.py (Metrics, OOS Walk-Forward, DSR/FDR)"]
+        RVAL["risk_backtest.py (Kupiec, Christoffersen, Acerbi-Szekely Z1/Z2, Clean PnL)"]
+    end
+
+    BacktestingEngine --> Existing
+    BacktestingEngine --> HistoricalData
+    HistoricalData --> MOD
+    HistoricalData --> PAY
+```
+
+### Dependency & Numerical Boundary Rules
+1. **`core/` Remains Unmodified & Self-Contained:** Existing Phases 1–9 engines (`core/payoff.py`, `core/strategy_payoff.py`, `core/pricing.py`, `core/greeks.py`, `core/volatility.py`, `core/risk.py`, `core/scenario.py`, `core/covariance.py`, `core/portfolio_risk.py`) are consumed as deterministic libraries. No `backtesting`, historical file I/O, database, or statistical test dependency is imported into `core/`.
+2. **Reuse Without Bypass:**
+   - Option expiry intrinsic payoffs at contract settlement MUST invoke `core.payoff.calculate_contract_expiry_payoff`.
+   - Mark-to-market theoretical pricing, implied volatility, Greeks, and multi-asset portfolio valuation / VaR / ES forecasts MUST invoke `core.pricing`, `core.volatility`, `core.greeks`, `core.portfolio_risk.value_portfolio`, and `calculate_portfolio_*_var_es`—never duplicating separate BSM/VaR formulas.
+3. **Pure-`Decimal` Ledger & Fill Boundary:** All ledgers, cash balances, fill prices, transaction charges, multipliers, realized/unrealized P&L, equity curves, and drawdowns inside `backtesting/` execute strictly in isolated `Decimal` contexts (`ROUND_HALF_EVEN`), completely free of `float` arithmetic. Any downstream `SciPy`/`NumPy` statistical p-value or stationary bootstrap adapter (if approved in Stage 10.7/10.9) converts cleanly at the statistical boundary per `ADR-003`.
+
+---
+
+## 2. Selected Architecture: Hybrid Event-Driven Execution + Scheduled Bar Valuation
+
+### Architecture Comparison & Rationale
+
+| Architecture Candidate | Description | Assessment for Options Portfolios |
+| :--- | :--- | :--- |
+| **Pure Bar-Driven / Vectorized Matrix** | Evaluates all trades synchronously on fixed daily/minute close arrays | **Unsuitable:** Cannot represent asynchronous multi-leg sequential fills, intraday stop-loss triggers alongside daily mark schedules, expiry settlements mid-session, corporate action adjustments prior to open, margin breaches, or varying contract strike universes across time. |
+| **Pure L3 Tick-by-Tick Replay** | Processes every single order-book add/modify/cancel message | **Disproportionate & Unavailable:** NSE multi-year L3 full order-book tick history is multi-terabyte and unavailable to retail/most institutional stacks without paid exchange feeds; pure `Decimal` execution over billions of order messages would violate bounded runtime budgets. |
+| **Selected: Hybrid Event-Driven Core with Discrete Snapshot/Bar Market Feeds** | Causal priority queue processes discrete market snapshots/bars (`1m`/`5m`/`15m`/`1d` option chains & spot bars), scheduled calendar events (`EXPIRY_SETTLEMENT`, `CORPORATE_ACTION`, `VALUATION_MARK`), and granular strategy/execution events (`STRATEGY_SIGNAL`, `ORDER_SUBMIT`, `ORDER_FILL`) | **Optimal:** Enforces strict causal time ordering (`available_at_utc <= clock`), handles multi-leg timing/partial fills/legging cleanly, triggers expiry & corporate-action transitions deterministically, supports both EOD Bhavcopy (`SILVER`) and 1-minute/snapshot (`GOLD`) datasets identically, and shares the exact event interface required for future Paper Trading. |
+
+---
+
+## 3. Event Lifecycle, Deterministic Priority Ordering & State Transitions
+
+### 3.1 Canonical Event Priority Ordering
+When multiple events share identical `event_timestamp_utc`, deterministic reproducibility requires strict lexicographic ordering by `(event_timestamp_utc, priority_rank, sequence_id)` (never relying on heap insertion instability or dict iteration order):
+
+| Priority Rank | `BacktestEventKind` | Deterministic Semantic Role |
+| :---: | :--- | :--- |
+| `10` | `CALENDAR_PRE_OPEN` | Loads exchange holiday status & freezes active contract lifecycle for session |
+| `20` | `CORPORATE_ACTION` | Converts open positions on ex-date into adjusted strike/multiplier revisions + cash-in-lieu before market open |
+| `30` | `MARKET_OPEN` | Transitions trading session gate to `REGULAR` |
+| `40` | `MARKET_DATA_TICK` / `UNDERLYING_BAR` / `OPTION_CHAIN_SNAPSHOT` | Updates read-only visible market state **only** if `available_at_utc <= event_timestamp_utc` |
+| `50` | `MARGIN_OR_RISK_CHECK` | Recomputes portfolio MTM margin requirement on updated quotes; flags maintenance margin calls |
+| `60` | `ORDER_FILL` / `ORDER_PARTIAL_FILL` / `ORDER_REJECT` | Executes pending queued orders whose `eligible_exec_utc <= event_timestamp_utc`, mutating Ledgers atomically |
+| `70` | `STRATEGY_SIGNAL` | Invokes deterministic `StrategyLogic.on_market_event(causal_view)` emitting read-only `OrderIntent`s (`exec_utc = now + latency`) |
+| `80` | `MARKET_CLOSE` | Ends regular continuous trading; cancels unfilled `DAY` orders |
+| `90` | `EXPIRY_SETTLEMENT` | Executes at expiry cutoff: settles `CASH` options via Phase 2 payoff or triggers `PHYSICAL` delivery/auto-close + statutory Exercise STT |
+| `95` | `VALUATION_MARK` | Appends immutable daily/bar mark-to-market snapshot (`EquityCurvePoint`) using non-fabricated MTM cascade |
+| `100` | `RISK_FORECAST_AUDIT` | Emits Phase 8/9 VaR/ES forecast (snapshot frozen at mark time) for out-of-sample Model Validation matching against $t + h$ frozen realized loss |
+
+### 3.2 Lookahead, Survivorship & Selection Bias Controls
+1. **`CausalDataView` Proxy:** Strategy callbacks **never** receive raw `HistoricalMarketDataSource` handles or full series objects; they receive a read-only `CausalDataView` bound to `clock_utc`, exposing only bars/snapshots with `available_at_utc <= clock_utc`.
+2. **Causal Instrument Visibility:** At `clock_utc`, contracts with `effective_from_utc > clock_utc` are invisible; expired contracts (`expiration_date < clock_date_ist`) remain queryable for accounting/audit only and blocked from new opening orders.
+3. **EOD Close Availability Delay & Causal Execution Mode:** Daily Bhavcopy closing settlement prices and post-close VWAP indexes carry `available_at_utc` *after* continuous close (`>= 15:30 IST`), preventing intra-day 15:20 orders from observing the 15:30 settlement close. EOD-only datasets mandate an explicit `CausalExecutionLagMode`: default `NEXT_SESSION_OPEN_CAUSAL` (signals generated from Day $t$ EOD execute at Day $t+1$ open/first bar) vs explicit opt-in `SAME_CLOSE_RESEARCH_APPROXIMATION` emitting a mandatory `INTRABAR_CLOSE_LOOKAHEAD_APPROXIMATION` warning.
+
+---
+
+## 4. Order, Strategy & Portfolio Accounting Architecture
+
+### 4.1 Four Immutable Append-Only Ledgers
+To prevent mutating state or double-counting premiums, costs, and equity, `backtesting/` separates accounting into four append-only ledgers:
+
+1. **Order & Fill Ledger (`OrderRecord` / `FillRecord`):**
+   - States: `CREATED` → `SUBMITTED` → (`PARTIALLY_FILLED` | `FILLED` | `CANCELLED` | `REJECTED` | `EXPIRED`).
+   - Captures `parent_package_id`, `leg_index`, `contract_version_id`, `side` (`BUY` / `SELL`), `intended_action` (`OPEN` / `CLOSE` / `ADJUST` / `UNWIND_LEGGED`), `signal_timestamp_utc`, `exec_timestamp_utc`, `requested_qty`, `filled_qty`, `fill_price_per_unit`, `quote_grade`, `provenance_flag`, and complete `TransactionCostBreakdown`.
+2. **Trade & Lot-Matching Ledger (`TradeLot` / `ClosedTradeRecord`):**
+   - Tracks tax-lot entries cleanly by `(contract_version_id, portfolio_strategy_id | standalone)`. Supports deterministic `FIFO` (default for Indian derivatives tax/accounting consistency) or `SPECIFIC_STRATEGY_LEG_ID` lot matching on partial closes without partial-unwind drift on parent `PortfolioStrategy`.
+   - Computes exact **Realized Trading P&L**:
+     - Closing a `LONG` lot (`qty` bought at $p_{\text{open}}$, sold at $p_{\text{close}}$): `(p_close - p_open) * multiplier * qty` (gross), explicitly paired with cumulative allocated open + close transaction charges to report **Net Realized P&L**.
+     - Closing a `SHORT` lot (`qty` sold at $p_{\text{open}}$, bought back at $p_{\text{close}}$): `(p_open - p_close) * multiplier * qty` (gross), less charges.
+3. **Position Ledger (`PositionStateSnapshot`):**
+   - Maintains net open lots per contract/strategy (`PortfolioPositionStatus`: `OPEN`, transitioning to `EXPIRED`, `EXERCISED`, `ASSIGNED`, or `CLOSED`).
+   - **Canonical Compatibility Adapter:** Projects active open lots cleanly into existing immutable `core.models.portfolio.Portfolio` (`PortfolioPosition`, `PortfolioStrategy`, `PortfolioCashBalance`) via a read-only `to_core_portfolio(as_of_utc)` snapshot builder—**without feeding `OptionPosition.net_initial_cash_flow` twice into `PortfolioCashBalance`** (`Phase 9.1 A2-L01` rule).
+4. **Cash & Margin Ledger (`CashLedgerEntry`):**
+   - Append-only signed cash movements with explicit `CashEntryKind`:
+     `INITIAL_CAPITAL_DEPOSIT`, `CAPITAL_WITHDRAWAL`, `OPTION_PREMIUM_PAID`, `OPTION_PREMIUM_RECEIVED`, `TRANSACTION_FEE_AND_TAX`, `EXPIRY_CASH_SETTLEMENT`, `PHYSICAL_DELIVERY_DEBIT_OR_CREDIT`, `CORPORATE_ACTION_CASH_IN_LIEU`, `MARGIN_INTEREST_OR_FUNDING`.
+   - Exact **Cash Conservation Identity**:
+     $$\text{Cash}_{t} = \text{Cash}_{0} + \sum_{k \le t} \Delta \text{Cash}_k$$
+
+### 4.2 Handling Option Premiums, Short Liabilities, Expiry & NSE Physical Delivery
+- **Short Option Equity Neutrality:** Selling 1 option contract at premium $P = 100$ with $m=50$ ($\text{gross} = 5{,}000$) and fees $c = 20$:
+  - `Cash` changes by $+5{,}000 - 20 = +4{,}980$.
+  - `Options_MTM_Value` changes by $-5{,}000$ (short liability marked at entry ask/bid/mid cascade).
+  - Net `Total Equity` $= \text{Cash} + \text{Options\_MTM\_Value}$ changes by exact $-20$ (`-fees`). Cash inflows from short sales **never** appear as instantaneous profit!
+- **Mark-to-Market Valuation Cascade (`ValuationMarkPolicy`):** For computing `EquityCurvePoint` only (never execution fills!), option marks follow configurable non-fabricated priority:
+  1. Observed two-sided `mid_price` (`(bid + ask) / 2` when `GOLD`/`SILVER` two-sided).
+  2. Official exchange `closing_settlement_price` (EOD settlement mark).
+  3. Last observed `mid_price` forward-carried **only** up to `max_staleness_seconds`, tagged `STALE_MARK`, OR BSM model price marked from aligned OTM/ATM IV surface (`THEORETICAL_BS_MARK`, strictly flagged). If none qualifies, mark raises valuation gap diagnostic rather than assuming `0`.
+- **Expiry, Exercise & Assignment (`NSE CASH` vs `NSE PHYSICAL`):**
+  - At `EXPIRY_SETTLEMENT`, `SettlementSpot` ($S_T$) settles European contracts via `core.payoff.calculate_contract_expiry_payoff`.
+  - OTM/ATM contracts ($I = 0$) expire worthless (`PortfolioPositionStatus.EXPIRED`, closing MTM liability/asset to `0`, realizing net entry cash flow minus entry charges).
+  - **ITM Index Options (`SettlementType.CASH`):** Cash settles $d \cdot I \cdot m \cdot q$; `LONG` ITM incurs statutory **Exercise STT** parameterized in `VersionedFeeSchedule` (`EXERCISED`). `SHORT` ITM incurs `ASSIGNED` cash debit.
+  - **ITM Stock Options (`SettlementType.PHYSICAL` — NSE Stock F&O):** Policy configurable between:
+    1. `AUTO_SQUARE_OFF_PRE_EXPIRY` *(Recommended Realistic Filter for Cash-Only Strategies)*: Force-closes stock option lots $T_{\text{cutoff}}$ minutes (e.g., 30–60 min) before final expiry close via `ExecutionSimulator`, avoiding physical stock delivery obligations & heavy SEBI staggered physical-delivery margin escalations.
+    2. `PHYSICAL_DELIVERY_T1_AUCTION_SETTLEMENT`: Simulates physical exercise assignment conversion into temporary T+1 equity delivery exposure liquidated deterministically at the next session's opening/VWAP equity auction back into `CashBalance` (applying equity delivery brokerage, delivery STT, stamp duty, and T+1 opening execution slippage) so `core.models.portfolio.Portfolio` (pure options + cash) remains 100% unmodified without needing persistent stock inventory models in `core/`.
+
+### 4.3 Capital, Margin Utilization & Zero-Credit-Trap Denominator
+- **Margin Model Abstraction (`MarginCalculator` Protocol):** Separate from payoff math, models NSE **SPAN + Exposure** approximation:
+  - *Defined-Risk Spreads / Long-Only:* Exact max-loss width (`calculate_strategy_max_loss` via `core.strategy_payoff`) + net spread margin.
+  - *Short Uncovered / Portfolio Book:* Conservative tiered initial + maintenance percentage margin on spot notional (`spot * mult * qty`) + OTM adjustment floor, parameterized via versioned `MarginSchedule` (plus optional SEBI pre-expiry physical-delivery margin escalation steps for physical stock F&O).
+- **Equity & Return Conservation Invariants (Reconciled Every Bar & Final Close):**
+  $$\text{TotalEquity}_t \equiv \text{CashBalance}_t + \sum_{p \in \text{Open}} \text{MTM}_p(t)$$
+  $$\text{TotalEquity}_t - \text{InitialDeposit}_0 - \text{NetExternalFlows}_t \equiv \text{CumulativeRealizedGrossPnL}_t + \text{TotalUnrealizedGrossPnL}_t - \text{CumulativeFeesAndTaxes}_t$$
+  - Capital Utilization $\% = \text{MarginUsed}_t / \text{TotalEquity}_t$. Returns are normalized strictly against **Committed Capital / Initial Equity** (or `max(InitialEquity, PeakMarginRequirement)`), **never** divided by net option credit received (`signed_premium_cash_flow > 0`).
+  - **Account Ruin / Stop-Out Guard ($E_t \le 0$):** If adverse option moves drive `TotalEquity_t <= 0`, `MarginBreachPolicy` triggers `BANKRUPT_STOP_OUT`, halting new openings, liquidating open books on the next tradable bar, and preserving exact negative/zero equity bounds (`Sharpe/Sortino` marked `ACCOUNT_RUIN_REACHED` instead of dividing by $\le 0$ equity). For active margin shortfalls ($0 < \text{FreeMargin}$, below maintenance), configurable `MARGIN_BREACH_ACTION` emits `LOG_DEFICIT_ONLY` or schedules `AUTO_LIQUIDATE_NEXT_BAR` across the spread.
+
+---
+
+## 5. Security, Reproducibility, Resource Limits & Future Paper Trading
+
+### 5.1 Cryptographic Provenance & `BacktestRunManifest`
+Every completed backtest emits an immutable run manifest containing:
+- `run_id: UUID`, `executed_at_utc: datetime`
+- `strategy_config_hash: str`, `execution_policy_hash: str`, `fee_schedule_hash: str`, `margin_schedule_hash: str` (all canonical SHA-256 over deterministic sorted JSON)
+- `dataset_id: str`, `dataset_checksum_sha256: str`
+- `rng_seed: int` (for deterministic Monte Carlo VaR steps inside backtests; event execution itself is seedless and deterministic!)
+- `code_git_commit: str`, `optionslab_version: str`, `python_version: str`
+- Structured redacted audit log stream (`config.logging_config.redact_sensitive_text`).
+
+### 5.2 Resource Limits (`backtesting/` Safety Caps)
+To prevent unbounded datasets or combinatorial option loops from exhausting memory/CPU:
+- `MAX_BACKTEST_TRADING_DAYS: int = 7_500` (~30 years daily)
+- `MAX_BACKTEST_EVENTS: int = 5_000_000`
+- `MAX_OPEN_POSITIONS_SIMULTANEOUS: int = 1_000` (matching `MAX_PORTFOLIO_POSITIONS`)
+- `MAX_ORDERS_PER_RUN: int = 250_000`
+- `MAX_CHAIN_CONTRACTS_PER_SNAPSHOT: int = 2_500` (filtered per underlying/expiry window)
+- Streaming snapshot generator iteration: only current + active trailing window bars remain resident in memory rather than loading an entire multi-year 1-minute option-chain archive into RAM at once.
+
+### 5.3 Future Paper-Trading Compatibility Boundary (Not Implemented Now)
+Designing Phase 10 around an abstract `MarketEventStream` + `ExecutionGateway` protocol guarantees seamless forward migration to paper trading:
+- **Backtest Mode:** `MarketEventStream` replays `HistoricalMarketDataSource` snapshots; `ExecutionGateway` routes `OrderIntent` to `ExecutionSimulator`.
+- **Future Paper-Trading Mode:** `MarketEventStream` wraps Phase 7.4.6 `WebSocketMarketDataStreamer` (`StreamTickEvent`) + live REST snapshots; `ExecutionGateway` routes `OrderIntent` to a paper-fill simulator tracking live bid/ask depth — while reusing **100% identical** `StrategyLogic`, `CausalDataView`, `Order/Fill/Position/Cash/Trade Ledgers`, and risk-limit checks without rewriting core accounting.
+
+### 5.4 Read-Only Storage Strategy (`HistoricalSnapshotStore`)
+Following existing `pyproject.toml` constraints (zero `pyarrow`, `duckdb`, or `sqlalchemy` dependencies installed today), persistence and snapshot storage stay strictly outside `core/` behind a `HistoricalSnapshotStore` protocol:
+- **Zero-Dependency Baseline Adapter (Stage 10.3):** Compressed JSONL manifests + standard-library SQLite (`sqlite3` outside `core/`) indexed by `(underlying_asset_id, observation_timestamp_utc, available_at_utc)` with SHA-256 integrity checks.
+- **Optional Future Columnar Adapter:** If high-frequency multi-year 1-minute option chains are later introduced, an optional Parquet (`pyarrow`/`duckdb`) backend can implement the identical `HistoricalSnapshotStore` protocol without altering simulation or validation logic.
