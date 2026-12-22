@@ -125,3 +125,12 @@ Phase 10.5 implements the deterministic pure-`Decimal` historical execution and 
 3. **Multi-Leg Execution & Versioned Fees (`multileg.py`, `fees.py`):**
    - `execute_multileg_package()` supports `SIMULTANEOUS_PACKAGE` (`ALL_OR_NONE` and exact GCD `COMMON_RATIO_PRO_RATA` scaling), `SEQUENTIAL_LEG` (`LONG_HEDGE_FIRST` default, `SHORT_FIRST`, `ILLIQUID_FIRST`, `LEG_INDEX_ORDER` with `LEGGING_GAP_UNHEDGED` reporting), and `INDEPENDENT_LEG` (`PARTIAL_PACKAGE_UNHEDGED` diagnostics).
    - `VersionedFeeScheduleRegistry` & `calculate_transaction_costs()` require caller-supplied effective-dated statutory rates (zero hardcoded tax rates), apply GST strictly to taxable service components, enforce buy-only stamp duty and side/exercise-basis STT, deduplicate flat per-order brokerage across partial fills, and mark omitted rate components as `UNCONFIGURED_UNAVAILABLE`.
+
+---
+
+## 8. Phase 10.6 Execution-to-Accounting & Settlement Integration
+
+Phase 10.5 `ExecutionReport` outputs flow directly into Phase 10.6 `FourLedgerAccountant.ingest_execution_report()` and `process_contract_expiry_settlement()`:
+
+1. **Fee Allocation & Cash Flow Separation:** Premium notionals post separately from statutory fee charges (`OPTION_PREMIUM_PAID`/`RECEIVED` vs `TRANSACTION_FEE_AND_TAX` / `FORCED_LIQUIDATION_FEE_OR_ADJUSTMENT`) so per-fill transaction costs pro-rate without rounding drift across partial closes and reversals (`SUM(allocated) == original_fee`).
+2. **Exercise STT & Physical Settlement Integration:** ITM cash exercise applies `VersionedFeeSchedule` under `FeeChargeBasis.OPTION_EXERCISE_SETTLEMENT` against settlement notional (`settlement_spot * multiplier * qty`), while `AUTO_SQUARE_OFF_PRE_EXPIRY` invokes `HistoricalExecutionSimulator` cleanly prior to expiry. Partial square-off fills leave remaining open contracts explicitly unsettled (`UNSETTLED_MISSING_PRICE`) until closed or T+1 liquidated.

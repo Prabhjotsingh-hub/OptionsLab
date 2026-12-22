@@ -129,3 +129,13 @@ Every Stage 10 implementation milestone must pair module unit tests with indepen
 - **Deterministic Replay Trace Verification:** `ReplayCoordinator.run()` produces an immutable `ReplayTrace` whose `trace_sha256` binds `(run_id, start_utc, end_utc, counts, ordered ReplayTraceEntry sequence)`. Across both `SQLiteHistoricalStore` and `JsonlHistoricalStore` and arbitrary seeded random input permutations, identical event streams reproduce identical `ReplayTrace` and `trace_sha256` digests.
 - **Look-Ahead Adversarial Matrix:** Phase 10.4 validates strict repository query-boundary enforcement against: `available_at_utc == clock_utc` (visible), `clock_utc + 1 µs` (invisible), past observation with future availability, future option-chain snapshots, pre-effective and expired metadata (`[effective_from_utc, effective_to_utc)`), effective-yet-unpublished metadata (`effective_from_utc <= clock_utc < available_at_utc`), multi-source staggered publication delays, and defense-in-depth `CausalLeakageError` blocks if any store leaks future records.
 - **Explicit Validity Boundary:** Structural software causality guarantees prevent accidental consumption of future records relative to recorded timestamps, but **never prove look-ahead bias is impossible**: vendor timestamp errors (`available_at_utc` set too early) or out-of-band future inputs remain methodological risks requiring independent dataset provenance audits. Similarly, deterministic replay tests confirm engineering determinism rather than strategy profitability or predictive calibration.
+
+---
+
+## 6. Phase 10.6 Accounting Conservation, Valuation Non-Fabrication & Research Margin Disclosure
+
+- **Four-Ledger Accounting Conservation:** `reconcile_four_ledgers()` continuously verifies the exact pure-`Decimal` conservation laws linking `OrderFillLedger`, `TradeLedger`, `PositionLedger`, and `CashMarginLedger`:
+  1. `CashBalance + MarkedOptionsMarketValue == InitialCapital + NetExternalFlows + FundingNet + RealizedGrossPnL + MarkedUnrealizedGrossPnL - UnvaluedOpenCostBasis - TotalFeesCharged`.
+  2. `sum(RealizedOpenFees + RealizedCloseFees) + sum(OpenLotRemainingFees) == CumulativeFeesCharged` (zero sub-paise drift across partial closes, 1/3 tails, and reversals).
+- **Explicit Margin Model Boundary:** `MarginScheduleConfig` calculations are parameterized research/stress models (`is_assumed_research_model=True`) and do **not** claim legal equivalence to exchange SPAN + Exposure formulas.
+- **Causal Valuation Boundary:** `PositionMarkRecord` never fabricates missing marks (`MISSING` retains `mark_price=None`); empirical mark-to-market coverage depends on historical quote completeness and accurate `available_at_utc` metadata.
