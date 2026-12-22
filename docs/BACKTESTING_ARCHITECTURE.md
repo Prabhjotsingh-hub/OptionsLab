@@ -204,3 +204,13 @@ Phase 10.4 establishes the pure-Decimal, zero-float deterministic offline replay
 4. **Offline Replay Coordinator & Bounds (`replay.py`, `_common.py`):**
    - `ReplayCoordinator.run()` enforces `MAX_EVENT_QUEUE_SIZE = 100_000`, `MAX_EVENT_BATCH_SIZE = 25_000`, `MAX_REPLAY_EVENTS = 250_000`, `MAX_CAUSAL_QUERY_LIMIT = 25_000`, canonically sorts incoming events by `ordering_key` before enqueueing (preserving trace permutation invariance across duplicate-skip and stale-past modes), blocks re-entrant invocation (`ReentrantDispatchError`) and accidental double dispatch (`ReplayError`), wraps handler errors cleanly in `EventDispatchError`, stops clock advancement cleanly at `ReplayConfig.end_utc` (`SKIPPED_BEYOND_END`), and emits a canonical `ReplayTrace` + `trace_sha256`.
    - **Honest Limitation:** `CausalDataView` guarantees causal isolation strictly with respect to recorded timestamps (`available_at_utc`, `[effective_from_utc, effective_to_utc)`, `listed_at_utc`); look-ahead leakage cannot be claimed impossible if upstream vendor records contain inaccurate availability timestamps or external consumer code injects future data outside `CausalDataView`.
+
+---
+
+## 8. Phase 10.5 Implemented Execution Engine & Versioned Fees (`backtesting/execution/`)
+
+Phase 10.5 layers realistic historical order simulation directly atop `CausalDataView` and `SimulationEvent` without introducing execution or accounting dependencies into `core/`:
+
+1. **Execution Simulation Boundary:** `HistoricalExecutionSimulator` accepts `OrderRequest`, `CancelOrderRequest`, `ExecutionPolicyConfig`, optional `HistoricalExchangeCalendar`, and `VersionedFeeScheduleRegistry` / explicit `VersionedFeeSchedule`, returning immutable `ExecutionReport` summaries and `ORDER_FILL` / `ORDER_PARTIAL_FILL` / `ORDER_REJECT` `SimulationEvent`s. Portfolio cash balances, margin ledgers, FIFO tax lots, and mark-to-market equity curves remain explicitly deferred to Phase 10.6.
+2. **Contract Multipliers & Freeze Slicing:** Point-in-time `HistoricalOptionContract` records retrieved via `CausalDataView` govern `tick_size`, `contract_multiplier`, active/expired lifecycle status, currency consistency, and per-order `freeze_quantity` (`REJECT_ABOVE_FREEZE` vs sequential `SLICE_INTO_CHILD_ORDERS` with shared-quote consumption accounting).
+3. **Pure-Decimal Isolation:** `isolated_execution_decimal_context()` uses `prec = 64`, `ROUND_HALF_EVEN`, and explicit trap resets (`Inexact=False`, `FloatOperation=False`, `InvalidOperation=True`, `Overflow=True`, `DivisionByZero=True`) so external caller Decimal traps never leak into pricing, tick rounding, or statutory fee quantization.

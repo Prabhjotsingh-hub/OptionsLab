@@ -153,3 +153,12 @@ Every query enforces `requested_time <= as_of_utc` (`causal_clock_utc`) at the p
   - Strictly preserves `bid=None`, `ask=None`, `bid_size=None`, `ask_size=None`, and `observed_implied_volatility=None` (`EXCHANGE_SETTLEMENT` / `SILVER` provenance), skips futures rows explicitly (`futures_rows_skipped`), validates lot sizes and catalog matches atomically per row, and omits synthetic OHLC bars on untraded zero-OHLC contracts.
 - **Provider Abstraction & Coordinator (`providers.py`, `ingestion.py`):** Defines `HistoricalDataProvider`, `HistoricalProviderCapabilities`, `HistoricalProviderRequest`, `HistoricalProviderResponse`, `MockHistoricalDataProvider` (zero silent mock fallback on injected failures), and `HistoricalIngestionCoordinator` integrating provider pagination / Bhavcopy parsing directly with Phase 10.2 validators and transactional stores.
 - **Dataset Snapshots & Resource Bounds (`snapshot.py`, `_common.py`):** Enforces explicit bounds (`MAX_FILE_BYTES = 50 MiB`, `MAX_DECOMPRESSED_BYTES = 100 MiB`, `MAX_CSV_ROWS = 100_000`, `MAX_QUERY_LIMIT = 25_000`, `MAX_JSONL_LINE_BYTES = 1_048_576`, `MAX_SNAPSHOT_RECORDS = 100_000`, `MAX_PROVIDER_PAGE_SIZE = 5_000`, `MAX_ZIP_COMPRESSION_RATIO = 200`), path-traversal and ZIP archive member validation, and SHA-256 `HistoricalDatasetSnapshot` drift/supplementation detection (`verify_dataset_snapshot`).
+
+---
+
+## 7. Phase 10.5 Consumption Rules for Historical Execution Simulation
+
+When `backtesting/execution/` consumes Phase 10.2–10.4 historical records through `CausalDataView`:
+
+- **EOD Settlement Non-L1 Separation:** Records with `DataOrigin.EXCHANGE_SETTLEMENT` and missing `bid`/`ask` cannot produce `OBSERVED_L1_SIZE`; default `FallbackQuoteMode.STRICT_OBSERVED_ONLY` rejects them with `OrderRejectionReason.EOD_SETTLEMENT_NOT_L1`, while `ALLOW_SYNTHETIC_SPREAD_FALLBACK` requires explicit spread and volume/fallback liquidity caps.
+- **Currency & Quality Alignment:** Execution rejects `REJECTED` quotes unconditionally, rejects mismatched quote/bar currencies (`CURRENCY_MISMATCH`), and enforces `assess_option_quote_quality()` against point-in-time contract versions and optional `HistoricalExchangeCalendar` trading sessions.

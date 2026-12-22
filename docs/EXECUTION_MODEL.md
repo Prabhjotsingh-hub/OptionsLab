@@ -108,3 +108,20 @@ Every component is stored individually on `FillRecord` and summed into the immut
 ## 6. Sensitivity & Cost-Stress Contract
 
 Every backtest report supporting Phase 10 must record execution friction sensitivity by preserving deterministic replay metadata enabling re-evaluation at `1.0x`, `1.5x`, `2.0x`, and `3.0x` modeled slippage/spread friction. Strategies whose positive expectancy disappears at `1.5x` modeled spread/slippage are flagged explicitly (`FRAGILE_TO_EXECUTION_COSTS`) in performance validation summaries.
+
+---
+
+## 7. Phase 10.5 Implemented Execution & Fee Engine (`backtesting/execution/`)
+
+Phase 10.5 implements the deterministic pure-`Decimal` historical execution and versioned fee engine outside `core/`:
+
+1. **Order State Machine & Cancel/Fill Race Semantics (`lifecycle.py`, `models.py`):**
+   - `ExecutionOrderTracker` enforces valid lifecycle transitions (`CREATED -> SUBMITTED -> ACCEPTED -> PARTIALLY_FILLED -> FILLED`, plus `CANCEL_PENDING`, `CANCELLED`, `EXPIRED`, `REJECTED`), latency timelines (`decision <= submitted <= accepted <= eligible_execution`), duplicate `fill_id` prevention, anti-overfill bounds, monotonic timestamps, and post-terminal immutability.
+   - Simultaneous cancel-vs-fill ties (`effective_cancel_utc == check_utc`) resolve deterministically via `CancelFillRacePolicy.CANCEL_WINS` (default conservative cancellation) or `CancelFillRacePolicy.FILL_IF_ELIGIBLE` (executes eligible fill, then cancels residual quantity). Supports `DAY`, `IOC`, `FOK`, and `GTC`.
+2. **Causal Pricing, Liquidity Classification & Non-Fabrication (`liquidity.py`, `pricing.py`, `simulator.py`):**
+   - `HistoricalExecutionSimulator` retrieves contracts, quotes, and OHLCV bars exclusively via `CausalDataView`, enforcing `available_at_utc <= check_utc <= clock_utc`, regular session calendar gates (`HistoricalExchangeCalendar`), `tick_size` alignment, and dynamic `freeze_quantity` slicing/rejection.
+   - Liquidity capacity separates `OBSERVED_L1_SIZE`, `ESTIMATED_VOLUME_PARTICIPATION`, `ASSUMED_FALLBACK_CAP`, and `UNAVAILABLE`; EOD Bhavcopy (`DataOrigin.EXCHANGE_SETTLEMENT`) is never misclassified as L1 depth and rejects under `STRICT_OBSERVED_ONLY`. One-sided books reject by default (`ONE_SIDED_BOOK_UNFILLABLE`), and ambiguous OHLCV intraday limit bars reject by default under `OHLCVAmbiguousLimitPolicy.CONSERVATIVE_REJECT`.
+   - `round_price_to_tick_against_trader()` rounds `BUY` fills ceiling-up and `SELL` fills floor-down (`>= tick_size`), rejecting `LIMIT` orders if post-slippage/rounded prices breach `limit_price`. Emits Phase 10.4 `SimulationEvent` records (`ORDER_FILL`, `ORDER_PARTIAL_FILL`, `ORDER_REJECT`).
+3. **Multi-Leg Execution & Versioned Fees (`multileg.py`, `fees.py`):**
+   - `execute_multileg_package()` supports `SIMULTANEOUS_PACKAGE` (`ALL_OR_NONE` and exact GCD `COMMON_RATIO_PRO_RATA` scaling), `SEQUENTIAL_LEG` (`LONG_HEDGE_FIRST` default, `SHORT_FIRST`, `ILLIQUID_FIRST`, `LEG_INDEX_ORDER` with `LEGGING_GAP_UNHEDGED` reporting), and `INDEPENDENT_LEG` (`PARTIAL_PACKAGE_UNHEDGED` diagnostics).
+   - `VersionedFeeScheduleRegistry` & `calculate_transaction_costs()` require caller-supplied effective-dated statutory rates (zero hardcoded tax rates), apply GST strictly to taxable service components, enforce buy-only stamp duty and side/exercise-basis STT, deduplicate flat per-order brokerage across partial fills, and mark omitted rate components as `UNCONFIGURED_UNAVAILABLE`.

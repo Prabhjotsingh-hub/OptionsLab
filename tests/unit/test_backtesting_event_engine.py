@@ -244,7 +244,7 @@ class TestExportsPurityAndBoundaries:
         assert backtesting.__all__ == sorted(
             backtesting.__all__, key=lambda name: (not name.isupper(), name)
         )
-        assert bt_events.__all__ == backtesting.__all__
+        assert set(bt_events.__all__).issubset(set(backtesting.__all__))
 
         proc = subprocess.run(
             [
