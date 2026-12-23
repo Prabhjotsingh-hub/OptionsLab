@@ -1,6 +1,6 @@
 # OptionsLab ML Data Requirements, Target Registry & Point-in-Time Feature Specification
 
-- **Document Status:** Phase 11.1 Design Specification (Design Only — Zero Feature/Target Code Implemented)
+- **Document Status:** Phase 11.1 Specification + Phase 11.2 Historical OHLCV Feature Pipeline (`ml/features/`) Implemented (Targets, Regimes & Option-Chain ML Features Deferred to Stage 11.3+)
 - **Baseline Commit:** `21661fd379463a877882bd85f9401588f09e8931`
 - **Scope:** Formal forecasting target specifications, exact temporal alignment contracts, causal point-in-time feature taxonomy, anti-leakage prohibitions, and empirical data feasibility assessment for NSE underlying and derivatives markets.
 

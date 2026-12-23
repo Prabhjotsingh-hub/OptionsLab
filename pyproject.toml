@@ -24,6 +24,9 @@ dev = [
     "pytest-cov>=6.0.0,<7.0.0",
     "ruff>=0.9.0,<1.0.0",
 ]
+ml = [
+    "numpy>=1.26.0,<3.0.0",
+]
 
 [tool.setuptools.packages.find]
 where = ["."]
@@ -70,7 +73,7 @@ select = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["core", "config", "app", "tests"]
+known-first-party = ["core", "config", "app", "market_data", "backtesting", "ml", "tests"]
 
 [tool.ruff.format]
 quote-style = "double"
