@@ -1,7 +1,7 @@
 # OptionsLab — Backtesting Execution Simulator & Transaction-Cost Model
 
-**Phase:** 10.1 (Design Only — Zero Production Code)  
-**Baseline:** `master` @ `581efd94442d5ae66573fd99e547e1cae129d15c`  
+**Phase:** 10.1–10.10 (Specification & Implemented Execution Architecture)
+**Baseline Anchor:** `581efd94442d5ae66573fd99e547e1cae129d15c` -> Closed at Phase 10.10
 **Scope:** Order Execution Semantics, Liquidity/Depth Constraints, Multi-Leg Legging Risk & Parameterized Indian Derivatives Charges
 
 ---

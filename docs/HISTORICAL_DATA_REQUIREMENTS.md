@@ -1,7 +1,7 @@
 # OptionsLab — Historical Market Data Requirements Specification
 
-**Phase:** 10.1 (Design Only — Zero Production Code)  
-**Baseline:** `master` @ `581efd94442d5ae66573fd99e547e1cae129d15c`  
+**Phase:** 10.1–10.10 (Specification & Implemented Historical Data Architecture)
+**Baseline Anchor:** `581efd94442d5ae66573fd99e547e1cae129d15c` -> Closed at Phase 10.10
 **Target Market Primary Scope:** Indian Listed Equity & Index Derivatives (NSE NFO / BSE BFO), Extensible Multi-Asset Architecture
 
 ---
@@ -111,9 +111,9 @@ OptionsLab does **not** assume access to any commercial historical options datab
 | :--- | :--- | :--- | :--- | :--- |
 | **Upstox API** (`upstox.py`, `upstox_instruments.py`) | Implemented (Live REST/WS) | Yes (`1m`, `5m`, `15m`, `1h`, `1d`, `1wk`, `1mo`) | **Live active chain only** (`/v2/option/chain`); expired option keys purged daily from BOD master | Supports accumulating forward EOD/intraday snapshots; no multi-year expired strike tick archive via basic REST |
 | **Angel One SmartAPI** (`angelone.py`, `angelone_instruments.py`) | Implemented (Live REST/WS) | Yes (`1m`, `5m`, `15m`, `1h`, `1d`; rejects `1wk`/`1mo`) | **None natively** (`get_option_chain` raises `ProviderUnavailableError`) | Usable for spot candles & forward tick capture via WS; needs external archive for historical chains |
-| **NSE F&O Bhavcopy / Official Archive CSVs** *(Future Adapter)* | Not implemented | EOD official close | **Official daily EOD per contract** (`OPEN/HIGH/LOW/CLOSE/SETTLE_PR`, `CONTRACTS`, `OPEN_INT`, `CHG_IN_OI`, expiry, strike, option type) | Free/official NSE daily data, **lacks L1 bid/ask quotes & intraday bars** -> grades as `SILVER` (EOD settlement/close only, requiring spread-model fallback for execution) |
-| **Self-Captured Live Snapshots / Commercial Tick Vendors** (TrueData, GlobalDataFeeds, NSE Data & Analytics, Tardis-style local Parquet) *(Future Adapter)* | Not implemented | Tick / 1m–1d | Yes (L1 bid/ask/qty, trades, OI if vendor provides) | Requires schema-enforced normalization adapter mapping vendor timestamps to UTC and verifying no survivorship gaps |
-| **Offline Synthetic / Replay Fixture Provider** (`MockHistoricalDataProvider`) | Planned Stage 10.3 | Full deterministic fixtures | Full deterministic snapshots | Enables 100% offline reproducible testing & golden-oracle runs without network or API keys |
+| **NSE F&O Bhavcopy / Official Archive CSVs** (`bhavcopy.py`) | Implemented (Stage 10.3 Legacy & UDiFF CSV parsers + ingestion coordinator) | EOD official close | **Official daily EOD per contract** (`OPEN/HIGH/LOW/CLOSE/SETTLE_PR`, `CONTRACTS`, `OPEN_INT`, `CHG_IN_OI`, expiry, strike, option type) | Free/official NSE daily data, **lacks L1 bid/ask quotes & intraday bars** -> grades as `SILVER` (EOD settlement/close only, rejected by default for strict L1 fills) |
+| **Self-Captured Live Snapshots / Commercial Tick Vendors** (TrueData, GlobalDataFeeds, NSE Data & Analytics, local Parquet) *(Future Adapter)* | Not implemented | Tick / 1m–1d | Yes (L1 bid/ask/qty, trades, OI if vendor provides) | Requires schema-enforced normalization adapter mapping vendor timestamps to UTC and verifying no survivorship gaps |
+| **Offline Synthetic / Replay Fixture Provider** (`MockHistoricalDataProvider`) | Implemented (Stage 10.3) | Full deterministic fixtures | Full deterministic snapshots | Enables 100% offline reproducible testing & golden-oracle runs without network or API keys |
 
 ### Required Historical Data Provider Protocol (`HistoricalMarketDataSource`, Stage 10.3)
 Outside `core/` (in `market_data/historical/protocols.py`), define a read-only causal query contract:

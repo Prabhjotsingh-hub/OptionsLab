@@ -233,7 +233,7 @@ Phase 10.6 builds the deterministic, pure-`Decimal`, append-only accounting engi
 
 ---
 
-## 8. Phase 10.7 Implemented Subsystem (`backtesting/analytics/`)
+## 10. Phase 10.7 Implemented Subsystem (`backtesting/analytics/`)
 
 Implemented strictly outside `core/` in isolated 64-digit `Decimal` contexts with zero binary `float` literals, zero wall-clock `datetime.now()` calls, and bounded container/string guards:
 
@@ -245,7 +245,7 @@ Implemented strictly outside `core/` in isolated 64-digit `Decimal` contexts wit
 
 ---
 
-## 9. Phase 10.8 Purged Walk-Forward Validation, Embargo & Holdout Subsystem (`backtesting/validation/`)
+## 11. Phase 10.8 Purged Walk-Forward Validation, Embargo & Holdout Subsystem (`backtesting/validation/`)
 
 Implemented strictly outside `core/` in isolated 64-digit `Decimal` contexts with zero `float` literals, zero `random` imports (deterministic SHA-256 integer PRNG), zero `datetime.now()` calls, and explicit resource bounds:
 
@@ -256,7 +256,7 @@ Implemented strictly outside `core/` in isolated 64-digit `Decimal` contexts wit
 
 ---
 
-## 10. Phase 10.9 Empirical VaR & Expected Shortfall Validation Subsystem (`backtesting/risk_validation/`)
+## 12. Phase 10.9 Empirical VaR & Expected Shortfall Validation Subsystem (`backtesting/risk_validation/`)
 
 Implemented cleanly outside `core/` in isolated 64-digit `Decimal` contexts with zero `float` literals, zero external statistical libraries (`numpy`/`scipy`), deterministic SHA-256 bootstrap resampling, and full AST purity compliance:
 
@@ -264,3 +264,12 @@ Implemented cleanly outside `core/` in isolated 64-digit `Decimal` contexts with
 2. **VaR Calibration & Independence Suite (`var_tests.py`):** Evaluates Kupiec POF (`LR_uc`), Christoffersen Markov Independence (`LR_ind`), Conditional Coverage (`LR_cc`), Wilson score & exact binomial CIs, generalized cumulative-binomial Basel Traffic Light classification (`GREEN`/`YELLOW`/`RED`), breach cluster durations, rolling breach rates, and proper quantile tick loss.
 3. **Expected Shortfall & Tail Severity Suite (`es_tests.py`):** Evaluates McNeil–Frey standardized tail exceedance residuals, Acerbi–Székely conditional $Z_1$ and unconditional $Z_2$ tests with centered studentized SHA-256 bootstrap p-values, non-positive ES residual fallbacks, and breach severity ratios.
 4. **Multi-Horizon Evaluation, Walk-Forward Pooling, Comparison & Persistence (`evaluation.py`, `reporting.py`):** Evaluates multiple confidence tiers (`90%..99.5%`) and horizons, pools deduplicated non-overlapping OOS pairs across Phase 10.8 folds with BH/BY FDR control, ranks competing risk models on identical realized-loss calendars without rewarding artificial zero-breach inflation, and persists SHA-256 integrity-verified JSON reports via `validate_safe_file_path`.
+
+---
+
+## 13. Phase 10.10 End-to-End Integration & Real-Market-Data Readiness Boundary
+
+Verified in `tests/integration/test_phase10_backtesting_integration.py`:
+- **Unified Package Interface:** `market_data.historical` (domain, calendars, SQLite/JSONL stores, Bhavcopy parser) feeds `backtesting` (`events`, `execution`, `accounting`, `analytics`, `validation`, `risk_validation`) with strict dependency direction (`backtesting` -> `market_data.historical`, `core`; zero back-edges into `core/`).
+- **Verified Phase 9 Boundary:** `FourLedgerAccountant.to_core_portfolio()` hands off open contracts and post-trade cash into Phase 9 `Portfolio` / `value_portfolio()` without double-counting option initial premiums or fees.
+- **Synthetic vs. Real-Market Disclosure:** All automated Phase 10 integration and statistical tests verify structural, accounting, causal, and mathematical correctness strictly on deterministic synthetic fixtures and sample CSVs; historical multi-year NSE L1 tick archives and empirical production strategy validation require ingesting real historical data.
