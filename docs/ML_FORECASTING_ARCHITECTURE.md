@@ -1,7 +1,7 @@
 # OptionsLab ML Forecasting & Market-Regime Intelligence Architecture
 
-- **Document Status:** Phase 11.1 Architecture Specification; Phase 11.2 (`ml/features/`) Point-in-Time Historical OHLCV Feature Pipeline Implemented
-- **Baseline Commit:** `21661fd379463a877882bd85f9401588f09e8931` (`feat(backtesting): complete Phase 10 integration and validation`), updated in Phase 11.2 (`ml/features/`).
+- **Document Status:** Phase 11.1 Spec; Phase 11.2 (`ml/features/`) & Phase 11.3 (`ml/regimes/`) Implemented
+- **Baseline Commit:** `21661fd379463a877882bd85f9401588f09e8931`, extended in Phase 11.2 (`e730c4a`) and Phase 11.3 (`ml/regimes/`).
 - **Scope:** End-to-end architecture for `ml/` forecasting, market-regime detection, validation integration, model lifecycle governance, and fail-closed runtime inference boundaries.
 
 ---

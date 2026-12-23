@@ -1,6 +1,6 @@
 # OptionsLab ML Validation Methodology & Statistical Governance
 
-- **Document Status:** Phase 11.1 Design Specification (Design Only — Zero Validation Wrapper Code Implemented)
+- **Document Status:** Phase 11.1 Validation Specification (Regime Walk-Forward Wrapper `ml.regimes.pipeline.run_purged_walk_forward_regime_evaluation` Implemented in Phase 11.3; Supervised Model Validation Wrappers Deferred to Phase 11.4+)
 - **Baseline Commit:** `21661fd379463a877882bd85f9401588f09e8931`
 - **Scope:** End-to-end ML model validation, anti-leakage purging/embargoing, hyperparameter tuning controls, multiple-hypothesis testing, calibration diagnostics, and promotion gates reusing OptionsLab Phase 10.8 & 10.9.
 

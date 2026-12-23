@@ -1,8 +1,8 @@
 # OptionsLab Market-Regime Intelligence Research Design
 
-- **Document Status:** Phase 11.1 Design Specification (Design Only — Zero Regime Model Code Implemented)
-- **Baseline Commit:** `21661fd379463a877882bd85f9401588f09e8931`
-- **Scope:** Causal market-regime taxonomy, baseline-to-probabilistic modeling progression, strictly forward-filtered HMM math, uncertainty/entropy reporting, regime stability controls, and downstream consumption rules.
+- **Document Status:** Phase 11.1 Design + Phase 11.3 Causal Regime Engine (`ml/regimes/`) Implemented
+- **Baseline Commit:** `21661fd379463a877882bd85f9401588f09e8931`, implemented in Phase 11.3 (`ml/regimes/`).
+- **Scope:** Causal market-regime taxonomy, pure-NumPy `float64` R1/R2/R3 engines (`RuleBasedHysteresisClassifier`, `RegularizedGMM`, log-space `CausalFilteredHMM`), canonical ascending-volatility sorting, uncertainty/entropy reporting, regime stability controls, and Phase 10.8 purged walk-forward comparison (`run_purged_walk_forward_regime_evaluation`).
 
 ---
 
