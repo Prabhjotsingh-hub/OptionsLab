@@ -1,7 +1,7 @@
 # OptionsLab ML Forecasting & Market-Regime Intelligence Architecture
 
-- **Document Status:** Phase 11.1 Spec; Phase 11.2 (`ml/features/`), Phase 11.3 (`ml/regimes/`), Phase 11.4 (`ml/targets/` & `ml/forecasting/` Baselines), & Phase 11.5 (`ml/forecasting/` Trees, Kernel Ridge, Selection, Importance & Comparison) Implemented
-- **Baseline Commit:** `21661fd379463a877882bd85f9401588f09e8931`, extended in Phase 11.2 (`e730c4a`), Phase 11.3 (`5529b69`), Phase 11.4 (`3c1e5c8`), and Phase 11.5 (`ml/forecasting/` advanced ensembles & kernels).
+- **Document Status:** Phase 11.1 Spec; Phase 11.2 (`ml/features/`), Phase 11.3 (`ml/regimes/`), Phase 11.4 (`ml/targets/` & `ml/forecasting/` Baselines), Phase 11.5 (`ml/forecasting/` Trees, Kernel Ridge, Selection, Importance & Comparison), & Phase 11.6 (`ml/calibration/` Probability Calibration & Predictive Uncertainty) Implemented
+- **Baseline Commit:** `21661fd379463a877882bd85f9401588f09e8931`, extended through Phase 11.5 (`9c4ae3a`) and Phase 11.6 (`ml/calibration/`).
 - **Scope:** End-to-end architecture for `ml/` forecasting, market-regime detection, validation integration, model lifecycle governance, and fail-closed runtime inference boundaries.
 
 ---
@@ -44,6 +44,8 @@ OptionsLab/
     ├── targets/           # Causal label builders (t_obs, t_issue, t_target_start, t_target_end, t_label_avail)
     ├── features/          # Point-in-time causal feature builders consuming CausalDataView + core.volatility
     ├── regimes/           # Rule-based baseline, GMM, strictly causal filtered HMM, regime diagnostics
+    ├── forecasting/       # Phase 11.4-11.5 baselines, trees, KRR, selection, importance & comparison
+    ├── calibration/       # Phase 11.6 probability calibration, prediction intervals, coverage & disagreement
     ├── models/            # Baseline & regularized learners (Martingale, EWMA, Ridge/Logistic, GBDT wrappers)
     ├── training/          # In-fold preprocessor fitting (scalers, winsorizers, calibrators) & training orchestration
     ├── validation/        # Adapter bridging ml/ experiments to backtesting.validation & backtesting.risk_validation

@@ -1,7 +1,7 @@
 # OptionsLab ML Validation Methodology & Statistical Governance
 
-- **Document Status:** Phase 11.1 Validation Specification + Phase 11.3 Regime Walk-Forward (`ml.regimes.pipeline`) + Phase 11.4 Purged Walk-Forward Baseline Comparison (`ml.forecasting.pipeline`) + Phase 11.5 Inner-Fold Hyperparameter Selection, Permutation Importance & Benchmark Comparison (`ml.forecasting.model_selection`, `feature_importance`, `advanced_pipeline`) Implemented (Probability Calibration Pending Phase 11.6)
-- **Baseline Commit:** `21661fd379463a877882bd85f9401588f09e8931` (extended through `3c1e5c8` & Phase 11.5)
+- **Document Status:** Phase 11.1 Validation Specification + Phase 11.3 Regime Walk-Forward (`ml.regimes.pipeline`) + Phase 11.4 Purged Walk-Forward Baseline Comparison (`ml.forecasting.pipeline`) + Phase 11.5 Inner-Fold Hyperparameter Selection, Permutation Importance & Benchmark Comparison (`ml.forecasting.model_selection`, `feature_importance`, `advanced_pipeline`) + Phase 11.6 Probability Calibration & Predictive Uncertainty (`ml.calibration`) Implemented
+- **Baseline Commit:** `21661fd379463a877882bd85f9401588f09e8931` (extended through `9c4ae3a` & Phase 11.6)
 - **Scope:** End-to-end ML model validation, anti-leakage purging/embargoing, hyperparameter tuning controls, multiple-hypothesis testing, calibration diagnostics, and promotion gates reusing OptionsLab Phase 10.8 & 10.9.
 
 ---
@@ -87,13 +87,13 @@ Using the wrong loss or evaluation metric invalidates quantitative conclusions. 
 
 ---
 
-## 4. Probability Calibration Architecture
+## 4. Probability Calibration & Uncertainty Validation (`ml/calibration/`)
 
-Downstream portfolio sizing, Kelly/fractional bet scaling, and tail-risk alerts require **well-calibrated probabilities**, not arbitrary classifier scores:
+Downstream portfolio sizing, fractional bet scaling, and tail-risk controls require **chronologically calibrated probabilities and coverage-audited prediction intervals** (documented in detail in [ML_PROBABILITY_CALIBRATION.md](ML_PROBABILITY_CALIBRATION.md) and [ML_PREDICTIVE_UNCERTAINTY.md](ML_PREDICTIVE_UNCERTAINTY.md)):
 
-1. **In-Fold Out-of-Sample Fitting:** Calibrators (Platt logistic scaling $p = \sigma(a z + b)$ for $N < 2,000$; isotonic regression ONLY when inner validation $N \ge 2,000$ and positive tail count $\ge 100$) MUST be fit on **out-of-fold inner validation scores**, NEVER on training-set scores.
-2. **Minimum Calibration Support Gate:** Reject calibration curves where any reliability bin has fewer than $20$ samples or positive rate drops to $0\%$ without regularization; prefer temperature/Platt scaling on smaller daily derivative datasets.
-3. **Brier & ECE Gates:** Calibrated model must strictly reduce or match out-of-sample Log-Loss and maintain $\text{ECE} \le 0.03$ (for balanced classes) or relative ECE $\le 15\%$ of base event rate (for rare tail events) before promotion.
+1. **Disjoint 5-Stage Chronological Partitions:** Calibration fitting (`CALIBRATION_FIT`) MUST occur chronologically strictly after base-model training (`TRAIN`) using Phase 10.8 purging/embargoing (`label_available_at_utc <= cutoff`), and calibrator method selection (`CALIBRATION_SELECT`: `IDENTITY` vs `SIGMOID_PLATT` vs `ISOTONIC_PAV`) MUST evaluate on a separate post-fit slice—never on `CALIBRATION_FIT`, `TRAIN`, or `LOCKED_HOLDOUT`.
+2. **Minimum Calibration Support & Fail-Closed Refusal:** Return explicit `UNAVAILABLE_*` statuses when calibration samples, minority-class counts (`>= 5` Platt, `>= 10` Isotonic), or distinct score counts fail thresholds; retain `IDENTITY` unless a fitted calibrator improves `CALIBRATION_SELECT` `LOG_LOSS` or `BRIER_SCORE` by `>= min_improvement_threshold`.
+3. **Subgroup & Regime Conditional Coverage Verification:** Prediction intervals (symmetric/quantile residual & split-conformal variants) MUST report horizon-, forward-filtered regime-, and chronological-window-stratified empirical coverage alongside Winkler Interval Scores, suppressing percentages below `min_subgroup_samples` so marginal averages never conceal stress-regime failures.
 
 ---
 
