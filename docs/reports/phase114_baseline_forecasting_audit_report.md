@@ -1,0 +1,29 @@
+# OptionsLab Phase 11.4 Independent Audit Report
+
+- **Scope Audited:** `ml/targets/*`, `ml/forecasting/*`, `ml/__init__.py`, `tests/unit/test_ml_targets.py`, `tests/unit/test_ml_forecasting_*.py`, `tests/integration/test_ml_forecasting_integration.py`
+- **Baseline:** `5529b69cf04a4c1c630f6dc90eeb9600ce867263`
+- **Audit Standards:** Label lookahead / horizon overlap purging, `execution_lag_bars >= 1`, training-only preprocessing isolation, linear/IRLS/EWMA numerical exactness, regime forward-filter boundary, fail-closed abstention, error-hierarchy consistency, and zero external ML dependency leakage.
+
+---
+
+## 1. Independent Audit 1 — Findings & Remediations
+
+| ID | Severity | Location | Finding & Failure Scenario | Impact | Remediation Implemented | Regression Test |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **A114-M1** | **Medium** | `ml/targets/builder.py` (`build_target_series_from_repository`) | `build_target_series_from_bars` enforced capital-action boundaries (`SPLIT`, `BONUS`, etc.) when given `instrument_version`, whereas `build_target_series_from_repository` neither accepted `instrument_version` nor queried stored `HistoricalInstrumentVersion` revision links from the repository. | Repository-loaded unadjusted targets could silently cross recorded corporate-action boundaries. | Added optional `instrument_versions` sequence support to `build_target_series_from_bars` and updated `build_target_series_from_repository` to accept optional `instrument_version` and automatically query `repository.query_instrument_versions(...)` when omitted. | `test_capital_action_boundary_blocks_unadjusted_horizon` (repository split assertion) |
+| **A114-M2** | **Medium** | `ml/forecasting/volatility.py` (`fit_volatility_baseline` — `AR1_VOLATILITY`) | `AR1_VOLATILITY` solved `z_mat.T @ z_mat` against `y - mean(y)` and set `intercept = mean(y)` even when `ROBUST_MEDIAN_IQR` preprocessing produced non-zero `mean(z_mat)`, AND ignored `use_feature_scaling=False`. | Biased intercept (`-mean(z) @ w` offset) and wrong slope estimates under scaled or unscaled AR(1) volatility models. | Replaced ad-hoc solve with shared centered weighted Ridge helper `_solve_weighted_ridge` (exact `z_bar` centering and `y_bar - dot(z_bar, w)` intercept) and honored `config.use_feature_scaling`. | `test_hv_persistence_and_ar1_volatility_baselines` (closed-form scaled AR1 oracle assertion) |
+| **A114-M3** | **Medium** | `ml/forecasting/pipeline.py` & `evaluation.py` | In `run_purged_walk_forward_forecast_comparison`, `fold_reg_ser_opt` was hardcoded `None`, `pooled_regimes` was never passed to pooled `evaluate_forecast_outputs`, and `in_fold_hmm_config` was skipped unless a regime-conditioned model was included—leaving `regime_stratified` empty for unconditional baselines (`EWMA`, `Ridge`, `HV Persistence`). | Missing regime-stratified OOS diagnostics when comparing unconditional models against HMM regimes. | Added optional `regime_results: Sequence[RegimeInferenceResult]` on `evaluate_forecast_outputs`/`evaluate_forecast_series`; wired fold & pooled regimes in `pipeline.py` whenever `in_fold_hmm_config` or precomputed regimes exist. | `test_end_to_end_synthetic_volatility_and_direction_forecasting_workflow` (`regime_stratified` populated on unconditional vol models) |
+| **A114-M4** | **Medium** | `ml/forecasting/linear.py` & `volatility.py` | Calling `fit_preprocessing_artifact` / `apply_preprocessing` exposed `ml.regimes.exceptions` (`RegimeFitError`, `RegimeCausalityError`, `RegimeValidationError`) directly instead of translating them into `ForecastFitError` / `ForecastCausalityError` / `ForecastInferenceError`. | Callers catching `ForecastError` missed preprocessing dispersion or boundary failures. | Wrapped preprocessing fit & transform calls with explicit translation into the `ForecastError` exception hierarchy. | `test_hv_persistence_and_ar1_volatility_baselines` (constant dispersion `ForecastFitError` check) |
+| **A114-L1** | **Low** | `ml/forecasting/models.py` | `ForecastOutput` lacked enum validators on optional `regime_context_label`/`regime_inference_status`, and `ForecastProvenance` lacked explicit non-blank bounded text validation on `model_artifact_id`, `preprocessing_artifact_id`, `regime_model_artifact_id`, and `regime_input_mode`. Also fixed missing `TargetSpecification` import & unused `# type: ignore` in `pipeline.py` caught during pre-audit strict MyPy check. | Inconsistent string coercion/validation on edge-case manual model construction. | Added explicit Pydantic field validators matching sibling contracts and clean strict-typed imports/narrowing. | Verified cleanly via `mypy --strict ml tests/...` & Ruff checks |
+
+---
+
+## 2. Independent Audit 2 — Post-Remediation Verification
+
+All modified and newly created files were re-inspected and verified after final edits:
+1. **Temporal Alignment & Overlap Purging Verified:** Confirmed `[t_obs, t_label]` mapping into Phase 10.8 `TemporalObservation` purges overlapping 5-bar/20-bar horizons (`purged_train_count > 0`) and isolates training partitions from holdout (`holdout_touched=False`).
+2. **Mathematical Oracles Verified:** Independent closed-form tests pass for T1/T2/T3 target equations (`rel_tol=1e-14`), Naive mean/median/zero/persistence/base-rate (`abs_tol=1e-14`), centered Ridge and AR(1) Vol Ridge (`abs_tol=1e-12`), L2 Logistic IRLS gradient norm (`< 1e-8`), RiskMetrics EWMA recursion (`rel_tol=1e-12`), Campbell-Thompson $R^2_{\text{OOS}}$, QLIKE, Brier, and Log-Loss.
+3. **Boundary & AST Purity Verified:** Zero modifications in `core/`, `market_data/`, `backtesting/`, `config/`, or `app/`; zero forbidden imports (`scipy`, `sklearn`, `pandas`) and zero `datetime.now()` calls across `ml/targets/` and `ml/forecasting/`.
+4. **Remaining Findings:** Zero Critical, High, Medium, or unresolved Low findings remain.
+
+**Audit Verdict:** **PASS — Phase 11.4 Approved for Commit & Delivery.**

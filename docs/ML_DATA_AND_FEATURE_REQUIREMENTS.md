@@ -1,7 +1,7 @@
 # OptionsLab ML Data Requirements, Target Registry & Point-in-Time Feature Specification
 
-- **Document Status:** Phase 11.1 Specification + Phase 11.2 Historical OHLCV Feature Pipeline (`ml/features/`) Implemented (Targets, Regimes & Option-Chain ML Features Deferred to Stage 11.3+)
-- **Baseline Commit:** `21661fd379463a877882bd85f9401588f09e8931`
+- **Document Status:** Phase 11.1 Specification + Phase 11.2 Historical OHLCV Feature Pipeline (`ml/features/`), Phase 11.3 Regimes (`ml/regimes/`), & Phase 11.4 Causal Targets (`ml/targets/` T1/T2/T3) Implemented (Option-Chain T4/T5 Targets Deferred Until Multi-Year Chain History)
+- **Baseline Commit:** `21661fd379463a877882bd85f9401588f09e8931` (extended through `5529b69` & Phase 11.4)
 - **Scope:** Formal forecasting target specifications, exact temporal alignment contracts, causal point-in-time feature taxonomy, anti-leakage prohibitions, and empirical data feasibility assessment for NSE underlying and derivatives markets.
 
 ---
@@ -20,8 +20,8 @@ Every supervised observation sample $i$ created in `ml/` MUST bind explicitly to
 
 - **Feature Provenance Window:** `[t_obs - W_warmup, t_obs]`, where every input record MUST satisfy `available_at_utc <= t_issue` via `CausalDataView` (enforced by causal replay, never mixed into label overlap intervals).
 - **Label Overlap Interval (`InformationInterval`):** For purging via `backtesting.validation.apply_purging_and_embargo()`, every sample maps to:
-  $$\mathcal{I}_i = \left[ t_{\text{issue}}, \; t_{\text{label}} \right]$$
-  Any training observation $j$ whose label interval $[t_{\text{issue}, j}, t_{\text{label}, j}]$ intersects validation/test fold $[t_{\text{val\_start}}, t_{\text{val\_end}}]$ is purged cleanly without over-purging prior expanding warmup history, and trailing post-validation embargo $\Delta_{\text{embargo}} \ge \max(H, W_{\text{autocorr}})$ is enforced before subsequent training observations.
+  $$\mathcal{I}_i = \left[ t_{\text{obs}}, \; t_{\text{label}} \right]$$
+  covering observation generation through label settlement (satisfying Phase 10.8 `information_interval.start_utc <= observation_timestamp_utc <= label_available_at_utc <= information_interval.end_utc`). Any training observation $j$ whose interval $[t_{\text{obs}, j}, t_{\text{label}, j}]$ intersects validation/test fold $[t_{\text{val\_start}}, t_{\text{val\_end}}]$ is purged cleanly without over-purging prior expanding warmup history, and trailing post-validation embargo $\Delta_{\text{embargo}} \ge \max(H, W_{\text{autocorr}})$ is enforced before subsequent training observations.
 
 ### EOD vs. Intraday Execution Lag Rule (Critical Anti-Leakage Boundary)
 - For NSE daily Bhavcopy EOD data (`market_data.historical.bhavcopy`), NSE clears/publishes official settlement and Bhavcopy files *after* 15:30 IST close (publication timestamp `available_at_utc` typically 18:00–19:30 IST = 12:30–14:00 UTC).
