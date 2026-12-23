@@ -1,0 +1,122 @@
+# OptionsLab ML Validation Methodology & Statistical Governance
+
+- **Document Status:** Phase 11.1 Design Specification (Design Only — Zero Validation Wrapper Code Implemented)
+- **Baseline Commit:** `21661fd379463a877882bd85f9401588f09e8931`
+- **Scope:** End-to-end ML model validation, anti-leakage purging/embargoing, hyperparameter tuning controls, multiple-hypothesis testing, calibration diagnostics, and promotion gates reusing OptionsLab Phase 10.8 & 10.9.
+
+---
+
+## 1. Authoritative Reuse of Phase 10 Validation Infrastructure
+
+Phase 10.8 (`backtesting/validation/`) and Phase 10.9 (`backtesting/risk_validation/`) already provide audited, leakage-resistant temporal validation primitives. Phase 11 `ml/validation/` MUST **wrap and adapt** those primitives rather than reimplementing ad-hoc train/test splitters (such as `sklearn.model_selection.KFold`, which violates temporal causality!).
+
+### Exact Reuse Mapping (`ml/validation/` -> Phase 10 APIs)
+
+| Phase 11 Validation Requirement | Existing Phase 10 API Reused | Adaptation Contract |
+| :--- | :--- | :--- |
+| Temporal fold generation (expanding & rolling windows) | `backtesting.validation.generate_walk_forward_folds` & `WalkForwardConfig` | Map ML decision timestamps $t_{\text{issue}}$ to fold boundaries; mandate minimum training history $\ge$ max feature warmup + 252 trading sessions (or 120 minimum for shorter intraday/vol experiments). |
+| Label overlap purging & post-test embargo | `backtesting.validation.apply_purging_and_embargo`, `TemporalObservation`, `InformationInterval`, `EmbargoConfig` | Represent each sample $i$ as `InformationInterval(start=t_issue, end=t_label)`. Purge every training sample whose interval overlaps the test/validation window, plus append `embargo_duration >= horizon_H`. |
+| Controlled hyperparameter selection (inner loop) | `backtesting.validation.run_controlled_parameter_selection`, `run_nested_walk_forward_selection`, `ParameterCandidateSpec`, `SelectionCriterionConfig`, `SelectionTrialRecord`, `PreprocessingFitRecord` | Hyperparameter grids, regularization penalties ($\alpha, \lambda$), tree depth, scalers (`PreprocessingFitRecord`), and probability calibrators are fitted ONLY inside inner folds and logged via `SelectionTrialRecord`; zero tuning against outer test folds or final holdout. |
+| Locked out-of-sample holdout registry | `backtesting.validation.HoldoutRegistry` & `create_holdout_specification` | Reserve final $15\%\text{–}20\%$ chronological block (minimum 120 trading days for daily models) locked before model exploration begins. Single evaluation only after candidate passes all walk-forward gates; every touch logs an immutable SHA-256 JSON receipt. |
+| Programmatic leakage detection & causal boundary audit | `backtesting.validation.detect_validation_leakage` & `audit_causal_view_boundary` | Run automated fold-overlap, feature-timestamp, and `CausalDataView` violation assertions prior to scoring any outer fold. |
+| Multiple-testing correction & statistical significance | `backtesting.validation.compute_deflated_sharpe_ratio`, `compute_benjamini_hochberg_fdr`, `compute_block_bootstrap_ci` | Adjust all candidate p-values across total number of hyperparameter/model trials ($M_{\text{trials}}$); track cumulative search count in registry so silent "trial-reset" cherry picking is blocked. |
+| Volatility & tail-risk forecast evaluation | `backtesting.risk_validation.evaluate_var_backtest`, `evaluate_es_calibration`, `compare_risk_models`, `RiskForecastRecord`, `RealizedLossRecord`, `align_forecasts_and_realized_losses` | Map ML quantile / volatility forecasts into `RiskForecastRecord` and verify Kupiec POF, Christoffersen conditional coverage, Basel zones, and Acerbi-Szekely ES calibration alongside economic P&L. |
+
+---
+
+## 2. Purged Walk-Forward & Nested CV Topology
+
+Standard random K-Fold CV leaks future autocorrelation, volatility clustering, and overlapping target labels from $t+1$ into predicting $t$. OptionsLab mandates **Chronological Walk-Forward with Purging, Embargo, and Nested Inner Validation**:
+
+```text
+Timeline ──────────────────────────────────────────────────────────────────────────────►
+|====================== Fold 1 ======================|
+[  Train F1   ][Purge][ Embargo ][   Val F1   ]
+                      |========================= Fold 2 =========================|
+                      [  Train F2 (Expanding/Rolling)  ][Purge][ Embargo ][ Val F2 ]
+                                                                           |== LOCKED HOLDOUT ==|
+                                                                           [ Never Touched Till ]
+                                                                           [  Final Gate Only   ]
+```
+
+### Nested Tuning Discipline (Zero Hyperparameter Peeking)
+For every outer split $k$:
+1. Outer training window $\mathcal{D}_{\text{train}, k}$ is further subdivided into inner purged walk-forward splits (via `run_nested_walk_forward_selection`).
+2. **All data-dependent steps** run strictly inside the inner training subsets:
+   - Outlier winsorization bounds
+   - Scaling parameters (median/IQR or mean/std)
+   - Feature selection (if enabled — discouraged for low-dimensional baselines)
+   - Hyperparameter grid evaluation
+   - Probability calibration (Platt sigmoid or Isotonic regression — fitted on inner validation out-of-fold predictions ONLY, NEVER on $\mathcal{D}_{\text{train}, k}$ in-sample predictions which suffer overfitting!)
+3. Refit selected configuration + inner-calibrated post-processor on $\mathcal{D}_{\text{train}, k}$ (using chronologically split pre-calibrator tail if calibrating probabilities) and score strictly once on purged $\mathcal{D}_{\text{test}, k}$.
+
+---
+
+## 3. Task-Specific Metric Selection & Unsuitable Metric Bans
+
+Using the wrong loss or evaluation metric invalidates quantitative conclusions. Every Phase 11 target family uses strictly matched primary metrics, diagnostic metrics, and banned metrics:
+
+### 3.1 Regression — Forward Returns & IV Changes (`T1`, `T4`)
+- **Primary Metrics:**
+  - For forward returns (`T1`), Campbell-Thompson / Gu-Kelly-Xiu zero-mean benchmark Out-of-Sample $R^2$:
+    $$R^2_{\text{OOS}, 0} = 1 - \frac{\sum_{i} (y_i - \hat{y}_i)^2}{\sum_{i} y_i^2}$$
+    *(evaluating strictly against the causal zero-return martingale rather than noisy $\bar{y}_{\text{train}}$)*.
+  - For IV changes (`T4`), persistence benchmark $R^2_{\text{OOS}, \text{persist}} = 1 - \frac{\sum (y_i - \hat{y}_i)^2}{\sum y_i^2}$ (since $\Delta\text{IV} = 0$ is persistence), MAE, and Huber loss.
+  - Also log expanding-mean $R^2_{\text{OOS}, \bar{y}_{\text{train}}} = 1 - \frac{\sum (y_i - \hat{y}_i)^2}{\sum (y_i - \bar{y}_{\text{train}})^2}$ for linear target comparability where unconditional drift is non-zero.
+- **Diagnostic Metrics:** Spearman rank IC (Information Coefficient) per period, Hit-Rate weighted by magnitude ($\text{sign}(\hat{y}_i) = \text{sign}(y_i)$ on non-zero thresholds).
+- **Banned / Unsuitable Metrics:** In-sample $R^2$ (trivially inflated by complexity); $R^2_{\text{OOS}}$ using full-period mean $\bar{y}_{\text{full}}$ (leaks future sample mean!).
+
+### 3.2 Volatility / Variance Forecasting (`T3`)
+- **Primary Metric (Strictly Proper):** **QLIKE** (Quasi-Likelihood loss), robust to multiplicative variance errors and invariant to scale:
+  $$\text{QLIKE}(\widehat{RV}_t, RV_t) = \frac{RV_t}{\widehat{RV}_t} - \ln\!\left(\frac{RV_t}{\widehat{RV}_t}\right) - 1, \qquad \widehat{RV}_t = \max(\widehat{RV}^{\text{raw}}_t, \epsilon_{\text{var}})$$
+- **Secondary Metrics:** RMSE on $\sigma_t = \sqrt{RV_t}$, MSE on $\ln(RV_t)$, Mincer-Zarnowitz regression ($RV_t = \alpha + \beta \widehat{RV}_t + u_t$, testing $H_0: (\alpha, \beta) = (0, 1)$ via HAC/Newey-West SEs), Diebold-Mariano differential vs. `EWMA(0.94)` baseline.
+- **Banned / Unsuitable Metrics:** Plain MSE on raw variance $RV_t$ alone (completely dominated by 2–3 extreme crash days like March 2020), MAPE (blows up near low-volatility regimes).
+
+### 3.3 Probabilistic & Tail-Event Classification (`T2`, `T5`)
+- **Primary Metrics:** **Log-Loss** (strictly proper scoring rule penalizing overconfident wrong tail calls) and **Brier Score** ($BS = \frac{1}{N}\sum (\hat{p}_i - y_i)^2$, decomposed into Calibration + Resolution + Uncertainty).
+- **Secondary & Tail Metrics:** PR-AUC (Precision-Recall AUC — mandatory for imbalanced tail classes), Expected Calibration Error (`ECE` across 10 reliability bins with minimum sample counts), ROC-AUC.
+- **Banned / Unsuitable Metrics:** **Raw Accuracy** (e.g., predicting "no crash" every day achieves $97\%$ accuracy on a $3\%$ tail event while having zero skill!).
+
+### 3.4 Quantile & VaR/ES Risk Forecasting (`T1-Q`, `T5`)
+- **Primary Metrics:** Pinball (tick) loss $\rho_\tau(u) = (\tau - \mathbb{I}(u < 0)) u$; Kupiec Proportion of Failures (POF), Christoffersen conditional coverage (independence of exceedances), and Acerbi-Szekely ES calibration executed directly via `backtesting.risk_validation.evaluate_var_backtest` & `evaluate_es_calibration`.
+- **Banned / Unsuitable Metrics:** Mean error of quantiles without conditional independence tests (a model that bunches all breaches in one crisis month can have exact 5% unconditional coverage while failing risk control catastrophically).
+
+### 3.5 Market Regimes (Unsupervised / Filtered — `R1`–`R3`)
+- **Primary Metrics:** Causal out-of-sample predictive log-likelihood $\sum \ln P(y_t \mid y_{1:t-1})$, empirical regime stability (median dwell duration, daily churn / flip rate, posterior state entropy), out-of-sample separation of conditional forward realized volatility / drawdown across assigned states.
+- **Banned / Unsuitable Metrics:** In-sample BIC/AIC alone (favors over-parameterized noise states unless checked on outer folds), smoothed hindsight return separation using $P(S_t \mid y_{1:T})$.
+
+---
+
+## 4. Probability Calibration Architecture
+
+Downstream portfolio sizing, Kelly/fractional bet scaling, and tail-risk alerts require **well-calibrated probabilities**, not arbitrary classifier scores:
+
+1. **In-Fold Out-of-Sample Fitting:** Calibrators (Platt logistic scaling $p = \sigma(a z + b)$ for $N < 2,000$; isotonic regression ONLY when inner validation $N \ge 2,000$ and positive tail count $\ge 100$) MUST be fit on **out-of-fold inner validation scores**, NEVER on training-set scores.
+2. **Minimum Calibration Support Gate:** Reject calibration curves where any reliability bin has fewer than $20$ samples or positive rate drops to $0\%$ without regularization; prefer temperature/Platt scaling on smaller daily derivative datasets.
+3. **Brier & ECE Gates:** Calibrated model must strictly reduce or match out-of-sample Log-Loss and maintain $\text{ECE} \le 0.03$ (for balanced classes) or relative ECE $\le 15\%$ of base event rate (for rare tail events) before promotion.
+
+---
+
+## 5. Multiple-Hypothesis Control & Statistical Safeguards
+
+Testing 50 feature sets $\times$ 10 hyperparameters $\times$ 4 horizons ($M = 2,000$ trials) on 1,500 daily bars guarantees false discoveries under naive $p < 0.05$ checks. Phase 11 enforces four mandatory defenses:
+
+1. **Trial Ledger Accounting:** Every validation run logs a deterministic trial counter $M_{\text{trials}}$ into `ml/registry/` grouped by experiment hypothesis family (no silent deletion of losing trials).
+2. **Deflated Sharpe Ratio (`compute_deflated_sharpe_ratio`):** Economic strategy-linked evaluations MUST report DSR adjusted for $M_{\text{trials}}$, sample length, skewness, and excess kurtosis (requiring $\text{DSR} \ge 0.95$ for candidate promotion when linked to trading rules).
+3. **Benjamini-Hochberg FDR (`compute_benjamini_hochberg_fdr`):** Multi-model/multi-horizon comparisons control False Discovery Rate at $q \le 0.05$ using overlapping-horizon-adjusted Newey-West / stationary block bootstrap p-values (`compute_block_bootstrap_ci`, block length $\ge H$).
+4. **Minimum Economic Effect Size Gate (Friction-Adjusted):** Statistical significance is insufficient if predicted edge is smaller than Phase 10.5 transaction fees + realistic slippage sweep ($\text{spread} + \text{STT} + \text{exchange/SEBI fees}$). Candidate must retain positive net utility under a **2x friction stress sweep**.
+
+---
+
+## 6. Model Promotion & Retirement Gates (Summary Checklist)
+
+A model transitions `RESEARCH` -> `CANDIDATE` -> `VALIDATED` -> `PRODUCTION` ONLY if every gate passes cleanly:
+
+| Gate | Requirement | Enforced By |
+| :--- | :--- | :--- |
+| **G1: Causal Audit** | Zero violations in `detect_validation_leakage`, `audit_causal_view_boundary`, and AST boundary checks | `ml/validation` |
+| **G2: Baseline Dominance** | Beats naive persistence / EWMA / Ridge-Logistic baseline on primary out-of-sample metric across $\ge 70\%$ of walk-forward folds & pooled OOS test | `ml/validation` |
+| **G3: Tail & Calibration** | Calibrated `ECE` & Log-Loss / QLIKE / Pinball targets verified; for risk models, passes `evaluate_var_backtest` + `evaluate_es_calibration` | `ml/validation` + `backtesting.risk_validation` |
+| **G4: Multi-Testing** | Survives `compute_benjamini_hochberg_fdr(q=0.05)` across cumulative `M_trials` & `compute_block_bootstrap_ci` lower bound > baseline | `ml/validation` |
+| **G5: Holdout Receipt** | Single unpeeked evaluation on locked `HoldoutRegistry` partition passes within pre-registered tolerance of WF OOS score | `backtesting.validation.HoldoutRegistry` |
+| **G6: Shadow & Sign-Off** | Minimum 20 trading sessions in `SHADOW` runtime log with zero `BLOCKED_SCHEMA`/stability incidents + explicit human operator approval | `ml/registry` |
