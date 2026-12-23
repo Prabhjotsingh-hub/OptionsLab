@@ -1,7 +1,7 @@
 # OptionsLab ML Forecasting & Market-Regime Intelligence Architecture
 
-- **Document Status:** Phase 11.1 Spec; Phase 11.2 (`ml/features/`), Phase 11.3 (`ml/regimes/`), Phase 11.4 (`ml/targets/` & `ml/forecasting/`) Implemented
-- **Baseline Commit:** `21661fd379463a877882bd85f9401588f09e8931`, extended in Phase 11.2 (`e730c4a`), Phase 11.3 (`5529b69`), and Phase 11.4 (`ml/targets/` & `ml/forecasting/`).
+- **Document Status:** Phase 11.1 Spec; Phase 11.2 (`ml/features/`), Phase 11.3 (`ml/regimes/`), Phase 11.4 (`ml/targets/` & `ml/forecasting/` Baselines), & Phase 11.5 (`ml/forecasting/` Trees, Kernel Ridge, Selection, Importance & Comparison) Implemented
+- **Baseline Commit:** `21661fd379463a877882bd85f9401588f09e8931`, extended in Phase 11.2 (`e730c4a`), Phase 11.3 (`5529b69`), Phase 11.4 (`3c1e5c8`), and Phase 11.5 (`ml/forecasting/` advanced ensembles & kernels).
 - **Scope:** End-to-end architecture for `ml/` forecasting, market-regime detection, validation integration, model lifecycle governance, and fail-closed runtime inference boundaries.
 
 ---

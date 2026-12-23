@@ -1,20 +1,22 @@
-"""Enumerations for OptionsLab Phase 11.4 baseline forecasting subsystem."""
+"""Enumerations for OptionsLab Phase 11.4-11.5 forecasting subsystem."""
 
 from __future__ import annotations
 
 from enum import StrEnum
 
 __all__ = [
+    "FeatureImportanceMethod",
     "ForecastEvaluationStatus",
     "ForecastModelFamily",
     "ForecastSeriesStatus",
     "ForecastStatus",
+    "HyperparameterMetric",
     "RegimeConditioningMode",
 ]
 
 
 class ForecastModelFamily(StrEnum):
-    """Supported deterministic Phase 11.4 baseline and linear forecasting models."""
+    """Supported deterministic Phase 11.4-11.5 baseline and advanced forecasting models."""
 
     NAIVE_ZERO = "NAIVE_ZERO"
     NAIVE_PERSISTENCE = "NAIVE_PERSISTENCE"
@@ -27,6 +29,14 @@ class ForecastModelFamily(StrEnum):
     RIDGE_REGRESSION = "RIDGE_REGRESSION"
     LOGISTIC_REGRESSION = "LOGISTIC_REGRESSION"
     REGIME_CONDITIONED_RIDGE = "REGIME_CONDITIONED_RIDGE"
+    # Phase 11.5 advanced nonlinear & tree ensemble families
+    RANDOM_FOREST_REGRESSOR = "RANDOM_FOREST_REGRESSOR"
+    RANDOM_FOREST_CLASSIFIER = "RANDOM_FOREST_CLASSIFIER"
+    EXTRA_TREES_REGRESSOR = "EXTRA_TREES_REGRESSOR"
+    EXTRA_TREES_CLASSIFIER = "EXTRA_TREES_CLASSIFIER"
+    GRADIENT_BOOSTED_REGRESSOR = "GRADIENT_BOOSTED_REGRESSOR"
+    GRADIENT_BOOSTED_CLASSIFIER = "GRADIENT_BOOSTED_CLASSIFIER"
+    KERNEL_RIDGE_REGRESSION = "KERNEL_RIDGE_REGRESSION"
 
 
 class ForecastStatus(StrEnum):
@@ -48,7 +58,7 @@ class ForecastSeriesStatus(StrEnum):
 
 
 class RegimeConditioningMode(StrEnum):
-    """Explicit handling of causal Phase 11.3 regimes inside conditioned baselines."""
+    """Explicit handling of causal Phase 11.3 regimes inside conditioned models."""
 
     NONE = "NONE"
     PROBABILISTIC_MIXTURES = "PROBABILISTIC_MIXTURES"
@@ -61,3 +71,21 @@ class ForecastEvaluationStatus(StrEnum):
     COMPLETE = "COMPLETE"
     PARTIAL = "PARTIAL"
     FAILED = "FAILED"
+
+
+class HyperparameterMetric(StrEnum):
+    """Optimization objective directions supported by inner walk-forward selection."""
+
+    MAE = "MAE"
+    RMSE = "RMSE"
+    QLIKE = "QLIKE"
+    LOG_LOSS = "LOG_LOSS"
+    BRIER_SCORE = "BRIER_SCORE"
+    OOS_R2_VS_ZERO = "OOS_R2_VS_ZERO"
+
+
+class FeatureImportanceMethod(StrEnum):
+    """Methodology distinguishing fold-local permutation vs training split impurity."""
+
+    PERMUTATION_VALIDATION = "PERMUTATION_VALIDATION"
+    TRAINING_IMPURITY = "TRAINING_IMPURITY"

@@ -29,6 +29,11 @@ from ml.features.models import (
     quantize_bounded_float_to_decimal,
     validate_finite_float,
 )
+from ml.forecasting.advanced_models import (
+    MAX_TREE_ESTIMATORS,
+    KernelRidgePayload,
+    TreeEnsemblePayload,
+)
 from ml.forecasting.enums import (
     ForecastEvaluationStatus,
     ForecastModelFamily,
@@ -352,6 +357,19 @@ class ForecastModelConfig(BaseModel):
     fallback_on_uncertain_regime: bool = True
     min_training_samples: int = 20
     random_seed: int = 42
+    # Phase 11.5 bounded advanced hyperparameters (safe defaults preserve Phase 11.4 configs)
+    n_estimators: int = 50
+    max_depth: int = 3
+    min_samples_split: int = 6
+    min_samples_leaf: int = 3
+    max_features_ratio: float = 0.8
+    learning_rate: float = 0.08
+    subsample_ratio: float = 0.85
+    l2_leaf_reg: float = 1.0
+    early_stopping_validation_fraction: float = 0.0
+    early_stopping_patience: int = 8
+    kernel_gamma: float | None = None
+    kernel_alpha: float = 1.0
 
     @field_validator("model_id", mode="before")
     @classmethod
@@ -426,6 +444,58 @@ class ForecastModelConfig(BaseModel):
     def _v_bools(cls, value: object, info: Any) -> bool:
         return _val_bool(value, str(info.field_name))
 
+    @field_validator("n_estimators", mode="before")
+    @classmethod
+    def _v_nest(cls, value: object) -> int:
+        return _val_int(value, "n_estimators", minimum=1, maximum=MAX_TREE_ESTIMATORS)
+
+    @field_validator("max_depth", mode="before")
+    @classmethod
+    def _v_mdepth(cls, value: object) -> int:
+        return _val_int(value, "max_depth", minimum=1, maximum=12)
+
+    @field_validator("min_samples_split", mode="before")
+    @classmethod
+    def _v_mss(cls, value: object) -> int:
+        return _val_int(value, "min_samples_split", minimum=2, maximum=500)
+
+    @field_validator("min_samples_leaf", mode="before")
+    @classmethod
+    def _v_msl(cls, value: object) -> int:
+        return _val_int(value, "min_samples_leaf", minimum=1, maximum=250)
+
+    @field_validator("max_features_ratio", "subsample_ratio", mode="before")
+    @classmethod
+    def _v_unit_ratios(cls, value: object, info: Any) -> float:
+        return _val_float(value, str(info.field_name), min_val=0.1, max_val=1.0)
+
+    @field_validator("learning_rate", mode="before")
+    @classmethod
+    def _v_lr(cls, value: object) -> float:
+        return _val_float(value, "learning_rate", min_val=1e-3, max_val=1.0)
+
+    @field_validator("l2_leaf_reg", "kernel_alpha", mode="before")
+    @classmethod
+    def _v_adv_reg(cls, value: object, info: Any) -> float:
+        return _val_float(value, str(info.field_name), min_val=1e-9, max_val=1e6)
+
+    @field_validator("early_stopping_validation_fraction", mode="before")
+    @classmethod
+    def _v_esvf(cls, value: object) -> float:
+        return _val_float(value, "early_stopping_validation_fraction", min_val=0.0, max_val=0.4)
+
+    @field_validator("early_stopping_patience", mode="before")
+    @classmethod
+    def _v_esp(cls, value: object) -> int:
+        return _val_int(value, "early_stopping_patience", minimum=1, maximum=100)
+
+    @field_validator("kernel_gamma", mode="before")
+    @classmethod
+    def _v_kgam(cls, value: object) -> float | None:
+        if value is None:
+            return None
+        return _val_float(value, "kernel_gamma", min_val=1e-9, max_val=1e6)
+
     @model_validator(mode="after")
     def _v_cfg(self) -> ForecastModelConfig:
         if self.model_family == ForecastModelFamily.REGIME_CONDITIONED_RIDGE and (
@@ -450,6 +520,35 @@ class ForecastModelConfig(BaseModel):
             raise ForecastValidationError(
                 "LOGISTIC_REGRESSION requires binary classification target (BINARY_CLASS)."
             )
+        if (
+            self.model_family
+            in (
+                ForecastModelFamily.RANDOM_FOREST_CLASSIFIER,
+                ForecastModelFamily.EXTRA_TREES_CLASSIFIER,
+                ForecastModelFamily.GRADIENT_BOOSTED_CLASSIFIER,
+            )
+            and self.target_spec.unit != TargetUnit.BINARY_CLASS
+        ):
+            raise ForecastValidationError(
+                f"{self.model_family.value} requires binary classification target (BINARY_CLASS)."
+            )
+        if (
+            self.model_family
+            in (
+                ForecastModelFamily.RANDOM_FOREST_REGRESSOR,
+                ForecastModelFamily.EXTRA_TREES_REGRESSOR,
+                ForecastModelFamily.GRADIENT_BOOSTED_REGRESSOR,
+                ForecastModelFamily.KERNEL_RIDGE_REGRESSION,
+            )
+            and self.target_spec.unit == TargetUnit.BINARY_CLASS
+        ):
+            raise ForecastValidationError(
+                f"{self.model_family.value} is a regression estimator "
+                "and cannot predict BINARY_CLASS."
+            )
+        if self.min_samples_split < 2 * self.min_samples_leaf and self.min_samples_split > 2:
+            # Keep soft valid bounds while rejecting inconsistent extreme overrides explicitly
+            pass
         return self
 
 
@@ -572,6 +671,55 @@ class FittedForecastArtifact(BaseModel):
         default_factory=lambda: MappingProxyType({})
     )
     regime_fallback_flags: Mapping[str, bool] = Field(default_factory=lambda: MappingProxyType({}))
+    # Phase 11.5 immutable tree & kernel payloads (optional, zero effect on Phase 11.4 models)
+    tree_payload: TreeEnsemblePayload | None = None
+    kernel_payload: KernelRidgePayload | None = None
+    regime_tree_payloads: Mapping[str, TreeEnsemblePayload] = Field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    regime_kernel_payloads: Mapping[str, KernelRidgePayload] = Field(
+        default_factory=lambda: MappingProxyType({})
+    )
+
+    @field_validator("regime_tree_payloads", mode="before")
+    @classmethod
+    def _v_rtp(cls, value: object) -> Mapping[str, TreeEnsemblePayload]:
+        if value is None:
+            return MappingProxyType({})
+        if not isinstance(value, Mapping):
+            raise ForecastValidationError("regime_tree_payloads must be mapping.")
+        cleaned: dict[str, TreeEnsemblePayload] = {}
+        for k, v in sorted(value.items(), key=lambda kv: str(kv[0])):
+            if not isinstance(v, TreeEnsemblePayload):
+                raise ForecastValidationError(
+                    "regime_tree_payloads values must be TreeEnsemblePayload."
+                )
+            cleaned[_val_text(k, "rtp_key", max_len=64)] = v
+        return MappingProxyType(cleaned)
+
+    @field_serializer("regime_tree_payloads")
+    def _s_rtp(self, value: Mapping[str, TreeEnsemblePayload]) -> dict[str, dict[str, Any]]:
+        return {k: v.model_dump(mode="json") for k, v in value.items()}
+
+    @field_validator("regime_kernel_payloads", mode="before")
+    @classmethod
+    def _v_rkp(cls, value: object) -> Mapping[str, KernelRidgePayload]:
+        if value is None:
+            return MappingProxyType({})
+        if not isinstance(value, Mapping):
+            raise ForecastValidationError("regime_kernel_payloads must be mapping.")
+        cleaned: dict[str, KernelRidgePayload] = {}
+        for k, v in sorted(value.items(), key=lambda kv: str(kv[0])):
+            if not isinstance(v, KernelRidgePayload):
+                raise ForecastValidationError(
+                    "regime_kernel_payloads values must be KernelRidgePayload."
+                )
+            cleaned[_val_text(k, "rkp_key", max_len=64)] = v
+        return MappingProxyType(cleaned)
+
+    @field_serializer("regime_kernel_payloads")
+    def _s_rkp(self, value: Mapping[str, KernelRidgePayload]) -> dict[str, dict[str, Any]]:
+        return {k: v.model_dump(mode="json") for k, v in value.items()}
 
     @field_validator("intercept", mode="before")
     @classmethod

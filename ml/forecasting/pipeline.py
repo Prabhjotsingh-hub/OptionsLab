@@ -27,6 +27,7 @@ from ml.forecasting.exceptions import (
     ForecastEvaluationError,
     ForecastValidationError,
 )
+from ml.forecasting.kernel_models import fit_kernel_ridge, predict_kernel_ridge_series
 from ml.forecasting.linear import fit_linear_baseline, predict_linear_series
 from ml.forecasting.models import (
     AlignedTrainingSample,
@@ -40,6 +41,7 @@ from ml.forecasting.models import (
     ForecastSeries,
 )
 from ml.forecasting.provenance import compute_forecast_sha256
+from ml.forecasting.tree_models import fit_tree_ensemble, predict_tree_ensemble_series
 from ml.forecasting.volatility import (
     fit_volatility_baseline,
     initial_ewma_volatility_state,
@@ -82,6 +84,17 @@ _LINEAR_SET = frozenset(
         ForecastModelFamily.REGIME_CONDITIONED_RIDGE,
     }
 )
+_TREE_SET = frozenset(
+    {
+        ForecastModelFamily.RANDOM_FOREST_REGRESSOR,
+        ForecastModelFamily.RANDOM_FOREST_CLASSIFIER,
+        ForecastModelFamily.EXTRA_TREES_REGRESSOR,
+        ForecastModelFamily.EXTRA_TREES_CLASSIFIER,
+        ForecastModelFamily.GRADIENT_BOOSTED_REGRESSOR,
+        ForecastModelFamily.GRADIENT_BOOSTED_CLASSIFIER,
+    }
+)
+_KERNEL_SET = frozenset({ForecastModelFamily.KERNEL_RIDGE_REGRESSION})
 
 
 def fit_forecast_model(
@@ -90,7 +103,7 @@ def fit_forecast_model(
     config: ForecastModelConfig,
     training_cutoff_utc: datetime | None = None,
 ) -> FittedForecastArtifact:
-    """Dispatch training to the matching baseline, volatility, or linear fitter."""
+    """Dispatch training to matching baseline, linear, tree, or kernel fitter."""
     fam = config.model_family
     if fam in _NAIVE_SET:
         return fit_naive_baseline(
@@ -102,6 +115,14 @@ def fit_forecast_model(
         )
     if fam in _LINEAR_SET:
         return fit_linear_baseline(
+            training_samples, config=config, training_cutoff_utc=training_cutoff_utc
+        )
+    if fam in _TREE_SET:
+        return fit_tree_ensemble(
+            training_samples, config=config, training_cutoff_utc=training_cutoff_utc
+        )
+    if fam in _KERNEL_SET:
+        return fit_kernel_ridge(
             training_samples, config=config, training_cutoff_utc=training_cutoff_utc
         )
     raise ForecastValidationError(f"Unsupported model_family: {fam.value}.")
@@ -147,6 +168,20 @@ def predict_forecast_series(
         )
     if fam in _LINEAR_SET:
         return predict_linear_series(
+            artifact,
+            feature_vectors,
+            regime_results=regime_results,
+            enforce_causal_training_boundary=enforce_causal_training_boundary,
+        )
+    if fam in _TREE_SET:
+        return predict_tree_ensemble_series(
+            artifact,
+            feature_vectors,
+            regime_results=regime_results,
+            enforce_causal_training_boundary=enforce_causal_training_boundary,
+        )
+    if fam in _KERNEL_SET:
+        return predict_kernel_ridge_series(
             artifact,
             feature_vectors,
             regime_results=regime_results,
