@@ -130,3 +130,13 @@ Phase 11.7 operationalizes Sections 1–5 in [ml/validation/](../ml/validation/)
 1. **Unified Pipeline (`run_comprehensive_walk_forward_validation`):** Connects `validate_and_filter_dataset()`, Phase 10.8 `generate_walk_forward_folds()` + `detect_validation_leakage()`, in-fold Phase 11.4 tuning, in-fold Phase 11.3 forward-filtered HMM fitting, Phase 11.6 calibration & conformal uncertainty fitting, `verify_benchmark_sample_equivalence()`, regime/transition stratification, cross-fold slope aggregation, Bartlett Newey-West HAC Diebold-Mariano + Harvey-Leybourne-Newbold tests, and Benjamini-Yekutieli FDR adjustment.
 2. **Controlled Robustness (`run_controlled_robustness_analysis`):** Evaluates predeclared window/seed/calibration sensitivity variants strictly with `feeds_back_into_selection=False` so post-hoc robustness checks cannot mutate model selection.
 3. **Synthetic vs Historical Boundary:** Reports execution on synthetic storage fixtures under `ValidationVerdict.SYNTHETIC_FIXTURE_ONLY` and `EmpiricalValidationStatus.SYNTHETIC_FIXTURE_ONLY`, never conflating pipeline correctness with live NSE market performance.
+
+---
+
+## 8. Phase 11.8 Registry Governance, Reproducibility & Monitoring Integration
+
+Phase 11.8 binds validated Phase 11.7 outputs into immutable governance & offline diagnostic workflows:
+
+1. **Validation-Gated Registry Promotion ([ML_MODEL_REGISTRY.md](ML_MODEL_REGISTRY.md)):** Entering `VALIDATED`, `CANDIDATE`, or `PROMOTED` requires a verified `ComprehensiveWalkForwardReport` matching model/target/feature identity. Synthetic-fixture evidence (`SYNTHETIC_FIXTURE_ONLY`) is blocked from `PROMOTED`, and `PROMOTED` strictly locks `is_live_trading_authorized=False`.
+2. **Reproducibility Audit ([ML_REPRODUCIBILITY.md](ML_REPRODUCIBILITY.md)):** Verifies configuration, data/seed provenance, structural tree/kernel/linear parameter diffs, and numerical prediction tolerance without claiming unsupported cross-platform bitwise identity.
+3. **Offline Monitoring Separation ([ML_MODEL_MONITORING.md](ML_MODEL_MONITORING.md)):** Compares batch inputs against versioned `MonitoringBaseline` snapshots strictly after `label_available_at_utc <= evaluation_as_of_utc`; emitted alerts supply evidence only and never alter lifecycle state automatically.
