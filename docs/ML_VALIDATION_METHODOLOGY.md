@@ -120,3 +120,13 @@ A model transitions `RESEARCH` -> `CANDIDATE` -> `VALIDATED` -> `PRODUCTION` ONL
 | **G4: Multi-Testing** | Survives `compute_benjamini_hochberg_fdr(q=0.05)` across cumulative `M_trials` & `compute_block_bootstrap_ci` lower bound > baseline | `ml/validation` |
 | **G5: Holdout Receipt** | Single unpeeked evaluation on locked `HoldoutRegistry` partition passes within pre-registered tolerance of WF OOS score | `backtesting.validation.HoldoutRegistry` |
 | **G6: Shadow & Sign-Off** | Minimum 20 trading sessions in `SHADOW` runtime log with zero `BLOCKED_SCHEMA`/stability incidents + explicit human operator approval | `ml/registry` |
+
+---
+
+## 7. Phase 11.7 Unified Walk-Forward Execution (`ml/validation/`)
+
+Phase 11.7 operationalizes Sections 1–5 in [ml/validation/](../ml/validation/) and is documented completely in [ML_WALK_FORWARD_VALIDATION.md](ML_WALK_FORWARD_VALIDATION.md):
+
+1. **Unified Pipeline (`run_comprehensive_walk_forward_validation`):** Connects `validate_and_filter_dataset()`, Phase 10.8 `generate_walk_forward_folds()` + `detect_validation_leakage()`, in-fold Phase 11.4 tuning, in-fold Phase 11.3 forward-filtered HMM fitting, Phase 11.6 calibration & conformal uncertainty fitting, `verify_benchmark_sample_equivalence()`, regime/transition stratification, cross-fold slope aggregation, Bartlett Newey-West HAC Diebold-Mariano + Harvey-Leybourne-Newbold tests, and Benjamini-Yekutieli FDR adjustment.
+2. **Controlled Robustness (`run_controlled_robustness_analysis`):** Evaluates predeclared window/seed/calibration sensitivity variants strictly with `feeds_back_into_selection=False` so post-hoc robustness checks cannot mutate model selection.
+3. **Synthetic vs Historical Boundary:** Reports execution on synthetic storage fixtures under `ValidationVerdict.SYNTHETIC_FIXTURE_ONLY` and `EmpiricalValidationStatus.SYNTHETIC_FIXTURE_ONLY`, never conflating pipeline correctness with live NSE market performance.
