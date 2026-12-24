@@ -26,6 +26,7 @@ from ml.forecasting.exceptions import (
     ForecastValidationError,
 )
 from ml.forecasting.models import (
+    MAX_FORECAST_FEATURES,
     AlignedTrainingSample,
     FittedForecastArtifact,
     FittedForecastModelMetadata,
@@ -39,7 +40,7 @@ from ml.regimes.enums import CanonicalRegimeLabel, RegimeInferenceStatus
 from ml.regimes.exceptions import RegimeCausalityError, RegimeFitError, RegimeValidationError
 from ml.regimes.features import apply_preprocessing, fit_preprocessing_artifact
 from ml.regimes.models import RegimeInferenceResult
-from ml.targets.enums import TargetUnit
+from ml.targets.enums import TargetFamily, TargetUnit
 
 __all__ = [
     "fit_linear_baseline",
@@ -205,6 +206,7 @@ def fit_linear_baseline(
                 feature_ids=config.feature_ids,
                 training_start_utc=t_start,
                 training_end_utc=t_cut,
+                max_features=MAX_FORECAST_FEATURES,
             )
             z_mat = apply_preprocessing(x_mat, pre_art)
         except RegimeCausalityError as exc:
@@ -306,6 +308,10 @@ def fit_linear_baseline(
             "int": repr(intercept),
             "coef": {k: repr(v) for k, v in coefs.items()},
             "r_int": {k: repr(v) for k, v in regime_ints.items()},
+            "r_coef": {
+                k: {fk: repr(fv) for fk, fv in fdict.items()} for k, fdict in regime_coefs.items()
+            },
+            "r_fb": regime_fallbacks,
         }
     )
     art_id = f"fc_{fam.value.lower()}_{chk[:16]}"
@@ -429,6 +435,14 @@ def predict_linear_step(
     if fam == ForecastModelFamily.RIDGE_REGRESSION:
         w = np.asarray([artifact.coefficients[fid] for fid in artifact.metadata.feature_ids])
         pred_val = float(artifact.intercept + np.dot(z_row, w))
+        if artifact.config.target_spec.family == TargetFamily.FWD_REALIZED_VOL:
+            vf = artifact.config.target_spec.variance_floor
+            if artifact.metadata.target_unit == TargetUnit.ANNUALIZED_VOLATILITY:
+                pred_val = max(pred_val, math.sqrt(vf))
+            elif artifact.metadata.target_unit == TargetUnit.ANNUALIZED_VARIANCE:
+                pred_val = max(pred_val, vf)
+            elif artifact.metadata.target_unit == TargetUnit.LOG_VARIANCE:
+                pred_val = max(pred_val, math.log(vf))
     elif fam == ForecastModelFamily.LOGISTIC_REGRESSION:
         w = np.asarray([artifact.coefficients[fid] for fid in artifact.metadata.feature_ids])
         eta = float(artifact.intercept + np.dot(z_row, w))
@@ -497,6 +511,14 @@ def predict_linear_step(
                     dtype=np.float64,
                 )
                 pred_val = float(artifact.intercept + np.dot(z_row, w_u))
+        if artifact.config.target_spec.family == TargetFamily.FWD_REALIZED_VOL:
+            vf = artifact.config.target_spec.variance_floor
+            if artifact.metadata.target_unit == TargetUnit.ANNUALIZED_VOLATILITY:
+                pred_val = max(pred_val, math.sqrt(vf))
+            elif artifact.metadata.target_unit == TargetUnit.ANNUALIZED_VARIANCE:
+                pred_val = max(pred_val, vf)
+            elif artifact.metadata.target_unit == TargetUnit.LOG_VARIANCE:
+                pred_val = max(pred_val, math.log(vf))
 
     if not math.isfinite(pred_val):
         raise ForecastInferenceError("Linear model prediction produced non-finite value.")
@@ -525,7 +547,7 @@ def predict_linear_series(
     artifact: FittedForecastArtifact,
     feature_vectors: Sequence[FeatureVector],
     *,
-    regime_results: Sequence[RegimeInferenceResult] | None = None,
+    regime_results: Sequence[RegimeInferenceResult | None] | None = None,
     enforce_causal_training_boundary: bool = True,
 ) -> ForecastSeries:
     """Execute deterministic causal linear inference across ordered FeatureVectors."""

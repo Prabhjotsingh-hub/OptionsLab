@@ -19,6 +19,7 @@ from ml.calibration.models import (
     RegimeIntervalCalibratorArtifact,
 )
 from ml.features.models import FeatureVector
+from ml.forecasting.advanced_models import KernelRidgePayload
 from ml.forecasting.models import (
     AlignedTrainingSample,
     FittedForecastArtifact,
@@ -126,6 +127,28 @@ def _artifact_schema_version(artifact: BaseModel) -> str:
     return REGISTRY_SCHEMA_VERSION
 
 
+def _append_kernel_diffs(
+    diffs: list[float],
+    kp1: KernelRidgePayload,
+    kp2: KernelRidgePayload,
+) -> bool:
+    if len(kp1.dual_weights) != len(kp2.dual_weights) or len(kp1.support_vectors_z) != len(
+        kp2.support_vectors_z
+    ):
+        return False
+    diffs.append(abs(float(kp2.target_mean) - float(kp1.target_mean)))
+    diffs.append(abs(float(kp2.kernel_gamma) - float(kp1.kernel_gamma)))
+    diffs.extend(
+        abs(float(w2) - float(w1))
+        for w1, w2 in zip(kp1.dual_weights, kp2.dual_weights, strict=True)
+    )
+    for sv1, sv2 in zip(kp1.support_vectors_z, kp2.support_vectors_z, strict=True):
+        if len(sv1) != len(sv2):
+            return False
+        diffs.extend(abs(float(x2) - float(x1)) for x1, x2 in zip(sv1, sv2, strict=True))
+    return True
+
+
 def _compute_artifact_numeric_diff(
     ref_art: FittedForecastArtifact,
     cand_art: FittedForecastArtifact,
@@ -177,20 +200,53 @@ def _compute_artifact_numeric_diff(
                 if n1.threshold is not None and n2.threshold is not None:
                     diffs.append(abs(float(n2.threshold) - float(n1.threshold)))
 
+    if (ref_art.preprocessing is None) != (cand_art.preprocessing is None):
+        return (1e12, False)
+    if ref_art.preprocessing is not None and cand_art.preprocessing is not None:
+        p1, p2 = ref_art.preprocessing, cand_art.preprocessing
+        if p1.feature_ids != p2.feature_ids or len(p1.centers) != len(p2.centers):
+            return (1e12, False)
+        diffs.extend(abs(float(b) - float(a)) for a, b in zip(p1.centers, p2.centers, strict=True))
+        diffs.extend(abs(float(b) - float(a)) for a, b in zip(p1.scales, p2.scales, strict=True))
+
     if (ref_art.kernel_payload is None) != (cand_art.kernel_payload is None):
         return (1e12, False)
-    if ref_art.kernel_payload is not None and cand_art.kernel_payload is not None:
-        kp1, kp2 = ref_art.kernel_payload, cand_art.kernel_payload
-        if len(kp1.dual_weights) != len(kp2.dual_weights) or len(kp1.support_vectors_z) != len(
-            kp2.support_vectors_z
+    if (
+        ref_art.kernel_payload is not None
+        and cand_art.kernel_payload is not None
+        and not _append_kernel_diffs(diffs, ref_art.kernel_payload, cand_art.kernel_payload)
+    ):
+        return (1e12, False)
+
+    if set(ref_art.regime_tree_payloads) != set(cand_art.regime_tree_payloads):
+        return (1e12, False)
+    for rk in ref_art.regime_tree_payloads:
+        tp1, tp2 = ref_art.regime_tree_payloads[rk], cand_art.regime_tree_payloads[rk]
+        diffs.append(abs(float(tp2.initial_prediction) - float(tp1.initial_prediction)))
+        diffs.append(abs(float(tp2.learning_rate) - float(tp1.learning_rate)))
+        if len(tp1.trees) != len(tp2.trees):
+            return (1e12, False)
+        for t1, t2 in zip(tp1.trees, tp2.trees, strict=True):
+            if len(t1.nodes) != len(t2.nodes):
+                return (1e12, False)
+            for n1, n2 in zip(t1.nodes, t2.nodes, strict=True):
+                if n1.feature_index != n2.feature_index or (n1.threshold is None) != (
+                    n2.threshold is None
+                ):
+                    return (1e12, False)
+                diffs.append(abs(float(n2.value) - float(n1.value)))
+                if n1.threshold is not None and n2.threshold is not None:
+                    diffs.append(abs(float(n2.threshold) - float(n1.threshold)))
+
+    if set(ref_art.regime_kernel_payloads) != set(cand_art.regime_kernel_payloads):
+        return (1e12, False)
+    for rk in ref_art.regime_kernel_payloads:
+        if not _append_kernel_diffs(
+            diffs,
+            ref_art.regime_kernel_payloads[rk],
+            cand_art.regime_kernel_payloads[rk],
         ):
             return (1e12, False)
-        diffs.append(abs(float(kp2.target_mean) - float(kp1.target_mean)))
-        diffs.append(abs(float(kp2.kernel_gamma) - float(kp1.kernel_gamma)))
-        diffs.extend(
-            abs(float(w2) - float(w1))
-            for w1, w2 in zip(kp1.dual_weights, kp2.dual_weights, strict=True)
-        )
 
     return (max(diffs) if diffs else 0.0), True
 
@@ -314,6 +370,11 @@ class ModelRegistry:
             return IntegrityVerificationStatus.CORRUPT_PAYLOAD
         if not isinstance(decoded, dict):
             return IntegrityVerificationStatus.CORRUPT_PAYLOAD
+        if (
+            "schema_version" in decoded
+            and decoded.get("schema_version") != manifest.artifact_schema_version
+        ):
+            return IntegrityVerificationStatus.SCHEMA_MISMATCH
         return IntegrityVerificationStatus.VERIFIED
 
     def load_verified_artifact(
@@ -336,6 +397,15 @@ class ModelRegistry:
             )
         try:
             parsed = json.loads(raw.decode("utf-8"))
+            if (
+                isinstance(parsed, dict)
+                and "schema_version" in parsed
+                and parsed.get("schema_version") != manifest.artifact_schema_version
+            ):
+                raise MLRegistryIntegrityError(
+                    f"Artifact '{manifest.artifact_id}' schema_version mismatch: "
+                    f"{parsed.get('schema_version')!r} != {manifest.artifact_schema_version!r}."
+                )
             return expected_cls.model_validate(parsed)
         except (UnicodeDecodeError, json.JSONDecodeError, ValidationError) as exc:
             raise MLRegistryIntegrityError(
@@ -467,9 +537,22 @@ class ModelRegistry:
             )
         if forecast_artifact.metadata.feature_ids != run.feature_ids:
             raise MLRegistryLineageError("Artifact feature_ids mismatch training run feature_ids.")
+        if forecast_artifact.metadata.model_family != identity.model_family:
+            raise MLRegistryLineageError("Artifact model_family mismatches registered identity.")
+        if forecast_artifact.config != run.model_config_snapshot:
+            raise MLRegistryLineageError(
+                "Artifact config mismatches training run model_config_snapshot."
+            )
         if forecast_artifact.metadata.training_cutoff_utc != run.training_cutoff_utc:
             raise MLRegistryLineageError(
                 "Artifact training_cutoff_utc mismatches training run cutoff."
+            )
+        if (
+            forecast_artifact.metadata.training_max_label_available_at_utc
+            > run.label_availability_cutoff_utc
+        ):
+            raise MLRegistryLineageError(
+                "Artifact training_max_label_available_at_utc exceeds training run cutoff."
             )
         if forecast_artifact.config.random_seed != run.random_seed:
             raise MLRegistryLineageError("Artifact random_seed mismatches training run seed.")
@@ -498,6 +581,21 @@ class ModelRegistry:
         manifests: list[ArtifactManifest] = []
         edges: list[LineageEdge] = list(self._storage.load_lineage_edges(mid))
         ver_node = f"version:{mid}:{vid}"
+
+        if calibration_artifact is not None:
+            self._check_cal_compat(
+                calibration_artifact,
+                model_id=mid,
+                target_id=identity.target_spec.target_id,
+                horizon_bars=identity.horizon_bars,
+            )
+        if interval_artifact is not None:
+            self._check_cal_compat(
+                interval_artifact,
+                model_id=mid,
+                target_id=identity.target_spec.target_id,
+                horizon_bars=identity.horizon_bars,
+            )
 
         p_aid = primary_artifact_id or forecast_artifact.metadata.artifact_id
         p_man = self.register_artifact(
@@ -770,13 +868,21 @@ class ModelRegistry:
     ) -> ModelVersionRecord:
         """Persist verified Phase 11.7 walk-forward report and link it to model version."""
         ver = self.get_model_version(model_id, version_id)
-        if ver.lifecycle_state in (
-            ModelLifecycleState.PROMOTED,
-            ModelLifecycleState.RETIRED,
-            ModelLifecycleState.REJECTED,
+        was_promoted = any(
+            t.to_state == ModelLifecycleState.PROMOTED for t in ver.transition_history
+        )
+        if (
+            ver.lifecycle_state
+            in (
+                ModelLifecycleState.PROMOTED,
+                ModelLifecycleState.SUSPENDED,
+                ModelLifecycleState.RETIRED,
+                ModelLifecycleState.REJECTED,
+            )
+            or was_promoted
         ):
             raise MLRegistryGovernanceError(
-                f"Cannot alter validation report on terminal/promoted state "
+                f"Cannot alter validation report on post-promotion/terminal state "
                 f"'{ver.lifecycle_state.value}'."
             )
         if model_id not in report.fold_records_by_model:
@@ -791,6 +897,11 @@ class ModelRegistry:
             raise MLRegistryLineageError("Validation report target_spec mismatches model identity.")
         if set(ver.feature_ids) - set(report.feature_ids):
             raise MLRegistryLineageError("Validation report feature_ids omit model features.")
+        if ver.validation_report_id is not None:
+            raise MLRegistryGovernanceError(
+                f"Version '{model_id}:{version_id}' already holds immutable validation report "
+                f"'{ver.validation_report_id}'."
+            )
         if not report.leakage_clean or report.holdout_touched:
             raise MLRegistryGovernanceError(
                 "Validation report with active leakage or touched holdout cannot validate a model."
@@ -942,6 +1053,25 @@ class ModelRegistry:
             raise MLRegistryGovernanceError(
                 f"Target version '{target_version_id}' in state {target.lifecycle_state.value} "
                 "cannot be reinstated via rollback."
+            )
+        if target.validation_report_id is None or target.validation_verdict is None:
+            raise MLRegistryGovernanceError(
+                f"Rollback target '{target_version_id}' requires associated validation report."
+            )
+        if target.is_synthetic_data:
+            raise MLRegistryGovernanceError(
+                "Synthetic-fixture-only model cannot enter PROMOTED state."
+            )
+        if (
+            target.empirical_validation_status
+            != EmpiricalValidationStatus.HISTORICAL_MARKET_DATA_EVALUATED
+        ):
+            raise MLRegistryGovernanceError(
+                "PROMOTED requires HISTORICAL_MARKET_DATA_EVALUATED empirical status."
+            )
+        if target.validation_verdict != ValidationVerdict.PASS:
+            raise MLRegistryGovernanceError(
+                f"PROMOTED requires ValidationVerdict.PASS, got {target.validation_verdict}."
             )
 
         for v in versions:
@@ -1119,10 +1249,33 @@ class ModelRegistry:
             ]
             max_pred_diff = max(p_diffs) if p_diffs else 0.0
 
+        if (
+            check_level == ReproducibilityCheckLevel.DETERMINISTIC_TRAINING_REPEATABILITY
+            and training_samples is None
+        ):
+            raise MLRegistryValidationError(
+                "DETERMINISTIC_TRAINING_REPEATABILITY requires training_samples to refit."
+            )
+        if (
+            check_level == ReproducibilityCheckLevel.PREDICTION_EQUIVALENCE
+            and not evaluation_feature_vectors
+        ):
+            raise MLRegistryValidationError(
+                "PREDICTION_EQUIVALENCE requires non-empty evaluation_feature_vectors."
+            )
+
         if check_level == ReproducibilityCheckLevel.CONFIGURATION_EQUIVALENCE:
             passed = cfg_eq
         elif check_level == ReproducibilityCheckLevel.PROVENANCE_EQUIVALENCE:
             passed = cfg_eq and prov_eq
+        elif check_level == ReproducibilityCheckLevel.DETERMINISTIC_TRAINING_REPEATABILITY:
+            passed = (
+                cfg_eq
+                and prov_eq
+                and struct_match
+                and hash_eq
+                and (max_coef_diff <= prediction_tolerance)
+            )
         elif check_level == ReproducibilityCheckLevel.NUMERICAL_ARTIFACT_COMPARISON:
             passed = cfg_eq and prov_eq and struct_match and (max_coef_diff <= prediction_tolerance)
         else:
@@ -1130,10 +1283,7 @@ class ModelRegistry:
                 cfg_eq
                 and prov_eq
                 and struct_match
-                and (
-                    (max_pred_diff is not None and max_pred_diff <= prediction_tolerance)
-                    or (max_pred_diff is None and max_coef_diff <= prediction_tolerance)
-                )
+                and (max_pred_diff is not None and max_pred_diff <= prediction_tolerance)
             )
 
         return ReproducibilityVerificationReport(

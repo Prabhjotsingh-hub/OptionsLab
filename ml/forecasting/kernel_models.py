@@ -27,6 +27,7 @@ from ml.forecasting.exceptions import (
     ForecastValidationError,
 )
 from ml.forecasting.models import (
+    MAX_FORECAST_FEATURES,
     AlignedTrainingSample,
     FittedForecastArtifact,
     FittedForecastModelMetadata,
@@ -167,6 +168,7 @@ def fit_kernel_ridge(
                 feature_ids=config.feature_ids,
                 training_start_utc=t_start,
                 training_end_utc=t_cut,
+                max_features=MAX_FORECAST_FEATURES,
             )
             z_mat = apply_preprocessing(x_mat, pre_art)
         except RegimeCausalityError as exc:
@@ -252,8 +254,10 @@ def fit_kernel_ridge(
             "cfg": config.model_dump(mode="json"),
             "fp": fp,
             "gamma": repr(gamma),
-            "dw_head": [repr(x) for x in base_payload.dual_weights[:5]],
+            "dw": [repr(x) for x in base_payload.dual_weights],
             "cond": repr(base_payload.gram_condition_number),
+            "reg_dw": {k: [repr(x) for x in pl.dual_weights] for k, pl in regime_payloads.items()},
+            "reg_fb": regime_fallbacks,
         }
     )
     art_id = f"fc_kernel_ridge_regression_{chk[:16]}"
@@ -446,7 +450,7 @@ def predict_kernel_ridge_series(
     artifact: FittedForecastArtifact,
     feature_vectors: Sequence[FeatureVector],
     *,
-    regime_results: Sequence[RegimeInferenceResult] | None = None,
+    regime_results: Sequence[RegimeInferenceResult | None] | None = None,
     enforce_causal_training_boundary: bool = True,
 ) -> ForecastSeries:
     """Execute deterministic causal RBF Kernel Ridge inference over ordered FeatureVectors."""

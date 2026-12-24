@@ -196,7 +196,7 @@ class RuleBasedHysteresisClassifier:
         missing_status: RegimeInferenceStatus | None = None
         missing_reason: str | None = None
 
-        for fid in (self._config.vol_feature_id, self._config.vol_ratio_feature_id):
+        for fid in required_fids:
             try:
                 obs = feature_vector.get(fid)
             except Exception as exc:
@@ -214,7 +214,11 @@ class RuleBasedHysteresisClassifier:
                 avail_list.append(obs.available_at_utc)
             if obs.observation_timestamp_utc is not None:
                 obs_list.append(obs.observation_timestamp_utc)
-            if obs.status != FeatureObservationStatus.VALID or obs.value is None:
+            if (
+                missing_status is None
+                and fid in (self._config.vol_feature_id, self._config.vol_ratio_feature_id)
+                and (obs.status != FeatureObservationStatus.VALID or obs.value is None)
+            ):
                 missing_status = (
                     RegimeInferenceStatus.ABSTAINED_WARMUP
                     if obs.status == FeatureObservationStatus.WARMUP_INCOMPLETE
@@ -223,7 +227,6 @@ class RuleBasedHysteresisClassifier:
                 missing_reason = (
                     f"R1 abstained because feature '{fid}' has status {obs.status.value}."
                 )
-                break
 
         first_obs = feature_vector.get(self._config.vol_feature_id)
         prov = RegimeProvenance(
@@ -232,7 +235,7 @@ class RuleBasedHysteresisClassifier:
             is_synthetic_source=is_synth or first_obs.provenance.is_synthetic_source,
             preprocessing_artifact_id=None,
             model_artifact_id=self._artifact_id,
-            is_out_of_sample=True,
+            is_out_of_sample=not is_burn_in,
         )
 
         if missing_status is not None:

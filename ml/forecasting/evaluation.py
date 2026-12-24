@@ -141,7 +141,7 @@ def evaluate_forecast_outputs(
     ):
         if unit == TargetUnit.ANNUALIZED_VOLATILITY:
             rv_t = yt * yt
-            rv_p = yp * yp
+            rv_p = np.where(yp > 1e-8, yp * yp, -1.0)
         elif unit == TargetUnit.ANNUALIZED_VARIANCE:
             rv_t = yt
             rv_p = yp
@@ -189,13 +189,22 @@ def evaluate_forecast_outputs(
             continue
         err_k = err[idx_mask]
         q_k: float | None = None
-        if unit in (TargetUnit.ANNUALIZED_VOLATILITY, TargetUnit.ANNUALIZED_VARIANCE):
-            rv_t_k = (
-                (yt[idx_mask] ** 2) if unit == TargetUnit.ANNUALIZED_VOLATILITY else yt[idx_mask]
-            )
-            rv_p_k = (
-                (yp[idx_mask] ** 2) if unit == TargetUnit.ANNUALIZED_VOLATILITY else yp[idx_mask]
-            )
+        if unit in (
+            TargetUnit.ANNUALIZED_VOLATILITY,
+            TargetUnit.ANNUALIZED_VARIANCE,
+            TargetUnit.LOG_VARIANCE,
+        ):
+            yt_k = yt[idx_mask]
+            yp_k = yp[idx_mask]
+            if unit == TargetUnit.ANNUALIZED_VOLATILITY:
+                rv_t_k = yt_k * yt_k
+                rv_p_k = np.where(yp_k > 1e-8, yp_k * yp_k, -1.0)
+            elif unit == TargetUnit.ANNUALIZED_VARIANCE:
+                rv_t_k = yt_k
+                rv_p_k = yp_k
+            else:
+                rv_t_k = np.exp(np.clip(yt_k, -50.0, 50.0))
+                rv_p_k = np.exp(np.clip(yp_k, -50.0, 50.0))
             vq = (rv_t_k > 1e-16) & (rv_p_k > 1e-16)
             if np.any(vq):
                 rk = rv_t_k[vq] / rv_p_k[vq]

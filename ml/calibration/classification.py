@@ -400,6 +400,11 @@ def fit_classification_calibrator(
         )
 
     if method == ClassificationCalibrationMethod.IDENTITY:
+        if n == 0:
+            return _build_artifact(
+                status=CalibrationAvailabilityStatus.UNAVAILABLE_INSUFFICIENT_DATA,
+                reason="IDENTITY calibration requires at least 1 observation.",
+            )
         return _build_artifact(
             status=CalibrationAvailabilityStatus.AVAILABLE,
             reason="Identity calibration baseline preserves raw classifier probabilities verbatim.",

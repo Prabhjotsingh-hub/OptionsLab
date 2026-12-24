@@ -16,6 +16,7 @@ from ml.calibration.metrics import (
     compute_classification_calibration_metrics,
     evaluate_uncertainty_intervals,
 )
+from ml.features.exceptions import FeatureDefinitionError
 from ml.forecasting.enums import ForecastStatus
 from ml.monitoring.drift import (
     build_feature_baseline_stats,
@@ -276,7 +277,10 @@ def _check_batch_compatibility(
         if obs.feature_vector is not None:
             timestamps.append(obs.feature_vector.prediction_timestamp_utc)
             for fid in baseline.feature_ids:
-                fobs = obs.feature_vector.get(fid)
+                try:
+                    fobs = obs.feature_vector.get(fid)
+                except FeatureDefinitionError:
+                    continue
                 if fobs.version != baseline.feature_versions[fid]:
                     raise MLMonitoringCompatibilityError(
                         f"Feature '{fid}' version '{fobs.version}' incompatible with baseline "
@@ -412,32 +416,35 @@ def run_offline_monitoring(
 
     for fm in f_drift.per_feature:
         if fm.status in (MonitoringAlertSeverity.WARNING, MonitoringAlertSeverity.CRITICAL):
-            # Emit alert anchored specifically on the metric that crossed threshold!
+            # Emit alert anchored strictly to a metric whose own threshold matches fm.status!
             psi_val = fm.psi
             z_val = fm.standardized_mean_shift
-            miss_val = abs(fm.missingness_delta)
-            if psi_val is not None and psi_val >= thresh.psi_warning:
+            miss_val = fm.missingness_delta
+            if fm.status == MonitoringAlertSeverity.CRITICAL:
+                if psi_val is not None and psi_val >= thresh.psi_critical:
+                    trig_metric = f"feature_psi:{fm.feature_id}"
+                    obs_v = psi_val
+                    thr_v = thresh.psi_critical
+                elif z_val is not None and z_val >= thresh.mean_shift_z_critical:
+                    trig_metric = f"feature_mean_shift_z:{fm.feature_id}"
+                    obs_v = z_val
+                    thr_v = thresh.mean_shift_z_critical
+                else:
+                    trig_metric = f"feature_missingness_delta:{fm.feature_id}"
+                    obs_v = miss_val
+                    thr_v = thresh.missingness_increase_critical
+            elif psi_val is not None and psi_val >= thresh.psi_warning:
                 trig_metric = f"feature_psi:{fm.feature_id}"
                 obs_v = psi_val
-                thr_v = (
-                    thresh.psi_critical if psi_val >= thresh.psi_critical else thresh.psi_warning
-                )
+                thr_v = thresh.psi_warning
             elif z_val is not None and z_val >= thresh.mean_shift_z_warning:
                 trig_metric = f"feature_mean_shift_z:{fm.feature_id}"
                 obs_v = z_val
-                thr_v = (
-                    thresh.mean_shift_z_critical
-                    if z_val >= thresh.mean_shift_z_critical
-                    else thresh.mean_shift_z_warning
-                )
+                thr_v = thresh.mean_shift_z_warning
             else:
                 trig_metric = f"feature_missingness_delta:{fm.feature_id}"
                 obs_v = miss_val
-                thr_v = (
-                    thresh.missingness_increase_critical
-                    if miss_val >= thresh.missingness_increase_critical
-                    else thresh.missingness_increase_warning
-                )
+                thr_v = thresh.missingness_increase_warning
             _add_alert(
                 cat=MonitoringCategory.FEATURE_DRIFT,
                 sev=fm.status,
@@ -454,25 +461,29 @@ def run_offline_monitoring(
             )
 
     if p_drift.status in (MonitoringAlertSeverity.WARNING, MonitoringAlertSeverity.CRITICAL):
-        if (
+        if p_drift.status == MonitoringAlertSeverity.CRITICAL:
+            if (
+                p_drift.mean_shift_z is not None
+                and p_drift.mean_shift_z >= thresh.prediction_mean_shift_z_critical
+            ):
+                p_metric = "prediction_mean_shift_z"
+                obs_pv = p_drift.mean_shift_z
+                thr_pv = thresh.prediction_mean_shift_z_critical
+            else:
+                p_metric = "prediction_abstention_rate"
+                obs_pv = p_drift.abstention_rate
+                thr_pv = thresh.abstention_rate_critical
+        elif (
             p_drift.mean_shift_z is not None
             and p_drift.mean_shift_z >= thresh.prediction_mean_shift_z_warning
         ):
             p_metric = "prediction_mean_shift_z"
             obs_pv = p_drift.mean_shift_z
-            thr_pv = (
-                thresh.prediction_mean_shift_z_critical
-                if p_drift.mean_shift_z >= thresh.prediction_mean_shift_z_critical
-                else thresh.prediction_mean_shift_z_warning
-            )
+            thr_pv = thresh.prediction_mean_shift_z_warning
         else:
             p_metric = "prediction_abstention_rate"
             obs_pv = p_drift.abstention_rate
-            thr_pv = (
-                thresh.abstention_rate_critical
-                if p_drift.abstention_rate >= thresh.abstention_rate_critical
-                else thresh.abstention_rate_warning
-            )
+            thr_pv = thresh.abstention_rate_warning
         _add_alert(
             cat=MonitoringCategory.PREDICTION_DRIFT,
             sev=p_drift.status,
@@ -578,7 +589,10 @@ def run_offline_monitoring(
         "is_synthetic_data": is_synth,
         "is_offline_batch_only": True,
         "observation_count": len(observations),
-        "excluded_count": dq.total_observations - dq.valid_feature_observations,
+        "excluded_count": max(
+            dq.total_observations - dq.valid_feature_observations,
+            dq.total_observations - dq.valid_prediction_observations,
+        ),
         "data_quality": dq,
         "feature_drift": f_drift,
         "prediction_drift": p_drift,
@@ -617,6 +631,14 @@ def load_monitoring_baseline_json(raw_json: str) -> MonitoringBaseline:
     """Deserialize and verify SHA-256 integrity of a MonitoringBaseline JSON payload."""
     try:
         parsed = json.loads(raw_json)
+        if (
+            not isinstance(parsed, dict)
+            or parsed.get("schema_version") != MONITORING_SCHEMA_VERSION
+        ):
+            raise MLMonitoringPersistenceError(
+                "MonitoringBaseline schema_version mismatch "
+                f"(expected {MONITORING_SCHEMA_VERSION!r})."
+            )
         obj = MonitoringBaseline.model_validate(parsed)
     except (json.JSONDecodeError, ValidationError) as exc:
         raise MLMonitoringPersistenceError(f"Invalid MonitoringBaseline JSON: {exc}") from exc
@@ -638,6 +660,14 @@ def load_monitoring_report_json(raw_json: str) -> MonitoringReport:
     """Deserialize and verify SHA-256 integrity of a MonitoringReport JSON payload."""
     try:
         parsed = json.loads(raw_json)
+        if (
+            not isinstance(parsed, dict)
+            or parsed.get("schema_version") != MONITORING_SCHEMA_VERSION
+        ):
+            raise MLMonitoringPersistenceError(
+                "MonitoringReport schema_version mismatch "
+                f"(expected {MONITORING_SCHEMA_VERSION!r})."
+            )
         obj = MonitoringReport.model_validate(parsed)
     except (json.JSONDecodeError, ValidationError) as exc:
         raise MLMonitoringPersistenceError(f"Invalid MonitoringReport JSON: {exc}") from exc

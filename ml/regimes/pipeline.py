@@ -18,7 +18,12 @@ from core.enums import BarInterval
 from market_data.historical.calendars import HistoricalExchangeCalendar
 from market_data.historical.storage import HistoricalRepository
 from ml.features.catalog import DEFAULT_FEATURE_CATALOG
-from ml.features.enums import MissingDataPolicy, WarmupPolicy
+from ml.features.enums import (
+    FeatureObservationStatus,
+    MissingDataPolicy,
+    VolatilityAnnualizationBasis,
+    WarmupPolicy,
+)
 from ml.features.models import FeaturePipelineConfig, FeatureVector
 from ml.features.pipeline import CausalFeaturePipeline
 from ml.regimes.diagnostics import compute_regime_distribution_shift
@@ -87,10 +92,20 @@ def build_default_regime_feature_pipeline_config(
         )
         for s in specs
     )
+    ann_map = {
+        BarInterval.ONE_DAY: (VolatilityAnnualizationBasis.TRADING_DAYS_252, 252.0),
+        BarInterval.ONE_WEEK: (VolatilityAnnualizationBasis.WEEKLY_52, 52.0),
+        BarInterval.ONE_MONTH: (VolatilityAnnualizationBasis.MONTHLY_12, 12.0),
+    }
+    ann_basis, ann_factor = ann_map.get(
+        sampling_interval, (VolatilityAnnualizationBasis.CUSTOM, 252.0)
+    )
     return FeaturePipelineConfig(
         pipeline_id=pipeline_id,
         pipeline_version="1.0.0",
         sampling_interval=sampling_interval,
+        annualization_basis=ann_basis,
+        annualization_factor=ann_factor,
         feature_specs=adjusted_specs,
     )
 
@@ -145,6 +160,17 @@ def evaluate_in_sample_hmm_diagnostics(
     return infer_hmm_series(artifact, training_vectors, enforce_causal_training_boundary=False)
 
 
+def _has_valid_features(vec: FeatureVector, feature_ids: Sequence[str]) -> bool:
+    for fid in feature_ids:
+        try:
+            obs = vec.get(fid)
+        except Exception:
+            return False
+        if obs.status != FeatureObservationStatus.VALID or obs.value is None:
+            return False
+    return True
+
+
 def run_purged_walk_forward_regime_evaluation(
     feature_vectors: Sequence[FeatureVector],
     *,
@@ -159,7 +185,13 @@ def run_purged_walk_forward_regime_evaluation(
     if not feature_vectors:
         raise RegimeValidationError("feature_vectors cannot be empty.")
 
-    valid_vectors = [v for v in feature_vectors if v.is_complete_valid]
+    ordered_all = sorted(feature_vectors, key=lambda v: v.prediction_timestamp_utc)
+    r1_cfg_eff = r1_config or RuleHysteresisConfig()
+    required_fids = set(feature_ids) | {
+        r1_cfg_eff.vol_feature_id,
+        r1_cfg_eff.vol_ratio_feature_id,
+    }
+    valid_vectors = [v for v in ordered_all if _has_valid_features(v, tuple(sorted(required_fids)))]
     if not valid_vectors:
         raise RegimeValidationError("No complete VALID FeatureVectors available for walk-forward.")
 
@@ -219,13 +251,15 @@ def run_purged_walk_forward_regime_evaluation(
         r1_test = r1_clf.infer_series(test_vecs, initial_state=r1_state)
 
         # R2 fit strictly on train_vecs -> evaluate strictly OOS on test_vecs
+        # Use train_vecs[-1] timestamp so default pre_eval_purge_gap_seconds=0 doesn't collide
+        # with test_vecs[0] == fold.boundary.train_end_utc.
         r2_art = fit_gmm_regime_model(
             train_vecs,
             feature_ids=feature_ids,
             config=r2_config,
             preprocessing_config=preprocessing_config,
-            training_start_utc=fold.boundary.train_start_utc,
-            training_end_utc=fold.boundary.train_end_utc,
+            training_start_utc=train_vecs[0].prediction_timestamp_utc,
+            training_end_utc=last_train_ts,
         )
         r2_train_diag = evaluate_in_sample_gmm_diagnostics(r2_art, train_vecs)
         r2_test = infer_gmm_series(r2_art, test_vecs, enforce_causal_training_boundary=True)
@@ -239,8 +273,8 @@ def run_purged_walk_forward_regime_evaluation(
             feature_ids=feature_ids,
             config=r3_config,
             preprocessing_config=preprocessing_config,
-            training_start_utc=fold.boundary.train_start_utc,
-            training_end_utc=fold.boundary.train_end_utc,
+            training_start_utc=train_vecs[0].prediction_timestamp_utc,
+            training_end_utc=last_train_ts,
         )
         r3_train_diag = evaluate_in_sample_hmm_diagnostics(r3_art, train_vecs)
         r3_test = infer_hmm_series(

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import time
 from collections.abc import Mapping, Sequence
+from types import MappingProxyType
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, field_serializer, field_validator
+from pydantic import BaseModel, ConfigDict, field_serializer, field_validator, model_validator
 
 from backtesting.validation.folds import generate_walk_forward_folds
 from backtesting.validation.models import (
@@ -120,6 +121,31 @@ class AdvancedComparisonReport(BaseModel):
                 "AdvancedComparisonReport must keep holdout_touched=False."
             )
         return False
+
+    @model_validator(mode="after")
+    def _v_freeze_maps(self) -> AdvancedComparisonReport:
+        object.__setattr__(
+            self,
+            "selection_results_by_model",
+            MappingProxyType(dict(self.selection_results_by_model)),
+        )
+        object.__setattr__(self, "timing_by_model", MappingProxyType(dict(self.timing_by_model)))
+        object.__setattr__(
+            self,
+            "impurity_importance_by_model",
+            MappingProxyType(dict(self.impurity_importance_by_model)),
+        )
+        object.__setattr__(
+            self,
+            "validation_permutation_importance_by_model",
+            MappingProxyType(dict(self.validation_permutation_importance_by_model)),
+        )
+        object.__setattr__(
+            self,
+            "advanced_beats_benchmark_by_model",
+            MappingProxyType(dict(self.advanced_beats_benchmark_by_model)),
+        )
+        return self
 
 
 def _assess_consistent_improvement(
@@ -281,7 +307,7 @@ def run_advanced_model_benchmark_comparison(
         )
 
         fold_train_samples = train_samples
-        fold_test_regs: Sequence[RegimeInferenceResult] | None = None
+        fold_test_regs: Sequence[RegimeInferenceResult | None] | None = None
         if (
             in_fold_hmm_config is not None
             and len(train_fvs) >= in_fold_hmm_config.min_samples_required
@@ -298,7 +324,7 @@ def run_advanced_model_benchmark_comparison(
                 feature_ids=regime_feature_ids,
                 config=in_fold_hmm_config,
                 training_start_utc=train_fvs[0].prediction_timestamp_utc,
-                training_end_utc=cutoff_ts,
+                training_end_utc=last_tr_ts,
             )
             tr_reg_ser = infer_hmm_series(
                 hmm_art, train_fvs, enforce_causal_training_boundary=False
@@ -316,11 +342,14 @@ def run_advanced_model_benchmark_comparison(
             fold_test_regs = te_reg_ser.results
             pooled_regimes.extend(te_reg_ser.results)
         elif uses_regime_cond or any(s.regime_result is not None for s in test_samples):
-            fold_test_regs = [
-                s.regime_result for s in test_samples if s.regime_result is not None
-            ] or None
-            if fold_test_regs is not None:
-                pooled_regimes.extend(fold_test_regs)
+            fold_test_regs = [s.regime_result for s in test_samples]
+            eval_test_regs_init = (
+                [r for r in fold_test_regs if r is not None]
+                if all(r is not None for r in fold_test_regs)
+                else None
+            )
+            if eval_test_regs_init is not None:
+                pooled_regimes.extend(eval_test_regs_init)
 
         last_tr_ts = train_fvs[-1].prediction_timestamp_utc
         first_te_ts = test_fvs[0].prediction_timestamp_utc
@@ -372,8 +401,15 @@ def run_advanced_model_benchmark_comparison(
                 if chosen_cfg.regime_conditioning_mode != RegimeConditioningMode.NONE
                 else train_samples
             )
+            fit_cutoff_ts = max(
+                (
+                    s.target_observation.label_available_at_utc
+                    or s.feature_vector.prediction_timestamp_utc
+                )
+                for s in tr_in
+            )
             t0_fit = time.perf_counter()
-            art = fit_forecast_model(tr_in, config=chosen_cfg, training_cutoff_utc=cutoff_ts)
+            art = fit_forecast_model(tr_in, config=chosen_cfg, training_cutoff_utc=fit_cutoff_ts)
             fit_secs[mid] += max(0.0, time.perf_counter() - t0_fit)
 
             t0_pred = time.perf_counter()
@@ -419,9 +455,12 @@ def run_advanced_model_benchmark_comparison(
                     if eff_min < chosen_cfg.min_training_samples
                     else chosen_cfg
                 )
-                val_cut = (
-                    val_perm_train[-1].target_observation.label_available_at_utc
-                    or val_perm_train[-1].target_observation.issue_timestamp_utc
+                val_cut = max(
+                    (
+                        s.target_observation.label_available_at_utc
+                        or s.target_observation.issue_timestamp_utc
+                    )
+                    for s in val_perm_train
                 )
                 cls_diverse = True
                 if sub_cfg.target_spec.unit.value == "BINARY_CLASS":
@@ -449,6 +488,11 @@ def run_advanced_model_benchmark_comparison(
                     )
 
         bench_ser = fold_series_by_id[benchmark_model_id]
+        eval_test_regs: Sequence[RegimeInferenceResult] | None = (
+            [r for r in fold_test_regs if r is not None]
+            if fold_test_regs is not None and all(r is not None for r in fold_test_regs)
+            else None
+        )
         for cfg in model_configs:
             m_ser = fold_series_by_id[cfg.model_id]
             tr_mean = fold_artifacts[cfg.model_id].metadata.training_diagnostics.get(
@@ -459,7 +503,7 @@ def run_advanced_model_benchmark_comparison(
                 test_tgts,
                 benchmark_outputs=bench_ser.outputs if cfg.model_id != benchmark_model_id else None,
                 train_target_mean=tr_mean,
-                regime_results=fold_test_regs,
+                regime_results=eval_test_regs,
             )
             fold_evals[cfg.model_id].append(
                 FoldForecastEvaluation(
@@ -497,7 +541,11 @@ def run_advanced_model_benchmark_comparison(
             pooled_targets,
             benchmark_outputs=bench_pooled if mid != benchmark_model_id else None,
             train_target_mean=overall_tr_mean,
-            regime_results=pooled_regimes or None,
+            regime_results=(
+                pooled_regimes
+                if (pooled_regimes and len(pooled_regimes) == len(pooled_targets))
+                else None
+            ),
         )
         pooled_metrics[mid] = ms
         pooled_r2_rel[mid] = ms.oos_r2_vs_benchmark

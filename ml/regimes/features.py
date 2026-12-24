@@ -90,6 +90,7 @@ def extract_regime_feature_matrix(
     *,
     feature_ids: Sequence[str],
     expected_feature_versions: Mapping[str, str] | None = None,
+    max_features: int = MAX_REGIME_FEATURES,
 ) -> tuple[NDArray[np.float64], tuple[datetime, ...], tuple[datetime, ...], dict[str, str]]:
     """Extract chronologically validated `(N, D)` float64 feature matrix from FeatureVectors."""
     if isinstance(vectors, (str, bytes)) or not isinstance(vectors, Sequence):
@@ -100,10 +101,8 @@ def extract_regime_feature_matrix(
         raise RegimeResourceLimitError(
             f"Sample count ({len(vectors)}) exceeds MAX_REGIME_SAMPLES ({MAX_REGIME_SAMPLES})."
         )
-    if not feature_ids or len(feature_ids) > MAX_REGIME_FEATURES:
-        raise RegimeValidationError(
-            f"feature_ids must contain 1..{MAX_REGIME_FEATURES} unique entries."
-        )
+    if not feature_ids or len(feature_ids) > max_features:
+        raise RegimeValidationError(f"feature_ids must contain 1..{max_features} unique entries.")
     fids = tuple(feature_ids)
     if len(set(fids)) != len(fids):
         raise RegimeValidationError("Duplicate feature_id requested for extraction.")
@@ -181,11 +180,12 @@ def fit_preprocessing_artifact(
     config: RegimePreprocessingConfig | None = None,
     training_start_utc: datetime | None = None,
     training_end_utc: datetime | None = None,
+    max_features: int = MAX_REGIME_FEATURES,
 ) -> FittedPreprocessingArtifact:
     """Fit standardization parameters strictly on validated training observations."""
     cfg = config or RegimePreprocessingConfig()
     mat, obs_ts, avail_ts, fvers = extract_regime_feature_matrix(
-        training_vectors, feature_ids=feature_ids
+        training_vectors, feature_ids=feature_ids, max_features=max_features
     )
     if mat.shape[0] < 2:
         raise RegimeFitError("Preprocessing requires at least 2 training observations.")
@@ -213,7 +213,7 @@ def fit_preprocessing_artifact(
 
     centers: list[float] = []
     scales: list[float] = []
-    with np.errstate(all="raise"):
+    with np.errstate(divide="raise", over="raise", invalid="raise", under="ignore"):
         try:
             for col in range(mat.shape[1]):
                 col_vals = mat[:, col]
@@ -239,7 +239,9 @@ def fit_preprocessing_artifact(
             raise RegimeFitError(f"Numerical error during preprocessing fit: {exc}") from exc
 
     input_checksums = [
-        v.get(feature_ids[0]).provenance.input_checksum_sha256 for v in training_vectors
+        obs.provenance.input_checksum_sha256
+        for v in training_vectors
+        for obs in (v.get(fid) for fid in feature_ids)
     ]
     fp = build_training_data_fingerprint(
         canonical_instrument_id=training_vectors[0].canonical_instrument_id,
@@ -295,7 +297,7 @@ def apply_preprocessing(
         raise RegimeValidationError("Cannot preprocess matrix containing NaN or Inf values.")
     centers = np.asarray(artifact.centers, dtype=np.float64)
     scales = np.asarray(artifact.scales, dtype=np.float64)
-    with np.errstate(all="raise"):
+    with np.errstate(divide="raise", over="raise", invalid="raise", under="ignore"):
         try:
             z = (arr - centers) / scales
             if artifact.max_abs_standardized_clip is not None:

@@ -22,7 +22,7 @@ def calculate_rate_of_change(prices: NDArray[np.float64], *, window: int) -> flo
     if window < 1:
         raise FeatureCalculationError("Rate-of-change window must be >= 1.")
     clean = validate_positive_float64_array(prices, "prices", min_length=window + 1)
-    with np.errstate(all="raise"):
+    with np.errstate(divide="raise", over="raise", invalid="raise", under="ignore"):
         try:
             roc = float(clean[-1] / clean[-1 - window] - 1.0)
         except FloatingPointError as exc:
@@ -38,7 +38,7 @@ def calculate_price_to_sma_ratio(prices: NDArray[np.float64], *, window: int) ->
         raise FeatureCalculationError("SMA window must be >= 1.")
     clean = validate_positive_float64_array(prices, "prices", min_length=window)
     tail = clean[-window:]
-    with np.errstate(all="raise"):
+    with np.errstate(divide="raise", over="raise", invalid="raise", under="ignore"):
         try:
             sma = float(np.mean(tail))
             if sma <= 0.0:
@@ -60,7 +60,7 @@ def calculate_lagged_cumulative_return(
     clean = validate_positive_float64_array(prices, "prices", min_length=window + lag + 1)
     idx_end = clean.size - 1 - lag
     idx_start = idx_end - window
-    with np.errstate(all="raise"):
+    with np.errstate(divide="raise", over="raise", invalid="raise", under="ignore"):
         try:
             ret = float(clean[idx_end] / clean[idx_start] - 1.0)
         except FloatingPointError as exc:

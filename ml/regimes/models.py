@@ -74,6 +74,7 @@ __all__ = [
 
 MAX_REGIME_COMPONENTS: int = 4
 MAX_REGIME_FEATURES: int = 16
+MAX_PREPROCESSING_FEATURES: int = 32
 MAX_REGIME_SAMPLES: int = 50_000
 PROBABILITY_SUM_TOLERANCE: float = 1e-9
 
@@ -609,8 +610,8 @@ class FittedPreprocessingArtifact(BaseModel):
     def _v_fids(cls, value: object) -> tuple[str, ...]:
         if not isinstance(value, (list, tuple)) or len(value) == 0:
             raise RegimeValidationError("feature_ids must be a non-empty sequence.")
-        if len(value) > MAX_REGIME_FEATURES:
-            raise RegimeResourceLimitError("feature_ids exceeds MAX_REGIME_FEATURES.")
+        if len(value) > MAX_PREPROCESSING_FEATURES:
+            raise RegimeResourceLimitError("feature_ids exceeds MAX_PREPROCESSING_FEATURES.")
         cleaned = [_val_text(x, "feature_ids[]", max_len=64) for x in value]
         if len(set(cleaned)) != len(cleaned):
             raise RegimeValidationError("Duplicate feature_id in FittedPreprocessingArtifact.")
@@ -902,10 +903,16 @@ class FittedGMMArtifact(BaseModel):
         weights = [e.occupancy_weight for e in self.emissions]
         if abs(sum(weights) - 1.0) > PROBABILITY_SUM_TOLERANCE:
             raise RegimeValidationError("GMM component weights must sum to 1.0 within tolerance.")
+        expected_d = len(self.preprocessing.feature_ids)
         for expected_idx, em in enumerate(self.emissions):
             if em.canonical_index != expected_idx:
                 raise RegimeValidationError(
                     "GMM emissions must be stored in canonical order 0..K-1."
+                )
+            if len(em.mean_vector) != expected_d or len(em.covariance_matrix) != expected_d:
+                raise RegimeValidationError(
+                    f"GMM emission {expected_idx} dimension mismatches preprocessing "
+                    f"D={expected_d}."
                 )
         return self
 
@@ -968,10 +975,16 @@ class FittedHMMArtifact(BaseModel):
                 raise RegimeValidationError(
                     f"HMM transition_matrix row {idx} sums to {sum(row)}; must equal 1.0."
                 )
+        expected_d = len(self.preprocessing.feature_ids)
         for expected_idx, em in enumerate(self.emissions):
             if em.canonical_index != expected_idx:
                 raise RegimeValidationError(
                     "HMM emissions must be stored in canonical order 0..K-1."
+                )
+            if len(em.mean_vector) != expected_d or len(em.covariance_matrix) != expected_d:
+                raise RegimeValidationError(
+                    f"HMM emission {expected_idx} dimension mismatches preprocessing "
+                    f"D={expected_d}."
                 )
         return self
 
@@ -1396,6 +1409,45 @@ class RegimeDiagnostics(BaseModel):
         if value is None:
             return None
         return _val_float(value, str(info.field_name))
+
+    @field_validator("regime_counts", mode="after")
+    @classmethod
+    def _v_counts(
+        cls, value: Mapping[CanonicalRegimeLabel, int]
+    ) -> Mapping[CanonicalRegimeLabel, int]:
+        cleaned = {
+            _val_enum(k, CanonicalRegimeLabel, "regime_counts.key"): _val_int(
+                v, "regime_counts.value", minimum=0, maximum=MAX_REGIME_SAMPLES
+            )
+            for k, v in value.items()
+        }
+        return MappingProxyType(cleaned)
+
+    @field_validator("regime_occupancy", mode="after")
+    @classmethod
+    def _v_occ_map(
+        cls, value: Mapping[CanonicalRegimeLabel, float]
+    ) -> Mapping[CanonicalRegimeLabel, float]:
+        cleaned = {
+            _val_enum(k, CanonicalRegimeLabel, "regime_occupancy.key"): _val_float(
+                v, "regime_occupancy.value", min_val=0.0, max_val=1.0
+            )
+            for k, v in value.items()
+        }
+        return MappingProxyType(cleaned)
+
+    @field_validator("average_durations", mode="after")
+    @classmethod
+    def _v_dur_map(
+        cls, value: Mapping[CanonicalRegimeLabel, float]
+    ) -> Mapping[CanonicalRegimeLabel, float]:
+        cleaned = {
+            _val_enum(k, CanonicalRegimeLabel, "average_durations.key"): _val_float(
+                v, "average_durations.value", min_val=0.0
+            )
+            for k, v in value.items()
+        }
+        return MappingProxyType(cleaned)
 
     @field_serializer("regime_counts")
     def _s_counts(self, value: Mapping[CanonicalRegimeLabel, int]) -> dict[str, int]:

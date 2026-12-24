@@ -30,6 +30,7 @@ from ml.forecasting.exceptions import (
 )
 from ml.forecasting.linear import _solve_weighted_ridge
 from ml.forecasting.models import (
+    MAX_FORECAST_FEATURES,
     AlignedTrainingSample,
     FittedForecastArtifact,
     FittedForecastModelMetadata,
@@ -165,6 +166,7 @@ def fit_volatility_baseline(
                     feature_ids=config.feature_ids,
                     training_start_utc=t_start,
                     training_end_utc=t_cut,
+                    max_features=MAX_FORECAST_FEATURES,
                 )
                 z_mat = apply_preprocessing(x_mat, pre_art)
             except RegimeCausalityError as exc:
@@ -325,6 +327,8 @@ def predict_volatility_step(
             pred_val = max(raw_pred, math.sqrt(v_floor))
         elif artifact.metadata.target_unit == TargetUnit.ANNUALIZED_VARIANCE:
             pred_val = max(raw_pred, v_floor)
+        elif artifact.metadata.target_unit == TargetUnit.LOG_VARIANCE:
+            pred_val = max(raw_pred, math.log(v_floor))
         else:
             pred_val = raw_pred
 

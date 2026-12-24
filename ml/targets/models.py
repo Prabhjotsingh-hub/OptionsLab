@@ -597,6 +597,11 @@ class TargetCatalog(BaseModel):
                 f"horizon_bars ({spec.horizon_bars}) mismatches "
                 f"catalog definition ({defn.horizon_bars})."
             )
+        if spec.execution_lag_bars < defn.execution_lag_bars:
+            raise TargetValidationError(
+                f"execution_lag_bars ({spec.execution_lag_bars}) cannot be shorter than "
+                f"catalog definition ({defn.execution_lag_bars})."
+            )
         return defn
 
 

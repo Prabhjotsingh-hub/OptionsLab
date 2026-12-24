@@ -28,7 +28,7 @@ def calculate_sma_ratio(
     if fast_window < 1 or slow_window <= fast_window:
         raise FeatureCalculationError("Require 1 <= fast_window < slow_window.")
     clean = validate_positive_float64_array(prices, "prices", min_length=slow_window)
-    with np.errstate(all="raise"):
+    with np.errstate(divide="raise", over="raise", invalid="raise", under="ignore"):
         try:
             sma_fast = float(np.mean(clean[-fast_window:]))
             sma_slow = float(np.mean(clean[-slow_window:]))
@@ -49,7 +49,7 @@ def calculate_causal_ewma_series(prices: NDArray[np.float64], *, span: int) -> f
     clean = validate_positive_float64_array(prices, "prices", min_length=span)
     alpha = 2.0 / float(span + 1)
     one_minus_alpha = 1.0 - alpha
-    with np.errstate(all="raise"):
+    with np.errstate(divide="raise", over="raise", invalid="raise", under="ignore"):
         try:
             ewma = float(clean[0])
             for price in clean[1:]:
@@ -77,7 +77,7 @@ def calculate_ewma_ratio(
     windowed = clean[-warmup_window:]
     fast_val = calculate_causal_ewma_series(windowed, span=fast_span)
     slow_val = calculate_causal_ewma_series(windowed, span=slow_span)
-    with np.errstate(all="raise"):
+    with np.errstate(divide="raise", over="raise", invalid="raise", under="ignore"):
         try:
             ratio = fast_val / slow_val - 1.0
         except FloatingPointError as exc:
@@ -93,7 +93,7 @@ def calculate_efficiency_ratio(prices: NDArray[np.float64], *, window: int = 20)
         raise FeatureCalculationError("Efficiency ratio window must be >= 1.")
     clean = validate_positive_float64_array(prices, "prices", min_length=window + 1)
     tail = clean[-(window + 1) :]
-    with np.errstate(all="raise"):
+    with np.errstate(divide="raise", over="raise", invalid="raise", under="ignore"):
         try:
             net_move = abs(float(tail[-1] - tail[0]))
             path_len = float(np.sum(np.abs(np.diff(tail))))

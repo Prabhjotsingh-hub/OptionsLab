@@ -544,6 +544,11 @@ class TrainingRunRecord(BaseModel):
             raise MLRegistryValidationError(
                 "TrainingRunRecord with DataOrigin.SYNTHETIC must keep is_synthetic_data=True."
             )
+        if not self.is_synthetic_data and DataOrigin.OBSERVED not in self.source_data_origins:
+            raise MLRegistryValidationError(
+                "Non-synthetic TrainingRunRecord requires DataOrigin.OBSERVED in "
+                "source_data_origins."
+            )
         return self
 
 
@@ -787,6 +792,11 @@ class ModelVersionRecord(BaseModel):
         if DataOrigin.SYNTHETIC in self.source_data_origins and not self.is_synthetic_data:
             raise MLRegistryValidationError(
                 "ModelVersionRecord with DataOrigin.SYNTHETIC must keep is_synthetic_data=True."
+            )
+        if not self.is_synthetic_data and DataOrigin.OBSERVED not in self.source_data_origins:
+            raise MLRegistryValidationError(
+                "Non-synthetic ModelVersionRecord requires DataOrigin.OBSERVED in "
+                "source_data_origins."
             )
         if not self.artifact_manifests:
             raise MLRegistryValidationError("ModelVersionRecord requires >= 1 ArtifactManifest.")

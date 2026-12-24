@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from core.enums import BarInterval
 from market_data.historical.calendars import (
@@ -17,6 +17,7 @@ from market_data.historical.enums import CorporateActionType, DataOrigin
 from market_data.historical.instruments import HistoricalInstrumentVersion
 from market_data.historical.quotes import HistoricalPriceBar
 from market_data.historical.storage import HistoricalQueryFilter, HistoricalRepository
+from market_data.instruments import InstrumentStatus
 from ml.features.enums import MissingDataPolicy, PriceSeriesBasis
 from ml.targets.enums import TargetFamily, TargetObservationStatus, TargetUnit
 from ml.targets.exceptions import (
@@ -46,8 +47,16 @@ _CAPITAL_ACTIONS: frozenset[CorporateActionType] = frozenset(
         CorporateActionType.RIGHTS,
         CorporateActionType.MERGER,
         CorporateActionType.DEMERGER,
+        CorporateActionType.EXTRAORDINARY_DIVIDEND,
     }
 )
+
+_INTRADAY_DELTAS: dict[BarInterval, timedelta] = {
+    BarInterval.ONE_MINUTE: timedelta(minutes=1),
+    BarInterval.FIVE_MINUTES: timedelta(minutes=5),
+    BarInterval.FIFTEEN_MINUTES: timedelta(minutes=15),
+    BarInterval.ONE_HOUR: timedelta(hours=1),
+}
 
 
 def _provenance_for_bars(bars: Sequence[HistoricalPriceBar]) -> TargetProvenance:
@@ -169,14 +178,66 @@ def build_target_series_from_bars(
     cap_versions = list(instrument_versions)
     if instrument_version is not None:
         cap_versions.append(instrument_version)
-    cap_action_times: list[datetime] = [
-        (v.revision_link.effective_at_utc or v.effective_from_utc)
+    lineage_ids: set[str] = {canonical_instrument_id}
+    lineage_changed = True
+    while lineage_changed:
+        lineage_changed = False
+        for v in cap_versions:
+            prev_id = v.revision_link.previous_canonical_id if v.revision_link is not None else None
+            if prev_id is None:
+                continue
+            if v.canonical_instrument_id in lineage_ids and prev_id not in lineage_ids:
+                lineage_ids.add(prev_id)
+                lineage_changed = True
+            elif prev_id in lineage_ids and v.canonical_instrument_id not in lineage_ids:
+                lineage_ids.add(v.canonical_instrument_id)
+                lineage_changed = True
+
+    cap_action_records: list[tuple[datetime, bool]] = [
+        (
+            (v.revision_link.effective_at_utc or v.effective_from_utc),
+            v.revision_link.adjustment_factor is not None,
+        )
         for v in cap_versions
-        if v.revision_link is not None and v.revision_link.action_type in _CAPITAL_ACTIONS
+        if v.canonical_instrument_id in lineage_ids
+        and v.revision_link is not None
+        and v.revision_link.action_type in _CAPITAL_ACTIONS
     ]
     obs_out: list[TargetObservation] = []
 
     for issue_ts in sorted_decisions:
+        # Optional instrument lifecycle enforcement scoped strictly to target canonical ID
+        if cap_versions:
+            matching_vers = [
+                v
+                for v in cap_versions
+                if v.canonical_instrument_id == canonical_instrument_id
+                and v.is_visible_at(issue_ts)
+            ]
+            ver_to_check = matching_vers[0] if matching_vers else None
+            if ver_to_check is not None and ver_to_check.status != InstrumentStatus.ACTIVE:
+                msg = (
+                    f"Instrument '{canonical_instrument_id}' has non-ACTIVE status "
+                    f"{ver_to_check.status.value} at {issue_ts.isoformat()}."
+                )
+                if spec.missing_data_policy == MissingDataPolicy.FAIL_CLOSED:
+                    raise TargetMissingDataError(msg)
+                obs_out.append(
+                    TargetObservation(
+                        target_id=spec.target_id,
+                        version=spec.version,
+                        canonical_instrument_id=canonical_instrument_id,
+                        observation_timestamp_utc=issue_ts,
+                        issue_timestamp_utc=issue_ts,
+                        value=None,
+                        unit=spec.unit,
+                        status=TargetObservationStatus.LIFECYCLE_BLOCKED,
+                        reason=msg,
+                        provenance=_provenance_for_bars(()),
+                    )
+                )
+                continue
+
         # Locate latest causal anchor bar available at or before issue_ts
         anchor_idx: int | None = None
         for bi, b in enumerate(ordered_bars):
@@ -239,11 +300,14 @@ def build_target_series_from_bars(
         end_bar = win_bars[-1]
         win_prov = _provenance_for_bars(win_bars)
 
-        if start_bar.observation_timestamp_utc < issue_ts:
+        if start_bar.observation_timestamp_utc < issue_ts or (
+            start_bar.observation_timestamp_utc == issue_ts
+            and start_bar.available_at_utc > issue_ts
+        ):
             msg = (
                 f"execution_lag_bars={spec.execution_lag_bars} placed target_start_utc "
-                f"({start_bar.observation_timestamp_utc.isoformat()}) before issue_ts "
-                f"({issue_ts.isoformat()})."
+                f"({start_bar.observation_timestamp_utc.isoformat()}) before or before "
+                f"publication of issue_ts ({issue_ts.isoformat()})."
             )
             if spec.missing_data_policy == MissingDataPolicy.FAIL_CLOSED:
                 raise TargetCausalityError(msg)
@@ -285,16 +349,45 @@ def build_target_series_from_bars(
             )
             continue
 
-        # Calendar continuity check across horizon window (ONE_DAY)
-        if cal is not None and spec.sampling_interval == BarInterval.ONE_DAY:
-            gap_found = False
-            dates_w = [cal.local_date(b.observation_timestamp_utc) for b in win_bars]
-            for di in range(1, len(dates_w)):
-                if cal.next_trading_day(dates_w[di - 1]) != dates_w[di]:
-                    gap_found = True
-                    break
+        # Calendar & interval continuity check across full span [anchor_idx..end_idx]
+        span_bars = ordered_bars[anchor_idx : end_idx + 1]
+        if cal is not None:
+            dates_s = [cal.local_date(b.observation_timestamp_utc) for b in span_bars]
+            gap_found = any(not cal.is_trading_day(d) for d in dates_s)
+            if not gap_found:
+                if spec.sampling_interval == BarInterval.ONE_DAY:
+                    for di in range(1, len(dates_s)):
+                        if cal.next_trading_day(dates_s[di - 1]) != dates_s[di]:
+                            gap_found = True
+                            break
+                elif spec.sampling_interval in (BarInterval.ONE_WEEK, BarInterval.ONE_MONTH):
+                    min_d, max_d = (
+                        (4, 10) if spec.sampling_interval == BarInterval.ONE_WEEK else (24, 35)
+                    )
+                    for di in range(1, len(dates_s)):
+                        delta_d = (dates_s[di] - dates_s[di - 1]).days
+                        if delta_d < min_d or delta_d > max_d:
+                            gap_found = True
+                            break
+                else:
+                    step = _INTRADAY_DELTAS.get(spec.sampling_interval)
+                    if step is not None:
+                        for di in range(1, len(span_bars)):
+                            if dates_s[di] == dates_s[di - 1]:
+                                if (
+                                    span_bars[di].observation_timestamp_utc
+                                    - span_bars[di - 1].observation_timestamp_utc
+                                ) != step:
+                                    gap_found = True
+                                    break
+                            elif cal.next_trading_day(dates_s[di - 1]) != dates_s[di]:
+                                gap_found = True
+                                break
             if gap_found:
-                msg = f"Missing trading session inside target horizon at {issue_ts.isoformat()}."
+                msg = (
+                    "Missing trading session or non-trading bar in target window at "
+                    f"{issue_ts.isoformat()}."
+                )
                 if spec.missing_data_policy == MissingDataPolicy.FAIL_CLOSED:
                     raise TargetMissingDataError(msg)
                 obs_out.append(
@@ -313,18 +406,39 @@ def build_target_series_from_bars(
                 )
                 continue
 
-        # Check unadjusted horizon crossing capital action
-        if spec.price_basis == PriceSeriesBasis.UNADJUSTED_CLOSE and cap_action_times:
-            crossing = [
-                eff_at
-                for eff_at in cap_action_times
-                if start_bar.observation_timestamp_utc < eff_at <= end_bar.observation_timestamp_utc
-            ]
-            if crossing:
-                eff_at = crossing[0]
-                msg = f"Unadjusted horizon crosses capital action at {eff_at.isoformat()}."
+        # Check unadjusted horizon OR unverified adjusted capital action crossing window
+        if cap_action_records:
+            if spec.price_basis == PriceSeriesBasis.UNADJUSTED_CLOSE:
+                crossing = [
+                    eff_at
+                    for eff_at, _ in cap_action_records
+                    if start_bar.observation_timestamp_utc
+                    < eff_at
+                    <= end_bar.observation_timestamp_utc
+                ]
+                ca_msg = (
+                    f"Unadjusted horizon crosses capital action at {crossing[0].isoformat()}."
+                    if crossing
+                    else None
+                )
+            else:
+                unverified = [
+                    eff_at
+                    for eff_at, has_factor in cap_action_records
+                    if not has_factor
+                    and start_bar.observation_timestamp_utc
+                    < eff_at
+                    <= end_bar.observation_timestamp_utc
+                ]
+                ca_msg = (
+                    f"Adjusted horizon crosses capital action without adjustment_factor at "
+                    f"{unverified[0].isoformat()}."
+                    if unverified
+                    else None
+                )
+            if ca_msg is not None:
                 if spec.missing_data_policy == MissingDataPolicy.FAIL_CLOSED:
-                    raise TargetMissingDataError(msg)
+                    raise TargetMissingDataError(ca_msg)
                 obs_out.append(
                     TargetObservation(
                         target_id=spec.target_id,
@@ -335,7 +449,7 @@ def build_target_series_from_bars(
                         value=None,
                         unit=spec.unit,
                         status=TargetObservationStatus.CORPORATE_ACTION_UNVERIFIED,
-                        reason=msg,
+                        reason=ca_msg,
                         provenance=win_prov,
                     )
                 )
@@ -424,12 +538,21 @@ def build_target_series_from_repository(
     bars = repository.query_price_bars(flt)
     inst_vers: Sequence[HistoricalInstrumentVersion] = ()
     if instrument_version is None:
-        inst_vers = repository.query_instrument_versions(
+        direct_vers = repository.query_instrument_versions(
             HistoricalQueryFilter(
                 canonical_instrument_id=canonical_instrument_id,
                 limit=500,
             )
         )
+        if direct_vers and getattr(direct_vers[0], "underlying_id", None):
+            inst_vers = repository.query_instrument_versions(
+                HistoricalQueryFilter(
+                    underlying_id=direct_vers[0].underlying_id,
+                    limit=500,
+                )
+            )
+        else:
+            inst_vers = direct_vers
     return build_target_series_from_bars(
         bars,
         canonical_instrument_id=canonical_instrument_id,

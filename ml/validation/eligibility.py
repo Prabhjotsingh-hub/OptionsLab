@@ -94,6 +94,14 @@ def validate_and_filter_dataset(
             if fobs.provenance.is_synthetic_source:
                 detected_synth = True
 
+        origins_set.update(tgt.provenance.source_data_origins)
+        if tgt.provenance.is_synthetic_source:
+            detected_synth = True
+        if s.regime_result is not None:
+            origins_set.update(s.regime_result.provenance.source_data_origins)
+            if s.regime_result.provenance.is_synthetic_source:
+                detected_synth = True
+
         if s.sample_id in seen_ids or ts in seen_ts:
             dup_cnt += 1
             _exclude(

@@ -32,6 +32,7 @@ from ml.forecasting.exceptions import (
     ForecastValidationError,
 )
 from ml.forecasting.models import (
+    MAX_FORECAST_FEATURES,
     AlignedTrainingSample,
     FittedForecastArtifact,
     FittedForecastModelMetadata,
@@ -137,9 +138,11 @@ def _best_cart_split(
     if w_tot <= 0.0:
         return None
     s_tot = float(np.dot(w_sub, y_sub))
+    mean_sub = s_tot / w_tot
+    parent_var_energy = float(np.dot(w_sub, (y_sub - mean_sub) ** 2))
     parent_score = (s_tot * s_tot) / (w_tot + l2_reg)
 
-    best_gain = 1e-12
+    best_gain = 1e-12 * max(parent_score, parent_var_energy, 1e-18)
     best_feat = -1
     best_thresh = 0.0
     best_left: NDArray[np.int64] = np.empty(0, dtype=np.int64)
@@ -282,7 +285,9 @@ def _fit_single_cart_tree(
         val = _leaf_value(node_idx)
         imp = _node_impurity(node_idx)
 
-        can_split = depth < max_depth and n_cnt >= min_samples_split and imp > 1e-14
+        can_split = (
+            depth < max_depth and n_cnt >= min_samples_split and imp > 1e-14 * max(val * val, 1e-18)
+        )
         split_res = None
         if can_split:
             cand_feats = (
@@ -396,17 +401,20 @@ def _fit_bagged_or_extra_ensemble(
     trees: list[DecisionTreeRecord] = []
     imp_acc = np.zeros(d, dtype=np.float64)
 
+    w_uniform = np.ones_like(w_clean)
     for _ in range(n_estimators):
         if extra_random_splits and subsample_ratio >= 0.999:
             boot_idx = active_idx
+            tree_weights = w_clean
         else:
             boot_idx = rng.choice(active_idx, size=n_draw, replace=True, p=prob_draws).astype(
                 np.int64
             )
+            tree_weights = w_uniform
         tree = _fit_single_cart_tree(
             x_mat,
             y_vec,
-            w_clean,
+            tree_weights,
             boot_idx,
             max_depth=max_depth,
             min_samples_split=min_samples_split,
@@ -478,8 +486,15 @@ def _fit_gbdt_ensemble(
             and float(np.sum(weights[:pure_tr_end] > 0.0)) >= 10.0
             and float(np.sum(weights[cand_val_start:] > 0.0)) >= 4.0
         ):
-            tr_end = pure_tr_end
-            val_start = cand_val_start
+            y_sub_tr = y_vec[:pure_tr_end]
+            w_sub_tr = weights[:pure_tr_end]
+            pos_cls_ok = not is_classifier or (
+                np.any((y_sub_tr == 1.0) & (w_sub_tr > 0.0))
+                and np.any((y_sub_tr == 0.0) & (w_sub_tr > 0.0))
+            )
+            if pos_cls_ok:
+                tr_end = pure_tr_end
+                val_start = cand_val_start
 
     x_tr = x_mat[:tr_end]
     y_tr = y_vec[:tr_end]
@@ -570,6 +585,9 @@ def _fit_gbdt_ensemble(
         trees = trees[:best_count]
         early_stopped = True
 
+    imp_acc = np.zeros(d, dtype=np.float64)
+    for t in trees:
+        imp_acc += np.asarray(t.feature_importances_raw, dtype=np.float64)
     imp_tot = float(np.sum(imp_acc))
     norm_imp = (imp_acc / imp_tot) if imp_tot > 0.0 else imp_acc
     imp_map = {feature_ids[j]: float(norm_imp[j]) for j in range(d)}
@@ -651,6 +669,7 @@ def fit_tree_ensemble(
                 feature_ids=config.feature_ids,
                 training_start_utc=t_start,
                 training_end_utc=t_cut,
+                max_features=MAX_FORECAST_FEATURES,
             )
             z_mat = apply_preprocessing(x_mat, pre_art)
         except RegimeCausalityError as exc:
@@ -1003,7 +1022,7 @@ def predict_tree_ensemble_series(
     artifact: FittedForecastArtifact,
     feature_vectors: Sequence[FeatureVector],
     *,
-    regime_results: Sequence[RegimeInferenceResult] | None = None,
+    regime_results: Sequence[RegimeInferenceResult | None] | None = None,
     enforce_causal_training_boundary: bool = True,
 ) -> ForecastSeries:
     """Execute deterministic causal tree ensemble inference over ordered FeatureVectors."""

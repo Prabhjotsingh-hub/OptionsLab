@@ -53,7 +53,7 @@ def _validate_finite_scalar(value: float, feature_name: str) -> float:
 def calculate_log_returns_array(prices: NDArray[np.float64]) -> NDArray[np.float64]:
     """Compute exact 1-period causal log returns ln(P_t / P_{t-1}) with overflow checks."""
     clean = validate_positive_float64_array(prices, "prices", min_length=2)
-    with np.errstate(all="raise"):
+    with np.errstate(divide="raise", over="raise", invalid="raise", under="ignore"):
         try:
             log_p = np.log(clean)
             out = log_p[1:] - log_p[:-1]
@@ -69,7 +69,7 @@ def calculate_log_returns_array(prices: NDArray[np.float64]) -> NDArray[np.float
 def calculate_one_period_simple_return(prices: NDArray[np.float64]) -> float:
     """Compute causal 1-period simple return P_t / P_{t-1} - 1."""
     clean = validate_positive_float64_array(prices, "prices", min_length=2)
-    with np.errstate(all="raise"):
+    with np.errstate(divide="raise", over="raise", invalid="raise", under="ignore"):
         try:
             ret = float(clean[-1] / clean[-2] - 1.0)
         except FloatingPointError as exc:
@@ -80,7 +80,7 @@ def calculate_one_period_simple_return(prices: NDArray[np.float64]) -> float:
 def calculate_one_period_log_return(prices: NDArray[np.float64]) -> float:
     """Compute causal 1-period log return ln(P_t / P_{t-1})."""
     clean = validate_positive_float64_array(prices, "prices", min_length=2)
-    with np.errstate(all="raise"):
+    with np.errstate(divide="raise", over="raise", invalid="raise", under="ignore"):
         try:
             ret = float(math.log(float(clean[-1])) - math.log(float(clean[-2])))
         except (FloatingPointError, ValueError, OverflowError) as exc:
@@ -95,7 +95,7 @@ def calculate_lagged_log_return(prices: NDArray[np.float64], *, lag: int = 1) ->
     clean = validate_positive_float64_array(prices, "prices", min_length=lag + 2)
     idx_curr = clean.size - 1 - lag
     idx_prev = idx_curr - 1
-    with np.errstate(all="raise"):
+    with np.errstate(divide="raise", over="raise", invalid="raise", under="ignore"):
         try:
             ret = float(math.log(float(clean[idx_curr])) - math.log(float(clean[idx_prev])))
         except (FloatingPointError, ValueError, OverflowError) as exc:
@@ -108,7 +108,7 @@ def calculate_cumulative_simple_return(prices: NDArray[np.float64], *, window: i
     if window < 1:
         raise FeatureCalculationError("window must be >= 1.")
     clean = validate_positive_float64_array(prices, "prices", min_length=window + 1)
-    with np.errstate(all="raise"):
+    with np.errstate(divide="raise", over="raise", invalid="raise", under="ignore"):
         try:
             ret = float(clean[-1] / clean[-1 - window] - 1.0)
         except FloatingPointError as exc:
@@ -121,7 +121,7 @@ def calculate_cumulative_log_return(prices: NDArray[np.float64], *, window: int)
     if window < 1:
         raise FeatureCalculationError("window must be >= 1.")
     clean = validate_positive_float64_array(prices, "prices", min_length=window + 1)
-    with np.errstate(all="raise"):
+    with np.errstate(divide="raise", over="raise", invalid="raise", under="ignore"):
         try:
             ret = float(math.log(float(clean[-1])) - math.log(float(clean[-1 - window])))
         except (FloatingPointError, ValueError, OverflowError) as exc:

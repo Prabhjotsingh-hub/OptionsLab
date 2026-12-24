@@ -246,6 +246,20 @@ def _run_hmm_em_single_seed(
             break
         prev_ll = ll
 
+    # Re-evaluate final log-likelihood and occupancy on the returned M-step parameters
+    final_log_b = compute_gaussian_log_pdf_matrix(z_mat, means, covs)
+    try:
+        ll, final_gamma, _, _ = _baum_welch_training_e_step(
+            final_log_b, _safe_log_probs(pi0), _safe_log_probs(trans)
+        )
+    except RegimeFitError:
+        return None
+    if not math.isfinite(ll):
+        return None
+    nk = np.sum(final_gamma, axis=0)
+    if np.any(nk < min_occ_count):
+        return None
+
     return (converged, n_iter, ll, pi0, trans, means, covs, nk)
 
 
@@ -519,13 +533,16 @@ def infer_hmm_step(
         if obs.observation_timestamp_utc is not None:
             obs_list.append(obs.observation_timestamp_utc)
         if obs.status != FeatureObservationStatus.VALID or obs.value is None:
-            abstain_status = (
-                RegimeInferenceStatus.ABSTAINED_WARMUP
-                if obs.status == FeatureObservationStatus.WARMUP_INCOMPLETE
-                else RegimeInferenceStatus.ABSTAINED_MISSING_DATA
-            )
-            abstain_reason = f"HMM abstained because feature '{fid}' has status {obs.status.value}."
-            break
+            if abstain_status is None:
+                abstain_status = (
+                    RegimeInferenceStatus.ABSTAINED_WARMUP
+                    if obs.status == FeatureObservationStatus.WARMUP_INCOMPLETE
+                    else RegimeInferenceStatus.ABSTAINED_MISSING_DATA
+                )
+                abstain_reason = (
+                    f"HMM abstained because feature '{fid}' has status {obs.status.value}."
+                )
+            continue
         row.append(obs.value)
 
     prov = RegimeProvenance(
@@ -642,11 +659,18 @@ def infer_hmm_series(
 
     if burn_in_vectors:
         first_eval_ts = feature_vectors[0].prediction_timestamp_utc
+        prev_b_ts: datetime | None = None
         for b_vec in burn_in_vectors:
             if b_vec.prediction_timestamp_utc >= first_eval_ts:
                 raise RegimeCausalityError(
                     "burn_in_vectors must strictly precede evaluation feature_vectors."
                 )
+            if prev_b_ts is not None and b_vec.prediction_timestamp_utc <= prev_b_ts:
+                raise RegimeCausalityError(
+                    "burn_in_vectors must be ordered by strictly increasing "
+                    "prediction_timestamp_utc."
+                )
+            prev_b_ts = b_vec.prediction_timestamp_utc
             _, state = infer_hmm_step(
                 artifact,
                 b_vec,
@@ -658,8 +682,14 @@ def infer_hmm_series(
     results: list[RegimeInferenceResult] = []
     transitions: list[RegimeTransitionEvent] = []
     last_valid: RegimeInferenceResult | None = None
+    prev_eval_ts: datetime | None = None
 
     for vec in feature_vectors:
+        if prev_eval_ts is not None and vec.prediction_timestamp_utc <= prev_eval_ts:
+            raise RegimeCausalityError(
+                "feature_vectors must be ordered by strictly increasing prediction_timestamp_utc."
+            )
+        prev_eval_ts = vec.prediction_timestamp_utc
         prev_dwell = state.dwell_bars
         res, state = infer_hmm_step(
             artifact,

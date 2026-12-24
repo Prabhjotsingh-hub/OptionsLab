@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 
 from backtesting.validation.enums import FoldPartitionRole, SelectionTieBreakPolicy, WalkForwardMode
+from backtesting.validation.exceptions import FoldConstructionError
 from backtesting.validation.folds import generate_walk_forward_folds
 from backtesting.validation.models import (
     EmbargoConfig,
@@ -210,7 +211,10 @@ def select_hyperparameters_within_training_fold(
         holdout_start_utc=train_cutoff_utc + timedelta(seconds=1),
         max_folds=4,
     )
-    inner_sched = generate_walk_forward_folds(observations=obs_list, config=inner_cfg)
+    try:
+        inner_sched = generate_walk_forward_folds(observations=obs_list, config=inner_cfg)
+    except FoldConstructionError as exc:
+        return _deferred(f"Inner chronological split failed cleanly: {exc}")
     if not inner_sched.folds:
         return _deferred("Inner chronological split generated zero valid validation folds.")
 
@@ -254,7 +258,7 @@ def select_hyperparameters_within_training_fold(
         str,
         tuple[
             Sequence[AlignedTrainingSample],
-            Sequence[RegimeInferenceResult] | None,
+            Sequence[RegimeInferenceResult | None] | None,
             Sequence[FeatureVector],
         ],
     ] = {}
@@ -269,7 +273,7 @@ def select_hyperparameters_within_training_fold(
                 valid_tr.append(samp)
         tr_s = valid_tr
         val_s = [sample_by_id[x] for x in vf.validation_sample_ids]
-        if len(tr_s) < max(4, min(min_inner_train_samples, len(tr_s) + 1)):
+        if len(tr_s) < max(4, min_inner_train_samples):
             continue
         if len(tr_s) < 4 or not val_s:
             continue
@@ -284,7 +288,7 @@ def select_hyperparameters_within_training_fold(
             for x in train_samples
             if last_t < x.feature_vector.prediction_timestamp_utc < first_v
         ]
-        val_regs: Sequence[RegimeInferenceResult] | None = None
+        val_regs: Sequence[RegimeInferenceResult | None] | None = None
         if uses_reg:
             if (
                 in_fold_hmm_config is not None
@@ -297,7 +301,7 @@ def select_hyperparameters_within_training_fold(
                     feature_ids=regime_feature_ids,
                     config=in_fold_hmm_config,
                     training_start_utc=tr_fvs[0].prediction_timestamp_utc,
-                    training_end_utc=vf.boundary.train_end_utc,
+                    training_end_utc=last_t,
                 )
                 tr_reg_s = infer_hmm_series(hmm_art, tr_fvs, enforce_causal_training_boundary=False)
                 val_reg_s = infer_hmm_series(
@@ -312,7 +316,11 @@ def select_hyperparameters_within_training_fold(
                 ]
                 val_regs = val_reg_s.results
             else:
-                val_regs = [x.regime_result for x in val_s if x.regime_result is not None] or None
+                val_regs = (
+                    [x.regime_result for x in val_s]
+                    if any(x.regime_result is not None for x in val_s)
+                    else None
+                )
         usable_val_folds.append(vf)
         fold_reg_cache[vf.boundary.fold_id] = (tr_s, val_regs, burn_fvs)
 
@@ -339,10 +347,17 @@ def select_hyperparameters_within_training_fold(
             if effective_min < cfg_k.min_training_samples
             else cfg_k
         )
+        fit_cutoff_ts = max(
+            (
+                s.target_observation.label_available_at_utc
+                or s.feature_vector.prediction_timestamp_utc
+            )
+            for s in tr_s
+        )
         art = fit_forecast_model(
             tr_s,
             config=fit_cfg,
-            training_cutoff_utc=pf.boundary.train_end_utc,
+            training_cutoff_utc=fit_cutoff_ts,
         )
         ser = predict_forecast_series(
             art,
@@ -395,7 +410,7 @@ def select_hyperparameters_within_training_fold(
         tuning_deferred=False,
         selected_candidate_id=history.winning_candidate_id,
         selected_config=chosen_raw,
-        inner_fold_count=len(inner_val_folds),
+        inner_fold_count=len(usable_val_folds),
         trials=summaries,
         selection_sha256=history.selection_sha256,
     )

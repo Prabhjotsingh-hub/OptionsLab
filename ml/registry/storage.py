@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import os
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
@@ -99,6 +99,18 @@ def compute_training_run_checksum(run_dict: dict[str, Any]) -> str:
     return compute_registry_sha256(payload)
 
 
+def _manifest_kind_str(manifest: object) -> str:
+    kind = (
+        manifest.get("artifact_kind")
+        if isinstance(manifest, Mapping)
+        else getattr(manifest, "artifact_kind", "")
+    )
+    if kind is None:
+        return ""
+    val = getattr(kind, "value", None)
+    return str(val if val is not None else kind)
+
+
 def compute_version_immutable_core_checksum(version_dict: dict[str, Any]) -> str:
     """Compute canonical SHA-256 over permanently frozen training/artifact/identity core."""
     core_keys = (
@@ -122,10 +134,29 @@ def compute_version_immutable_core_checksum(version_dict: dict[str, Any]) -> str
         "code_commit_sha",
         "environment",
         "primary_artifact_id",
+        "regime_model_artifact_id",
+        "calibration_artifact_id",
+        "uncertainty_method",
+        "interval_artifact_id",
         "parent_version_id",
         "reproducibility",
     )
-    return compute_registry_sha256({k: version_dict.get(k) for k in core_keys})
+    core_payload = {k: version_dict.get(k) for k in core_keys}
+    manifests = version_dict.get("artifact_manifests") or ()
+    core_payload["non_validation_manifest_digests"] = sorted(
+        (
+            str(m.get("artifact_id") if isinstance(m, Mapping) else getattr(m, "artifact_id", "")),
+            _manifest_kind_str(m),
+            str(
+                m.get("content_sha256")
+                if isinstance(m, Mapping)
+                else getattr(m, "content_sha256", "")
+            ),
+        )
+        for m in manifests
+        if _manifest_kind_str(m) != "VALIDATION_REPORT"
+    )
+    return compute_registry_sha256(core_payload)
 
 
 def compute_version_full_checksum(version_dict: dict[str, Any]) -> str:
@@ -386,10 +417,15 @@ class LocalFileRegistryStorage:
     def save_lineage_edges(self, model_id: str, edges: Sequence[LineageEdge]) -> None:
         mid = validate_registry_identifier(model_id, "model_id")
         target = self._safe_child("lineage", f"{mid}.json")
+        edge_dicts = [e.model_dump(mode="json") for e in sorted(edges, key=lambda x: x.edge_id)]
+        chk = compute_registry_sha256(
+            {"schema_version": REGISTRY_SCHEMA_VERSION, "model_id": mid, "edges": edge_dicts}
+        )
         payload = {
             "schema_version": REGISTRY_SCHEMA_VERSION,
             "model_id": mid,
-            "edges": [e.model_dump(mode="json") for e in sorted(edges, key=lambda x: x.edge_id)],
+            "edges": edge_dicts,
+            "lineage_checksum_sha256": chk,
         }
         raw = canonical_registry_json_dumps(payload).encode("utf-8")
         self._atomic_write_bytes(target, raw, overwrite=True)
@@ -403,10 +439,22 @@ class LocalFileRegistryStorage:
         raw_edges = loaded.get("edges")
         if not isinstance(raw_edges, list):
             raise MLRegistryIntegrityError(f"Lineage edges payload invalid for '{mid}'.")
+        stored_chk = loaded.get("lineage_checksum_sha256")
+        if not isinstance(stored_chk, str):
+            raise MLRegistryIntegrityError(f"Missing lineage_checksum_sha256 for '{mid}'.")
         try:
-            return tuple(LineageEdge.model_validate(item) for item in raw_edges)
+            parsed_edges = tuple(LineageEdge.model_validate(item) for item in raw_edges)
         except ValidationError as exc:
             raise MLRegistryIntegrityError(f"Corrupt lineage edge in '{mid}': {exc}") from exc
+        canon_edges = [
+            e.model_dump(mode="json") for e in sorted(parsed_edges, key=lambda x: x.edge_id)
+        ]
+        expected_chk = compute_registry_sha256(
+            {"schema_version": REGISTRY_SCHEMA_VERSION, "model_id": mid, "edges": canon_edges}
+        )
+        if stored_chk != expected_chk:
+            raise MLRegistryIntegrityError(f"Lineage graph SHA-256 mismatch for '{mid}'.")
+        return parsed_edges
 
     def write_artifact_bytes(self, storage_key: str, data: bytes) -> None:
         key = validate_registry_identifier(storage_key, "storage_key")

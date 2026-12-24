@@ -8,6 +8,7 @@ from datetime import datetime
 
 import numpy as np
 
+from ml.calibration.enums import CalibrationAvailabilityStatus
 from ml.calibration.metrics import (
     compute_classification_calibration_metrics,
     evaluate_uncertainty_intervals,
@@ -79,20 +80,10 @@ def evaluate_data_quality_batch(
                 except Exception:
                     _inc(MonitoringDataQualityIssue.MISSING_FEATURE)
                     f_ok = False
-                    break
-                if fobs.status != FeatureObservationStatus.VALID or fobs.value is None:
-                    _inc(MonitoringDataQualityIssue.INVALID_FEATURE)
-                    f_ok = False
-                    break
-                if not math.isfinite(float(fobs.value)):
-                    _inc(MonitoringDataQualityIssue.NON_FINITE_VALUE)
-                    f_ok = False
-                    break
-                if fobs.available_at_utc is None or fobs.observation_timestamp_utc is None:
-                    _inc(MonitoringDataQualityIssue.MISSING_TIMESTAMP)
-                    f_ok = False
-                    break
-                if fobs.available_at_utc > fv.prediction_timestamp_utc:
+                    continue
+                if fobs.available_at_utc is not None and (
+                    fobs.available_at_utc > fv.prediction_timestamp_utc
+                ):
                     _inc(MonitoringDataQualityIssue.UNEXPECTED_FEATURE_AVAILABILITY)
                     if strict_causality:
                         raise MLMonitoringCausalityError(
@@ -100,7 +91,18 @@ def evaluate_data_quality_batch(
                             "available_at_utc exceeds prediction_timestamp_utc."
                         )
                     f_ok = False
-                    break
+                    continue
+                if not f_ok:
+                    continue
+                if fobs.status != FeatureObservationStatus.VALID or fobs.value is None:
+                    _inc(MonitoringDataQualityIssue.INVALID_FEATURE)
+                    f_ok = False
+                elif not math.isfinite(float(fobs.value)):
+                    _inc(MonitoringDataQualityIssue.NON_FINITE_VALUE)
+                    f_ok = False
+                elif fobs.available_at_utc is None or fobs.observation_timestamp_utc is None:
+                    _inc(MonitoringDataQualityIssue.MISSING_TIMESTAMP)
+                    f_ok = False
             if f_ok:
                 valid_feats += 1
 
@@ -119,7 +121,6 @@ def evaluate_data_quality_batch(
                 _inc(MonitoringDataQualityIssue.MISSING_TIMESTAMP)
             elif tgt.label_available_at_utc > evaluation_as_of_utc:
                 _inc(MonitoringDataQualityIssue.TARGET_AVAILABILITY_DELAY)
-                _inc(MonitoringDataQualityIssue.PREMATURE_LABEL_EVALUATION)
             elif tgt.status != TargetObservationStatus.VALID or tgt.value is None:
                 _inc(MonitoringDataQualityIssue.INVALID_PREDICTION_RECORD)
             elif not math.isfinite(float(tgt.value)):
@@ -129,6 +130,11 @@ def evaluate_data_quality_batch(
 
     tot = len(observations)
     bad_ratio = (float(tot - min(valid_feats, valid_preds)) / float(tot)) if tot > 0 else 1.0
+    non_delay_issues = {
+        k: v
+        for k, v in counts.items()
+        if k != MonitoringDataQualityIssue.TARGET_AVAILABILITY_DELAY.value and v > 0
+    }
     sev = MonitoringAlertSeverity.NORMAL
     if (
         counts.get(MonitoringDataQualityIssue.UNEXPECTED_FEATURE_AVAILABILITY.value, 0) > 0
@@ -136,7 +142,7 @@ def evaluate_data_quality_batch(
         or bad_ratio >= 0.25
     ):
         sev = MonitoringAlertSeverity.CRITICAL
-    elif counts or bad_ratio >= 0.05:
+    elif non_delay_issues or bad_ratio >= 0.05:
         sev = MonitoringAlertSeverity.WARNING
 
     return DataQualityReport(
@@ -172,8 +178,12 @@ def _extract_labeled_pairs(
     regimes: list[RegimeInferenceResult | None] = []
     horizons: list[int] = []
     premature_cnt = 0
+    seen_ids: set[str] = set()
 
     for obs in observations:
+        if obs.observation_id in seen_ids:
+            continue
+        seen_ids.add(obs.observation_id)
         tgt = obs.target_observation
         if tgt is None:
             continue
@@ -371,17 +381,9 @@ def evaluate_calibration_monitoring(
         )
 
     cmet = compute_classification_calibration_metrics(cal_probs, ys, n_bins=thresholds.n_bins)
-    non_empty_gaps = [
-        b.abs_calibration_gap for b in cmet.reliability_bins if b.abs_calibration_gap is not None
-    ]
-    mean_gap = float(np.mean(non_empty_gaps)) if non_empty_gaps else None
     gap_delta = (
-        (mean_gap - performance_baseline.ece)
-        if (
-            mean_gap is not None
-            and performance_baseline is not None
-            and performance_baseline.ece is not None
-        )
+        (cmet.expected_calibration_error - performance_baseline.ece)
+        if (performance_baseline is not None and performance_baseline.ece is not None)
         else None
     )
 
@@ -424,7 +426,11 @@ def evaluate_uncertainty_monitoring(
         observations, evaluation_as_of_utc=evaluation_as_of_utc
     )
     total_labeled = len(tgts)
-    valid_idxs = [i for i, iv in enumerate(ivs_opt) if iv is not None]
+    valid_idxs = [
+        i
+        for i, iv in enumerate(ivs_opt)
+        if iv is not None and iv.status == CalibrationAvailabilityStatus.AVAILABLE
+    ]
     unavail_rate = (
         float(total_labeled - len(valid_idxs)) / float(total_labeled) if total_labeled > 0 else None
     )

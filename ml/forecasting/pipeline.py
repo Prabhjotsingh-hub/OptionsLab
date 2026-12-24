@@ -132,7 +132,7 @@ def predict_forecast_series(
     artifact: FittedForecastArtifact,
     feature_vectors: Sequence[FeatureVector],
     *,
-    regime_results: Sequence[RegimeInferenceResult] | None = None,
+    regime_results: Sequence[RegimeInferenceResult | None] | None = None,
     ewma_burn_in_vectors: Sequence[FeatureVector] = (),
     enforce_causal_training_boundary: bool = True,
 ) -> ForecastSeries:
@@ -336,7 +336,7 @@ def run_purged_walk_forward_forecast_comparison(
 
         # Fit causal HMM regimes when explicitly configured or needed for regime conditioning
         fold_train_samples = train_samples
-        fold_test_regs: Sequence[RegimeInferenceResult] | None = None
+        fold_test_regs: Sequence[RegimeInferenceResult | None] | None = None
         if in_fold_hmm_config is not None:
             last_train_ts = train_fvs[-1].prediction_timestamp_utc
             first_test_ts = test_fvs[0].prediction_timestamp_utc
@@ -350,7 +350,7 @@ def run_purged_walk_forward_forecast_comparison(
                 feature_ids=regime_feature_ids,
                 config=in_fold_hmm_config,
                 training_start_utc=train_fvs[0].prediction_timestamp_utc,
-                training_end_utc=cutoff_ts,
+                training_end_utc=last_train_ts,
             )
             tr_reg_ser = infer_hmm_series(
                 hmm_art, train_fvs, enforce_causal_training_boundary=False
@@ -368,11 +368,14 @@ def run_purged_walk_forward_forecast_comparison(
             fold_test_regs = te_reg_ser.results
             pooled_regimes.extend(te_reg_ser.results)
         elif uses_regime_cond or any(s.regime_result is not None for s in test_samples):
-            fold_test_regs = [
-                s.regime_result for s in test_samples if s.regime_result is not None
-            ] or None
-            if fold_test_regs is not None:
-                pooled_regimes.extend(fold_test_regs)
+            fold_test_regs = [s.regime_result for s in test_samples]
+            eval_test_regs_init = (
+                [r for r in fold_test_regs if r is not None]
+                if all(r is not None for r in fold_test_regs)
+                else None
+            )
+            if eval_test_regs_init is not None:
+                pooled_regimes.extend(eval_test_regs_init)
 
         # Fit & score all models independently in this fold
         fold_series_by_id: dict[str, ForecastSeries] = {}
@@ -391,7 +394,14 @@ def run_purged_walk_forward_forecast_comparison(
                 if cfg.regime_conditioning_mode != RegimeConditioningMode.NONE
                 else train_samples
             )
-            art = fit_forecast_model(tr_in, config=cfg, training_cutoff_utc=cutoff_ts)
+            fit_cutoff_ts = max(
+                (
+                    s.target_observation.label_available_at_utc
+                    or s.feature_vector.prediction_timestamp_utc
+                )
+                for s in tr_in
+            )
+            art = fit_forecast_model(tr_in, config=cfg, training_cutoff_utc=fit_cutoff_ts)
             ser = predict_forecast_series(
                 art,
                 test_fvs,
@@ -408,6 +418,11 @@ def run_purged_walk_forward_forecast_comparison(
             pooled_outputs[cfg.model_id].extend(ser.outputs)
 
         bench_ser = fold_series_by_id[benchmark_model_id]
+        eval_test_regs: Sequence[RegimeInferenceResult] | None = (
+            [r for r in fold_test_regs if r is not None]
+            if fold_test_regs is not None and all(r is not None for r in fold_test_regs)
+            else None
+        )
         for cfg in model_configs:
             m_ser = fold_series_by_id[cfg.model_id]
             tr_mean = fold_artifacts[cfg.model_id].metadata.training_diagnostics.get(
@@ -418,7 +433,7 @@ def run_purged_walk_forward_forecast_comparison(
                 test_tgts,
                 benchmark_outputs=bench_ser.outputs if cfg.model_id != benchmark_model_id else None,
                 train_target_mean=tr_mean,
-                regime_results=fold_test_regs,
+                regime_results=eval_test_regs,
             )
             fold_evals[cfg.model_id].append(
                 FoldForecastEvaluation(
@@ -456,7 +471,11 @@ def run_purged_walk_forward_forecast_comparison(
             pooled_targets,
             benchmark_outputs=bench_pooled if mid != benchmark_model_id else None,
             train_target_mean=overall_tr_mean,
-            regime_results=pooled_regimes or None,
+            regime_results=(
+                pooled_regimes
+                if (pooled_regimes and len(pooled_regimes) == len(pooled_targets))
+                else None
+            ),
         )
         pooled_metrics[mid] = ms
         pooled_r2_rel[mid] = ms.oos_r2_vs_benchmark

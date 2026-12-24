@@ -20,7 +20,7 @@ Five architectural invariants govern all Phase 11 components:
    - Live inference MUST enforce explicit staleness, session-state, and data-availability ceilings against wall-clock UTC time.
 3. **Explicit Numerical Precision Boundary (`Decimal` vs. `float64`):**
    - Domain contracts, forecast timestamps, strike/spot references, portfolio notional weights, fee-adjusted target labels at accounting boundaries, and persisted prediction artifacts cross the `ml/` <-> `backtesting/` boundary as Pydantic v2 models using `Decimal` and UTC `datetime`.
-   - Internal matrix algebra (covariance, SVD, ridge/logistic optimization, GBDT scoring, forward HMM filtering) inside `ml/models/`, `ml/regimes/`, `ml/training/`, and `ml/inference/` uses IEEE-754 `float64` strictly encapsulated behind boundary adapters with explicit finiteness (`isfinite`), bounds, and NaN/Inf rejection checks before converting outputs back to bounded `Decimal` payloads.
+   - Internal matrix algebra (covariance, SVD, ridge/logistic optimization, GBDT scoring, forward HMM filtering) inside `ml/regimes/`, `ml/forecasting/`, `ml/calibration/`, and `ml/validation/` uses IEEE-754 `float64` strictly encapsulated behind boundary adapters with explicit finiteness (`isfinite`), bounds, and NaN/Inf rejection checks before converting outputs back to bounded `Decimal` payloads.
 4. **Baseline-First Scientific Discipline:**
    - Complex learners (gradient-boosted trees, regularized ensembles, or neural architectures) are prohibited from promotion unless they beat interpretable domain baselines (EWMA variance, naive persistence, zero-drift martingale, Ridge/Logistic regression, rule-based regime classifier) out-of-sample across purged walk-forward folds with statistically significant Deflated Sharpe / loss differentials.
 5. **Fail-Closed Runtime Operation:**
@@ -37,36 +37,35 @@ OptionsLab/
 ├── core/                  # UNTOUCHED: Pure-Decimal pricing, Greeks, volatility, portfolio risk
 ├── market_data/           # UNTOUCHED (consumers only): Historical store, Bhavcopy parser, live adapters
 ├── backtesting/           # UNTOUCHED: CausalDataView, execution, 4-ledger accounting, validation, VaR/ES
-├── config/                # Future Stage 11.2+: Optional MlSettings sub-config in AppSettings
-└── ml/                    # NEW TOP-LEVEL PACKAGE (Isolated optional dependencies)
-    ├── __init__.py
-    ├── contracts/         # Frozen Pydantic v2 models, enums, exceptions, Decimal/float64 boundary schemas
-    ├── targets/           # Causal label builders (t_obs, t_issue, t_target_start, t_target_end, t_label_avail)
-    ├── features/          # Point-in-time causal feature builders consuming CausalDataView + core.volatility
-    ├── regimes/           # Rule-based baseline, GMM, strictly causal filtered HMM, regime diagnostics
-    ├── forecasting/       # Phase 11.4-11.5 baselines, trees, KRR, selection, importance & comparison
+├── config/                # Read-only configuration helpers (core behavior unchanged)
+└── ml/                    # NEW TOP-LEVEL PACKAGE (Isolated optional [ml] dependency: numpy >= 1.26.0)
+    ├── __init__.py        # Explicit public Phase 11.2–11.8 re-exports
+    ├── features/          # Phase 11.2 causal feature contracts, calculators & pipeline (CausalDataView)
+    ├── regimes/           # Phase 11.3 rule hysteresis, regularized GMM, causal forward-filtered HMM
+    ├── targets/           # Phase 11.4 causal label builders (t_obs, t_issue, t_target_start, t_target_end, t_label_avail)
+    ├── forecasting/       # Phase 11.4–11.5 baselines, trees, KRR, selection, importance & comparison
     ├── calibration/       # Phase 11.6 probability calibration, prediction intervals, coverage & disagreement
-    ├── models/            # Baseline & regularized learners (Martingale, EWMA, Ridge/Logistic, GBDT wrappers)
-    ├── training/          # In-fold preprocessor fitting (scalers, winsorizers, calibrators) & training orchestration
-    ├── validation/        # Adapter bridging ml/ experiments to backtesting.validation & backtesting.risk_validation
-    ├── registry/          # Artifact hashing, lineage metadata, schema versioning, promotion state machine
-    └── inference/         # Fail-closed batch & live inference engine, staleness/OOD gates, abstention policy
+    ├── validation/        # Phase 11.7 unified walk-forward orchestrator, HAC DM/HLN, BY FDR, robustness & JSON reports
+    ├── registry/          # Phase 11.8 atomic JSON registry, SHA-256 manifests, lineage DAG, reproducibility & governance
+    └── monitoring/        # Phase 11.8 offline batch drift (PSI), data quality, label-gated perf/cal/unc & alerts
 ```
+
+*(Note: Early Phase 11.1 placeholders such as `ml/contracts/`, `ml/models/`, `ml/training/`, and `ml/inference/` were consolidated during Phases 11.2–11.8 into the eight concrete subpackages listed above; live inference orchestration remains intentionally deferred.)*
 
 ### Module Dependency DAG (Acyclic Enforcement)
 
 ```text
 backtesting.events (CausalDataView) ──┐
-market_data.historical ───────────────┼──► ml/features & ml/targets ──► ml/training & ml/regimes
-core.volatility & core.models ────────┘              │                         │
+market_data.historical ───────────────┼──► ml/features & ml/targets ──► ml/regimes & ml/forecasting
+core (validators/enums/exceptions) ───┘              │                         │
                                                      ▼                         ▼
-backtesting.validation & risk_validation ◄─── ml/validation ◄────────── ml/models
+backtesting.validation & risk_validation ◄─── ml/validation ◄────────── ml/calibration
                                                      │
                                                      ▼
-                                               ml/registry ──► ml/inference ──► (Consumer: app / strategy research)
+                                               ml/registry ◄──► ml/monitoring
 ```
 
-No arrow points back into `core/`, `market_data/`, or `backtesting/`.
+No arrow points back into `core/`, `market_data/`, `backtesting/`, `config/`, or `app/`.
 
 ---
 
@@ -100,10 +99,10 @@ To eliminate train-serve skew, both offline research and live inference invoke t
 | Boundary / Layer | Numeric Type | Rounding / Validation Policy | Purpose |
 | :--- | :--- | :--- | :--- |
 | `core/`, `backtesting/` inputs/outputs | `Decimal` | Context-isolated `ROUND_HALF_EVEN` / exact accounting precision | Financial prices, strikes, IVs, portfolio PnL, VaR/ES labels |
-| `ml/contracts/` schemas | `Decimal` (money/rates/timestamps) & bounded `float` or `Decimal` metrics | Finite-only check (`allow_nan=False`), explicit timezone-aware UTC `datetime` | Reproducible persistence, API validation, serialization |
+| `ml/features/`, `ml/targets/` interfaces | `Decimal` (money/rates/timestamps) & bounded `float` or `Decimal` metrics | Finite-only check (`allow_nan=False`), explicit timezone-aware UTC `datetime` | Reproducible persistence, API validation, serialization |
 | `ml/features/` intermediate computation | `Decimal` for exact returns/ratios & `core.volatility`; `float64` inside array assembly | Log-domain guards (`price > 0`, variance floor $\epsilon = 10^{-16}$), zero silent coercion | Exact compatibility with `core.volatility` and numerical linear algebra |
-| `ml/models/`, `ml/regimes/` compute kernels | `numpy.float64` | Strictly finite checks (`np.all(np.isfinite(...))`); deterministic seeded PRNG (`Generator(PCG64(seed))`) | Optimization stability, covariance decompositions, HMM forward pass |
-| `ml/inference/` emitted predictions | `Decimal` (for price/vol/VaR/prob outputs) + provenance strings | Quantized only for display; raw full-precision persisted in JSONL/artifact receipt | Deterministic replay & downstream risk consumption |
+| `ml/forecasting/`, `ml/regimes/` compute kernels | `numpy.float64` | Strictly finite checks (`np.all(np.isfinite(...))`); deterministic seeded PRNG (`Generator(PCG64(seed))`) | Optimization stability, covariance decompositions, HMM forward pass |
+| `ml/forecasting/` / `ml/calibration/` emitted predictions | `Decimal` (via explicit `.point_prediction_decimal()` / `.calibrated_probability_decimal()` adapters) & bounded finite `float64` | Quantized only for display; raw full-precision JSON persisted in registry manifests | Deterministic replay & downstream risk consumption |
 
 Rule: **Never convert `float` back into `Decimal` via raw `Decimal(float_val)`**, which preserves IEEE-754 binary approximation tails. Always convert via validated finite decimal string quantization:
 - Probabilities and normalized scores: format finite `float64` at `1e-8` precision (`Decimal(f"{x:.8f}")`), clamping `[0, 1]` and normalizing simplex vectors (e.g., regime posteriors) in `Decimal` onto residual/highest-mass entry so exact sum equals `Decimal("1.00000000")`.
@@ -118,63 +117,34 @@ Inspected `pyproject.toml` runtime dependencies currently contain ONLY: `httpx`,
 
 Accordingly, ML dependencies MUST be placed in an optional extra `[project.optional-dependencies] ml = [...]` and never imported at top level in `core/`, `market_data/`, `backtesting/`, or `config/`.
 
-### Candidate Library Assessment
+### Implemented Library Strategy
 
-| Library | Recommended Inclusion | Role in Phase 11 | Justification & Risk Assessment |
+Inspected `pyproject.toml` keeps runtime dependencies lightweight (`httpx`, `protobuf`, `pydantic`, `pydantic-settings`, `streamlit`, `websockets`) and defines `[project.optional-dependencies] ml = ["numpy>=1.26.0"]` ONLY. All ML algorithms in `ml/` (Ridge, Logistic IRLS, CART/RF/ExtraTrees/GBDT, RBF Kernel Ridge, GMM/HMM, Platt/Isotonic/Conformal, Student-t Simpson quadrature & HAC DM) are implemented deterministically in **pure Python 3.12 + NumPy** (`scipy`, `scikit-learn`, `pandas`, `torch`, `lightgbm`, `xgboost`, and `pickle` remain unused and forbidden by AST boundary tests).
+
+| Library | Implemented Status in Phase 11 | Role in Phase 11 | Justification & Risk Assessment |
 | :--- | :--- | :--- | :--- |
-| **`numpy`** | **Yes (Stage 11.2+ `[ml]` extra)** | Vectorized array ops, Cholesky/SVD/eigen decompositions, Ridge closed-form, forward HMM recursion | Indispensable for matrix math and numerical linear algebra; minimal transitive footprint; strictly deterministic when `float64` + single-thread BLAS controls are applied. |
-| **`scipy`** | **Yes (Stage 11.3+ `[ml]` extra)** | Constrained L-BFGS-B optimization, statistical tests (KS, Kupiec/Christoffersen helpers, logit/isotonic optimization), special functions | Standard numerical optimization & statistics; avoids hand-rolling unstable optimizers; strictly confined to `ml/`. |
-| **`scikit-learn`** | **Yes (Stage 11.3+ `[ml]` extra)** | Baseline `Ridge`, `LogisticRegression`, `HistGradientBoosting*`, `GaussianMixture`, `IsotonicRegression`, `Pipeline` interfaces | Mature, audited implementations of generalized linear models, tree boosting, GMMs, and probability calibration without C++ compiler fragile wheels. |
-| **`pandas`** | **No (Avoid in `ml/` production paths)** | N/A (optionally allowed in offline exploratory notebooks only) | Hidden index alignment bugs, silent `NaN`/`None` object coercion, timezone-naive `Timestamp` traps, and heavy memory overhead make `pandas` high-risk for causal financial pipelines. Strict Pydantic records + typed `numpy` structured/2D arrays with explicit column manifests are safer. |
-| **`lightgbm` / `xgboost`** | **Deferred (Optional `[ml-gbdt]` extra in Stage 11.5+)** | Non-linear tabular GBDT challengers beyond `HistGradientBoosting` | Only justified if tabular datasets grow beyond ~50k independent causal samples AND simpler baselines fail to capture interaction structure. OpenMP multithreading introduces non-determinism unless `n_jobs=1` / `deterministic=True` is enforced. |
-| **`torch` (PyTorch)** | **Deferred / Rejected for Initial Phase 11** | Deep sequence / neural vol-surface models | Multi-hundred-MB wheel, GPU/CPU nondeterminism risks, and extreme overfitting risk on small Indian EOD derivative sample sizes ($N \approx 1,000$–$2,500$ daily observations). Re-evaluate ONLY when multi-year high-frequency option order-book data (>1M rows) is available and tree baselines saturate. |
+| **`numpy`** (`>=1.26.0`) | **Installed (`[ml]` extra)** | Vectorized array ops, Cholesky/SVD/eigen decompositions, Ridge/KRR linear solves, CART splits, EM/forward HMM | Minimal transitive footprint; deterministic `float64` with explicit `PCG64` seeding and `np.errstate` traps. |
+| **`scipy` / `scikit-learn`** | **Not Used (Omitted cleanly)** | Replaced by deterministic pure-Python + NumPy implementations | Eliminates external estimator serialization (`pickle`/version skew), global RNG side effects, and extra wheel dependencies. |
+| **`pandas`** | **Forbidden in `ml/`** | N/A | Avoids silent index alignment bugs, naive timestamps, and object coercion. Uses Pydantic v2 + NumPy arrays exclusively. |
+| **`lightgbm` / `xgboost` / `torch`** | **Deferred / Rejected** | N/A | Heavy compiled/GPU wheels and small-sample overfitting risk on daily NSE datasets. |
 
 ---
 
 ## 6. Model Lifecycle Governance & Reproducibility State Machine
 
-Every trained artifact passes through five strictly gated states tracked in `ml/registry/`:
+Implemented in `ml/registry/`, every registered model version progresses through a strict 9-state governed lifecycle (`ModelLifecycleState`, see [ML_MODEL_REGISTRY.md](ML_MODEL_REGISTRY.md)):
 
 ```text
-[RESEARCH] ──(Walk-Forward Gate + Calibration Gate)──► [CANDIDATE]
-    ▲                                                       │
-    │ (Reject / Retire)              (Multi-Hypothesis FDR + Holdout Gate)
-    │                                                       ▼
-[RETIRED] ◄──(Drift / Perf Breach / Manual Override)── [VALIDATED]
-    ▲                                                       │
-    │                                   (Human Sign-Off + Shadow Replay)
-    └───────────────────────────────────────────────── [PRODUCTION]
+REGISTERED -> TRAINED -> VALIDATION_PENDING -> VALIDATED -> CANDIDATE -> PROMOTED <-> SUSPENDED -> RETIRED
+                                                                 \           \-> RETIRED
+                                                                  \-> REJECTED (terminal)
 ```
 
-### Mandatory Artifact Provenance Bundle
+Every persisted registry store under a validated local `root_dir` (`LocalFileRegistryStorage`) writes canonical UTF-8 JSON (never `pickle`) across `models/`, `runs/`, `versions/`, `lineage/` (including SHA-256 verified lineage graphs), and `artifacts/` (`ArtifactManifest` with byte length, schema version, and `content_sha256` checked prior to deserialization). `PROMOTED` represents internal research/staging registry promotion ONLY (`ModelVersionRecord.is_live_trading_authorized = False` permanently).
 
-Every persisted model directory (`<ml_artifact_root>/<model_family>/<artifact_id>/`, configured via future `AppSettings.ml_artifact_root` pointing to a git-ignored runtime directory such as `var/ml_artifacts/`) MUST contain immutable SHA-256 verified files:
+## 7. Runtime Fail-Closed Inference & Operational Deferral Note
 
-1. `manifest.json`: `model_id`, `target_id`, `lifecycle_state`, `code_git_commit`, `python_version`, `package_versions` (`numpy`/`scipy`/`sklearn`), `random_seed`, `created_at_utc`.
-2. `feature_schema.json`: Exact ordered feature list, lookback windows, units, dtype, `null_policy`, expected min/max/quantile reference statistics from training folds ONLY.
-3. `dataset_snapshot_receipt.json`: Dataset snapshot SHA-256 from `market_data.historical.verify_dataset_snapshot`, date range, symbol universe, `HoldoutRegistry` specification ID.
-4. `validation_report.json`: Complete per-fold metrics, calibration curves, Deflated Sharpe Ratio, Benjamini-Hochberg adjusted p-values, block-bootstrap confidence intervals, and holdout test receipt (post-unlock only).
-5. `weights_or_model.bin` + `SHA256SUMS`: Serialized model parameters with explicit deserialization verification (NO unauthenticated `pickle` of arbitrary classes without SHA-256 + restricted class allowlist; prefer JSON/NPZ/ONNX-free deterministic weight dicts for linear/EWMA/HMM/GMM models where possible, or HMAC/SHA-256 verified artifacts for scikit-learn estimators).
-
----
-
-## 7. Runtime Fail-Closed Inference & Operational Controls
-
-Runtime inference in `ml/inference/` operates under a **Fail-Closed Guarantee**: OptionsLab NEVER emits a numeric forecast disguised as valid when prerequisites fail.
-
-1. **Input Integrity Gate:**
-   - Reject missing feature keys, extra unmanifested features, `NaN`, `±Inf`, non-UTC timestamps, or negative prices/volumes before touching the model kernel.
-2. **Temporal Causality & Staleness Gate:**
-   - Verify `feature_available_at_utc <= prediction_timestamp_utc`.
-   - Enforce horizon-specific maximum quote/bar age (e.g., EOD model requires latest settled bar within 1 trading session; intraday model rejects quotes older than configured $\Delta_{\text{stale}}$, e.g., 120 seconds).
-   - Verify market session state via `HistoricalExchangeCalendar` / live trading-session status (block intraday forecasts during pre-open auction uncertainty or halted circuit breakers unless explicitly modeled).
-3. **Out-of-Distribution (OOD) & Regime Entropy Gate:**
-   - Track feature Mahalanobis distance $D_M(x)$ (regularized against training covariance) and per-feature robust z-score $|x_j - \text{med}_j| / (1.4826 \cdot \text{MAD}_j)$.
-   - Mild OOD ($z \in (4, 8]$): emit `DEGRADED_LOW_CONFIDENCE` flag + widened prediction intervals.
-   - Severe OOD ($z > 8$ or $D_M^2 > \chi^2_{p, 0.9999}$): **Abstain** (`BLOCKED_SEVERE_OOD`).
-4. **Shadow Mode & Kill Switch:**
-   - New `VALIDATED` models must run in `SHADOW` mode (logged alongside baseline predictions without affecting position sizing or risk limits) before promotion to `PRODUCTION`.
-   - Configurable feature flag in `AppSettings` (`ML_INFERENCE_ENABLED: bool = False` by default; explicit `ML_KILL_SWITCH_ACTIVE` flag forces instant fallback to deterministic quantitative baselines / `ABSTAINED`).
+Phase 11 delivers offline deterministic calibration, uncertainty, validation, local registry governance (`ml/registry/`), and offline batch monitoring (`ml/monitoring/`). A dedicated live runtime scoring service (`ml/inference/` with runtime `AppSettings` kill switches and streaming quote staleness triggers) is **not yet implemented** and remains deferred beyond Phase 11; live trading authorization remains permanently disabled (`is_live_trading_authorized = False`).
 
 ---
 

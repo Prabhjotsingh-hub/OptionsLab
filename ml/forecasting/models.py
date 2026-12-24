@@ -1125,3 +1125,22 @@ class BenchmarkComparisonResult(BaseModel):
     @field_serializer("pooled_oos_r2_vs_benchmark_by_model")
     def _s_r2(self, value: Mapping[str, float | None]) -> dict[str, float | None]:
         return dict(value)
+
+    @model_validator(mode="after")
+    def _v_freeze_maps(self) -> BenchmarkComparisonResult:
+        object.__setattr__(
+            self,
+            "fold_evaluations_by_model",
+            MappingProxyType(dict(self.fold_evaluations_by_model)),
+        )
+        object.__setattr__(
+            self,
+            "pooled_metrics_by_model",
+            MappingProxyType(dict(self.pooled_metrics_by_model)),
+        )
+        object.__setattr__(
+            self,
+            "pooled_oos_r2_vs_benchmark_by_model",
+            MappingProxyType(dict(self.pooled_oos_r2_vs_benchmark_by_model)),
+        )
+        return self

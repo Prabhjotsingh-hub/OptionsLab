@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import math
+import statistics
 from collections.abc import Mapping, Sequence
+from datetime import datetime
+from typing import Any
 
 from pydantic import ValidationError as PydanticValidationError
 
@@ -233,6 +236,7 @@ def run_comprehensive_walk_forward_validation(
     feature_vers: dict[str, str] = {}
     for fid in dataset.feature_ids:
         feature_vers[fid] = eligible_samples[0].feature_vector.get(fid).version
+    seen_outer_test_ts: set[datetime] = set()
 
     for fold in schedule.folds:
         fold_dev: list[AlignedTrainingSample] = []
@@ -245,6 +249,13 @@ def run_comprehensive_walk_forward_validation(
         n_dev = len(fold_dev)
         if n_dev < 24 or not test_samples:
             continue
+        fold_te_ts = {s.target_observation.issue_timestamp_utc for s in test_samples}
+        if seen_outer_test_ts & fold_te_ts:
+            raise MLValidationConfigError(
+                f"Overlapping outer test folds detected in fold '{fold.boundary.fold_id}'; "
+                "ensure step_seconds >= test_window_seconds for valid pooled DM/coverage tests."
+            )
+        seen_outer_test_ts.update(fold_te_ts)
 
         idx_fit_end = max(12, math.floor(n_dev * settings.train_fit_fraction))
         if is_binary and settings.use_calibration_selection:
@@ -372,16 +383,38 @@ def run_comprehensive_walk_forward_validation(
                 ).results
             )
         elif uses_reg_cond or all(s.regime_result is not None for s in test_samples):
+
+            def _check_precomputed_regimes(
+                sub_samples: Sequence[AlignedTrainingSample],
+                cutoff: datetime,
+            ) -> list[RegimeInferenceResult]:
+                regs: list[RegimeInferenceResult] = []
+                for s in sub_samples:
+                    rr = s.regime_result
+                    assert rr is not None
+                    if not rr.is_forward_filtered:
+                        raise MLValidationCausalityError(
+                            "Precomputed regime input must be forward-filtered."
+                        )
+                    if (
+                        rr.provenance.training_end_utc is not None
+                        and rr.provenance.training_end_utc > cutoff
+                    ):
+                        raise MLValidationCausalityError(
+                            "Precomputed regime training_end_utc "
+                            f"({rr.provenance.training_end_utc.isoformat()}) "
+                            f"exceeds fold training cutoff ({cutoff.isoformat()}); "
+                            "in-sample parameter leakage blocked."
+                        )
+                    regs.append(rr)
+                return regs
+
             if all(s.regime_result is not None for s in test_samples):
-                hmm_te_regs = [s.regime_result for s in test_samples if s.regime_result is not None]
+                hmm_te_regs = _check_precomputed_regimes(test_samples, t_fit_cutoff)
             if all(s.regime_result is not None for s in cal_fit_samples):
-                hmm_cf_regs = [
-                    s.regime_result for s in cal_fit_samples if s.regime_result is not None
-                ]
+                hmm_cf_regs = _check_precomputed_regimes(cal_fit_samples, t_fit_cutoff)
             if cs_fvs and all(s.regime_result is not None for s in cal_sel_samples):
-                hmm_cs_regs = [
-                    s.regime_result for s in cal_sel_samples if s.regime_result is not None
-                ]
+                hmm_cs_regs = _check_precomputed_regimes(cal_sel_samples, t_fit_cutoff)
 
         cf_first_ts = cf_fvs[0].prediction_timestamp_utc
         ewma_burn_cf = [
@@ -521,6 +554,7 @@ def run_comprehensive_walk_forward_validation(
             int_cal: FittedIntervalCalibrator | None = None
             reg_int_cal: RegimeIntervalCalibratorArtifact | None = None
 
+            used_cal_select = False
             if is_binary:
                 if cs_fvs and len(cal_sel_samples) >= 12:
                     cs_first_ts = cs_fvs[0].prediction_timestamp_utc
@@ -540,20 +574,30 @@ def run_comprehensive_walk_forward_validation(
                         ewma_burn_in_vectors=ewma_burn_cs,
                         enforce_causal_training_boundary=True,
                     )
-                    cs_preds = [
-                        float(o.point_prediction)
-                        for o in cs_ser.outputs
+                    cs_valid_idx = [
+                        i
+                        for i, o in enumerate(cs_ser.outputs)
                         if o.status == ForecastStatus.VALID and o.point_prediction is not None
                     ]
+                    if not cs_valid_idx:
+                        raise MLValidationDataQualityError(
+                            f"Model '{mid}' produced zero VALID calibration-select outputs in fold "
+                            f"'{fold.boundary.fold_id}'."
+                        )
+                    cs_samples_v = [cal_sel_samples[i] for i in cs_valid_idx]
+                    cs_preds = [
+                        float(cs_ser.outputs[i].point_prediction)  # type: ignore[arg-type]
+                        for i in cs_valid_idx
+                    ]
                     cs_ys = [
-                        float(s.target_observation.value or 0.0)
-                        for s, o in zip(cal_sel_samples, cs_ser.outputs, strict=True)
-                        if o.status == ForecastStatus.VALID
+                        float(val)
+                        for i in cs_valid_idx
+                        if (val := cal_sel_samples[i].target_observation.value) is not None
                     ]
                     cs_meta = build_calibration_partition_metadata(
                         partition_id=f"{settings.evaluation_id}_f{fold.boundary.fold_index}_{mid}_cs",
                         role=CalibrationPartitionRole.CALIBRATION_SELECT,
-                        samples=cal_sel_samples,
+                        samples=cs_samples_v,
                         model_metadata=base_art.metadata,
                         dataset_target_spec=dataset.target_spec,
                     )
@@ -569,6 +613,7 @@ def run_comprehensive_walk_forward_validation(
                         random_seed=chosen_cfg.random_seed,
                     )
                     cls_cal = sel_cal.selected_calibrator
+                    used_cal_select = True
                 else:
                     meth_fb = (
                         ClassificationCalibrationMethod.SIGMOID_PLATT
@@ -584,6 +629,21 @@ def run_comprehensive_walk_forward_validation(
                         method=meth_fb,
                         random_seed=chosen_cfg.random_seed,
                     )
+                    if (
+                        cls_cal.method == ClassificationCalibrationMethod.SIGMOID_PLATT
+                        and cls_cal.sigmoid_params is not None
+                        and cls_cal.sigmoid_params.non_positive_slope_warning
+                        and ClassificationCalibrationMethod.IDENTITY
+                        in settings.candidate_classifier_methods
+                    ):
+                        cls_cal = fit_classification_calibrator(
+                            raw_probabilities=cf_preds,
+                            true_labels=cf_ys,
+                            model_metadata=base_art.metadata,
+                            partition_metadata=cf_meta,
+                            method=ClassificationCalibrationMethod.IDENTITY,
+                            random_seed=chosen_cfg.random_seed,
+                        )
                 if use_regime_conditional_calibration and cf_regs_v is not None:
                     reg_cls_cal = fit_regime_conditioned_classification_calibrator(
                         samples=cf_samples_v,
@@ -596,14 +656,19 @@ def run_comprehensive_walk_forward_validation(
                         random_seed=chosen_cfg.random_seed,
                     )
             else:
-                cf_scales = (
-                    [
-                        float(s.feature_vector.get(settings.local_scale_feature_id).value or 1e-4)
-                        for s in cf_samples_v
-                    ]
-                    if settings.local_scale_feature_id is not None
-                    else None
-                )
+                if settings.local_scale_feature_id is not None:
+                    cf_scales_list: list[float] = []
+                    for s in cf_samples_v:
+                        fval = s.feature_vector.get(settings.local_scale_feature_id).value
+                        if fval is None:
+                            raise MLValidationDataQualityError(
+                                "Missing numeric local_scale feature "
+                                f"'{settings.local_scale_feature_id}'."
+                            )
+                        cf_scales_list.append(float(fval))
+                    cf_scales: list[float] | None = cf_scales_list
+                else:
+                    cf_scales = None
                 int_cal = fit_interval_calibrator(
                     raw_predictions=cf_preds,
                     true_targets=cf_ys,
@@ -628,14 +693,19 @@ def run_comprehensive_walk_forward_validation(
                         random_seed=chosen_cfg.random_seed,
                     )
 
-            te_scales = (
-                [
-                    float(s.feature_vector.get(settings.local_scale_feature_id).value or 1e-4)
-                    for s in test_samples
-                ]
-                if settings.local_scale_feature_id is not None
-                else None
-            )
+            if settings.local_scale_feature_id is not None:
+                te_scales_list: list[float] = []
+                for s in test_samples:
+                    fval = s.feature_vector.get(settings.local_scale_feature_id).value
+                    if fval is None:
+                        raise MLValidationDataQualityError(
+                            "Missing numeric local_scale feature "
+                            f"'{settings.local_scale_feature_id}'."
+                        )
+                    te_scales_list.append(float(fval))
+                te_scales: list[float] | None = te_scales_list
+            else:
+                te_scales = None
             cal_te_ser = predict_calibrated_forecast_series(
                 base_art,
                 te_fvs,
@@ -684,15 +754,15 @@ def run_comprehensive_walk_forward_validation(
                 calibration_fit_observation_count=len(cal_fit_samples),
                 calibration_select_start_utc=(
                     cal_sel_samples[0].target_observation.issue_timestamp_utc
-                    if cal_sel_samples
+                    if used_cal_select and cal_sel_samples
                     else None
                 ),
                 calibration_select_end_utc=(
                     cal_sel_samples[-1].target_observation.issue_timestamp_utc
-                    if cal_sel_samples
+                    if used_cal_select and cal_sel_samples
                     else None
                 ),
-                calibration_select_observation_count=len(cal_sel_samples),
+                calibration_select_observation_count=len(cal_sel_samples) if used_cal_select else 0,
                 evaluation_start_utc=te_fvs[0].prediction_timestamp_utc,
                 evaluation_end_utc=te_fvs[-1].prediction_timestamp_utc,
                 evaluation_observation_count=len(test_samples),
@@ -712,9 +782,17 @@ def run_comprehensive_walk_forward_validation(
                 base_artifact_id=base_art.metadata.artifact_id,
                 hyperparameter_tuning_deferred=tuning_deferred,
                 selected_candidate_id=selected_cand_id,
-                classifier_calibrator_id=cls_cal.artifact_id if cls_cal is not None else None,
+                classifier_calibrator_id=(
+                    reg_cls_cal.artifact_id
+                    if reg_cls_cal is not None
+                    else (cls_cal.artifact_id if cls_cal is not None else None)
+                ),
                 classifier_calibration_method=cls_cal.method if cls_cal is not None else None,
-                interval_calibrator_id=int_cal.artifact_id if int_cal is not None else None,
+                interval_calibrator_id=(
+                    reg_int_cal.artifact_id
+                    if reg_int_cal is not None
+                    else (int_cal.artifact_id if int_cal is not None else None)
+                ),
                 interval_calibration_method=int_cal.method if int_cal is not None else None,
                 regime_model_artifact_id=reg_art_id,
                 source_data_origins=elig_summary.source_data_origins,
@@ -869,6 +947,7 @@ def run_comprehensive_walk_forward_validation(
         predictions=bench_pooled_eval,
         targets=pooled_ys,
         loss_function=dm_loss_fn,
+        target_unit=dataset.target_spec.unit,
     )
 
     for cfg in model_configs:
@@ -960,6 +1039,7 @@ def run_comprehensive_walk_forward_validation(
                 predictions=cand_eval_vec,
                 targets=pooled_ys,
                 loss_function=dm_loss_fn,
+                target_unit=dataset.target_spec.unit,
             )
             dm_raw_list.append(
                 compute_diebold_mariano_test(
@@ -1029,6 +1109,43 @@ def run_comprehensive_walk_forward_validation(
     else:
         emp_status = EmpiricalValidationStatus.HISTORICAL_MARKET_DATA_EVALUATED
         challengers = list(bench_comps)
+        dm_by_mid = {d.model_id: d for d in dm_adj}
+
+        def _passes_stat_and_dom(bc: BenchmarkRelativeDifference) -> bool:
+            dm_row = dm_by_mid.get(bc.model_id)
+            sig_ok = (
+                dm_row is not None
+                and dm_row.is_valid_test
+                and dm_row.mean_loss_differential > 0.0
+                and dm_row.rejected_fdr is True
+            )
+            dom_ok = (aggs[bc.model_id].beats_benchmark_fraction or 0.0) >= (
+                settings.min_fold_dominance_fraction
+            )
+            return (bc.improvement_magnitude or 0.0) > 1e-12 and sig_ok and dom_ok
+
+        def _cov_ok(mid_c: str) -> bool:
+            if not is_binary:
+                err_v = coverage_errs.get(mid_c)
+                if err_v is None or abs(err_v) > settings.coverage_tolerance:
+                    return False
+            else:
+                ece_v = cal_eces.get(mid_c)
+                if ece_v is not None and ece_v > settings.coverage_tolerance:
+                    return False
+            return True
+
+        stat_sig_any = any(
+            (bc.improvement_magnitude or 0.0) > 1e-12
+            and (dm_by_mid.get(bc.model_id) is not None)
+            and bool(dm_by_mid[bc.model_id].rejected_fdr)
+            and dm_by_mid[bc.model_id].mean_loss_differential > 0.0
+            for bc in challengers
+        )
+        passing_challengers = [
+            bc for bc in challengers if _passes_stat_and_dom(bc) and _cov_ok(bc.model_id)
+        ]
+
         if not challengers or all(
             aggs[bc.model_id].effective_total_samples < 30 for bc in challengers
         ):
@@ -1036,46 +1153,45 @@ def run_comprehensive_walk_forward_validation(
             rationale = (
                 "Insufficient historical OOS observations for statistically meaningful verdict."
             )
-        elif not any(
-            (bc.improvement_magnitude or 0.0) > 1e-12
-            and (aggs[bc.model_id].beats_benchmark_fraction or 0.0)
-            >= settings.min_fold_dominance_fraction
-            for bc in challengers
-        ):
+        elif not stat_sig_any:
             verdict = ValidationVerdict.FAIL_BENCHMARK_NOT_BEATEN
             rationale = (
-                "No candidate outperformed benchmark consistently across threshold fold fraction."
+                "No candidate achieved FDR-significant improvement over benchmark in "
+                "empirical OOS tests."
             )
-        elif any(
-            abs(coverage_errs.get(bc.model_id) or 0.0) > settings.coverage_tolerance
-            for bc in challengers
-            if coverage_errs.get(bc.model_id) is not None
-        ) or (
-            is_binary
-            and any(
-                (cal_eces.get(bc.model_id) or 0.0) > settings.coverage_tolerance
-                for bc in challengers
-                if cal_eces.get(bc.model_id) is not None
+        elif not any(_passes_stat_and_dom(bc) for bc in challengers):
+            verdict = ValidationVerdict.FAIL_INSTABILITY_ACROSS_FOLDS
+            rationale = (
+                "Candidate improvement failed fold-stability dominance threshold across "
+                "walk-forward folds."
             )
-        ):
+        elif not passing_challengers:
             verdict = ValidationVerdict.FAIL_CALIBRATION_OR_COVERAGE
-            rationale = "Empirical interval coverage error or probability ECE exceeded tolerance."
+            rationale = (
+                "Empirical interval coverage unavailable/out-of-tolerance or "
+                "probability ECE exceeded tolerance."
+            )
         else:
             verdict = ValidationVerdict.PASS
             rationale = (
-                "Candidate achieved consistent OOS benchmark dominance & acceptable coverage."
+                "Candidate achieved FDR-significant OOS benchmark dominance, fold "
+                "stability & acceptable coverage."
             )
 
-    payload_chk = compute_ml_validation_sha256(
-        {
-            "schema": ML_VALIDATION_SCHEMA_VERSION,
-            "eval_id": settings.evaluation_id,
-            "elig": elig_summary.eligibility_checksum_sha256,
-            "folds": {
-                mid: [r.fold_spec.base_artifact_id for r in recs]
-                for mid, recs in sorted(fold_records.items())
-            },
-        }
+    payload_chk = _compute_report_checksum(
+        schema_version=ML_VALIDATION_SCHEMA_VERSION,
+        evaluation_id=settings.evaluation_id,
+        elig_checksum=elig_summary.eligibility_checksum_sha256,
+        fold_records_by_model=fold_records,
+        aggregations_by_model=aggs,
+        benchmark_comparisons=bench_comps,
+        diebold_mariano_results=dm_adj,
+        multiple_comparison_report=fdr_rep,
+        verdict=verdict,
+        empirical_validation_status=emp_status,
+        is_synthetic_data=elig_summary.is_synthetic_source,
+        holdout_touched=False,
+        leakage_clean=(leak_report.critical_or_high_count == 0),
     )
     return ComprehensiveWalkForwardReport(
         schema_version=ML_VALIDATION_SCHEMA_VERSION,
@@ -1118,6 +1234,10 @@ def run_controlled_robustness_analysis(
     ],
     category: RobustnessAnalysisCategory = RobustnessAnalysisCategory.PREDECLARED,
     is_synthetic_data: bool | None = None,
+    search_grids_by_model_id: Mapping[str, HyperparameterSearchGrid] | None = None,
+    in_fold_hmm_config: HMMRegimeConfig | None = None,
+    regime_feature_ids: Sequence[str] = DEFAULT_REGIME_FEATURE_IDS,
+    use_regime_conditional_calibration: bool = False,
 ) -> RobustnessSweepSummary:
     """Execute predeclared robustness variants without feeding back into model selection."""
     if not variant_configs:
@@ -1135,6 +1255,10 @@ def run_controlled_robustness_analysis(
             walk_forward_config=wf_cfg,
             model_configs=[benchmark_config, cand_cfg],
             settings=eval_set,
+            search_grids_by_model_id=search_grids_by_model_id,
+            in_fold_hmm_config=in_fold_hmm_config,
+            regime_feature_ids=regime_feature_ids,
+            use_regime_conditional_calibration=use_regime_conditional_calibration,
             is_synthetic_data=is_synthetic_data,
         )
         agg = rep.aggregations_by_model[mid]
@@ -1155,7 +1279,8 @@ def run_controlled_robustness_analysis(
 
     vals = [c.pooled_primary_metric for c in checkpoints if c.pooled_primary_metric is not None]
     spread = (max(vals) - min(vals)) if len(vals) >= 2 else None
-    is_stable = True if spread is None else (spread <= 0.25 * max(abs(vals[0]), 1e-3))
+    scale_ref = max(abs(statistics.median(vals)), 1e-3) if vals else 1e-3
+    is_stable = True if spread is None else (spread <= 0.25 * scale_ref)
 
     return RobustnessSweepSummary(
         sweep_id=sweep_id,
@@ -1170,6 +1295,51 @@ def run_controlled_robustness_analysis(
             f"Evaluated {len(checkpoints)} {category.value} checkpoints over {dimension.value}; "
             "results are diagnostic only and NEVER feed back into hyperparameter/model selection."
         ),
+    )
+
+
+def _compute_report_checksum(
+    *,
+    schema_version: str,
+    evaluation_id: str,
+    elig_checksum: str,
+    fold_records_by_model: Mapping[str, Sequence[IntegratedFoldMetricsRecord]],
+    aggregations_by_model: Mapping[str, CrossFoldAggregationSummary],
+    benchmark_comparisons: Sequence[BenchmarkRelativeDifference],
+    diebold_mariano_results: Sequence[DieboldMarianoComparisonResult],
+    multiple_comparison_report: Any,
+    verdict: ValidationVerdict,
+    empirical_validation_status: EmpiricalValidationStatus,
+    is_synthetic_data: bool,
+    holdout_touched: bool,
+    leakage_clean: bool,
+) -> str:
+    return compute_ml_validation_sha256(
+        {
+            "schema": schema_version,
+            "eval_id": evaluation_id,
+            "elig": elig_checksum,
+            "folds": {
+                mid: [r.fold_spec.base_artifact_id for r in recs]
+                for mid, recs in sorted(fold_records_by_model.items())
+            },
+            "aggs": {
+                mid: agg.model_dump(mode="json")
+                for mid, agg in sorted(aggregations_by_model.items())
+            },
+            "bench_comps": [b.model_dump(mode="json") for b in benchmark_comparisons],
+            "dm": [d.model_dump(mode="json") for d in diebold_mariano_results],
+            "fdr": (
+                multiple_comparison_report.model_dump(mode="json")
+                if multiple_comparison_report is not None
+                else None
+            ),
+            "verdict": verdict.value,
+            "emp_status": empirical_validation_status.value,
+            "is_synth": is_synthetic_data,
+            "holdout_touched": holdout_touched,
+            "leakage_clean": leakage_clean,
+        }
     )
 
 
@@ -1188,16 +1358,20 @@ def load_walk_forward_report_json(raw_json: str) -> ComprehensiveWalkForwardRepo
             f"Invalid walk-forward validation report JSON: {exc}"
         ) from exc
 
-    expected = compute_ml_validation_sha256(
-        {
-            "schema": rep.schema_version,
-            "eval_id": rep.evaluation_id,
-            "elig": rep.eligibility_summary.eligibility_checksum_sha256,
-            "folds": {
-                mid: [r.fold_spec.base_artifact_id for r in recs]
-                for mid, recs in sorted(rep.fold_records_by_model.items())
-            },
-        }
+    expected = _compute_report_checksum(
+        schema_version=rep.schema_version,
+        evaluation_id=rep.evaluation_id,
+        elig_checksum=rep.eligibility_summary.eligibility_checksum_sha256,
+        fold_records_by_model=rep.fold_records_by_model,
+        aggregations_by_model=rep.aggregations_by_model,
+        benchmark_comparisons=rep.benchmark_comparisons,
+        diebold_mariano_results=rep.diebold_mariano_results,
+        multiple_comparison_report=rep.multiple_comparison_report,
+        verdict=rep.verdict,
+        empirical_validation_status=rep.empirical_validation_status,
+        is_synthetic_data=rep.is_synthetic_data,
+        holdout_touched=rep.holdout_touched,
+        leakage_clean=rep.leakage_clean,
     )
     if rep.report_checksum_sha256 != expected:
         raise MLValidationPersistenceError("Walk-forward report SHA-256 verification failed.")

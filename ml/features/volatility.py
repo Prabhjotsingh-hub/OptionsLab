@@ -23,7 +23,7 @@ def calculate_rolling_log_return_std(prices: NDArray[np.float64], *, window: int
         raise FeatureCalculationError("Sample std requires window >= 2 returns.")
     clean = validate_positive_float64_array(prices, "prices", min_length=window + 1)
     rets = calculate_log_returns_array(clean[-(window + 1) :])
-    with np.errstate(all="raise"):
+    with np.errstate(divide="raise", over="raise", invalid="raise", under="ignore"):
         try:
             mean_r = float(np.mean(rets))
             diff = rets - mean_r
@@ -53,7 +53,7 @@ def calculate_annualized_realized_volatility(
 
     clean = validate_positive_float64_array(prices, "prices", min_length=window + 1)
     rets = calculate_log_returns_array(clean[-(window + 1) :])
-    with np.errstate(all="raise"):
+    with np.errstate(divide="raise", over="raise", invalid="raise", under="ignore"):
         try:
             rv = float((ann / float(window)) * np.dot(rets, rets))
             vol = math.sqrt(max(rv, 0.0))
@@ -85,7 +85,7 @@ def calculate_volatility_ratio(
             f"Denominator slow_window={slow_window} realized volatility is zero; "
             "cannot compute ratio."
         )
-    with np.errstate(all="raise"):
+    with np.errstate(divide="raise", over="raise", invalid="raise", under="ignore"):
         try:
             ratio = fast_vol / slow_vol
         except FloatingPointError as exc:

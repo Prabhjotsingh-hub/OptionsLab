@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -97,8 +98,11 @@ _CAPITAL_ACTIONS: frozenset[CorporateActionType] = frozenset(
         CorporateActionType.RIGHTS,
         CorporateActionType.MERGER,
         CorporateActionType.DEMERGER,
+        CorporateActionType.EXTRAORDINARY_DIVIDEND,
     }
 )
+
+_MAX_PAGINATION_PAGES = 200
 
 _INTERVAL_DELTAS: dict[BarInterval, timedelta] = {
     BarInterval.ONE_MINUTE: timedelta(minutes=1),
@@ -213,10 +217,23 @@ def _extract_bar_arrays(
                     f"required by {price_basis.value}."
                 )
             try:
-                o_f = float(bar.open)
-                h_f = float(bar.high)
-                l_f = float(bar.low)
-                c_f = float(raw_close)
+                if price_basis == PriceSeriesBasis.ADJUSTED_CLOSE:
+                    unadj_close = bar.close
+                    if unadj_close <= 0:
+                        raise FeatureCalculationError(
+                            f"Non-positive close price {unadj_close!r} at "
+                            f"{bar.observation_timestamp_utc.isoformat()}."
+                        )
+                    adj_ratio = raw_close / unadj_close
+                    o_f = float(bar.open * adj_ratio)
+                    h_f = float(bar.high * adj_ratio)
+                    l_f = float(bar.low * adj_ratio)
+                    c_f = float(raw_close)
+                else:
+                    o_f = float(bar.open)
+                    h_f = float(bar.high)
+                    l_f = float(bar.low)
+                    c_f = float(raw_close)
                 v_f = float(bar.volume)
             except (OverflowError, ValueError) as exc:
                 raise FeatureCalculationError(
@@ -345,19 +362,45 @@ class CausalFeaturePipeline:
             self._config.sampling_interval,
             self._config.max_bars_per_query,
         )
-        raw_bars = causal_view.get_price_bars(
-            canonical_instrument_id=canonical_instrument_id,
-            interval=self._config.sampling_interval,
-            start_utc=start_utc,
-            end_utc=pred_ts,
-            as_of_utc=pred_ts,
-            limit=self._config.max_bars_per_query,
-        )
-        if len(raw_bars) > self._config.max_bars_per_query:
-            raise FeatureResourceLimitError(
-                f"Retrieved bars ({len(raw_bars)}) exceed max_bars_per_query "
-                f"({self._config.max_bars_per_query})."
+        limit = self._config.max_bars_per_query
+        tail_bars: deque[HistoricalPriceBar] = deque(maxlen=limit)
+        cursor_start = start_utc
+        for page in range(_MAX_PAGINATION_PAGES):
+            batch = causal_view.get_price_bars(
+                canonical_instrument_id=canonical_instrument_id,
+                interval=self._config.sampling_interval,
+                start_utc=cursor_start,
+                end_utc=pred_ts,
+                as_of_utc=pred_ts,
+                limit=limit,
             )
+            if len(batch) > limit:
+                raise FeatureResourceLimitError(
+                    f"Retrieved bars ({len(batch)}) exceed max_bars_per_query ({limit})."
+                )
+            if not batch:
+                break
+            ordered_batch = sorted(
+                batch, key=lambda b: (b.observation_timestamp_utc, b.available_at_utc)
+            )
+            for b in ordered_batch:
+                tail_bars.append(b)
+            last_ts = ordered_batch[-1].observation_timestamp_utc
+            if len(batch) < limit or last_ts >= pred_ts:
+                break
+            if page == _MAX_PAGINATION_PAGES - 1:
+                raise FeatureResourceLimitError(
+                    f"Bar tail pagination exceeded {_MAX_PAGINATION_PAGES} pages for "
+                    f"'{canonical_instrument_id}'."
+                )
+            next_start = last_ts + timedelta(microseconds=1)
+            if next_start <= cursor_start:
+                raise FeatureMissingDataError(
+                    "Non-monotonic bar timestamps during pagination for "
+                    f"'{canonical_instrument_id}'."
+                )
+            cursor_start = next_start
+        raw_bars = tuple(tail_bars)
 
         seen_ts: set[datetime] = set()
         seen_dates: set[date] = set()
@@ -482,6 +525,7 @@ class CausalFeaturePipeline:
             return any(invalid_cal_flags), gap_before, trailing_missing
 
         # Weekly / monthly bar continuity bounds
+        pred_local = cal.local_date(pred_ts)
         if self._config.sampling_interval in (BarInterval.ONE_WEEK, BarInterval.ONE_MONTH):
             min_d, max_d = (
                 (4, 10) if self._config.sampling_interval == BarInterval.ONE_WEEK else (24, 35)
@@ -493,12 +537,17 @@ class CausalFeaturePipeline:
                 delta_days = (local_dates[idx] - local_dates[idx - 1]).days
                 if delta_days < min_d or delta_days > max_d:
                     gap_before[idx] = True
-            return any(invalid_cal_flags), gap_before, False
+            trailing_missing = (pred_local - local_dates[-1]).days > max_d
+            return any(invalid_cal_flags), gap_before, trailing_missing
 
         # Intraday interval checks
         step = _INTERVAL_DELTAS.get(self._config.sampling_interval)
+        trailing_missing = False
         if step is not None:
             for idx in range(1, n):
+                if invalid_cal_flags[idx - 1] or invalid_cal_flags[idx]:
+                    gap_before[idx] = True
+                    continue
                 if local_dates[idx] == local_dates[idx - 1]:
                     delta_t = (
                         bars[idx].observation_timestamp_utc
@@ -512,31 +561,51 @@ class CausalFeaturePipeline:
                     )
                     if local_dates[idx] != expected_next:
                         gap_before[idx] = True
-        return any(invalid_cal_flags), gap_before, False
+            if not invalid_cal_flags[-1] and local_dates[-1] < pred_local:
+                expected_after_last = cal.next_trading_day(local_dates[-1], known_as_of_utc=pred_ts)
+                if expected_after_last < pred_local:
+                    trailing_missing = True
+        return any(invalid_cal_flags), gap_before, trailing_missing
 
     def _window_crosses_unadjusted_action(
         self,
         window_bars: Sequence[HistoricalPriceBar],
         version: HistoricalInstrumentVersion | None,
         pred_ts: datetime,
+        causal_view: CausalDataView | None = None,
     ) -> str | None:
         if (
             self._config.price_basis != PriceSeriesBasis.UNADJUSTED_CLOSE
             or version is None
-            or version.revision_link is None
             or not window_bars
         ):
             return None
-        link = version.revision_link
-        if link.action_type not in _CAPITAL_ACTIONS:
-            return None
-        eff_at = link.effective_at_utc or version.effective_from_utc
         win_start = window_bars[0].observation_timestamp_utc
-        if win_start < eff_at <= pred_ts:
-            return (
-                f"Unadjusted window [{win_start.isoformat()}, {pred_ts.isoformat()}] crosses "
-                f"capital corporate action {link.action_type.value} effective {eff_at.isoformat()}."
+        visited: set[str] = set()
+        current: HistoricalInstrumentVersion | None = version
+        for _ in range(10):
+            if current is None or current.canonical_instrument_id in visited:
+                break
+            visited.add(current.canonical_instrument_id)
+            link = current.revision_link
+            if link is None:
+                break
+            if link.action_type in _CAPITAL_ACTIONS:
+                eff_at = link.effective_at_utc or current.effective_from_utc
+                if win_start < eff_at <= pred_ts:
+                    return (
+                        f"Unadjusted window [{win_start.isoformat()}, {pred_ts.isoformat()}] "
+                        f"crosses capital corporate action {link.action_type.value} effective "
+                        f"{eff_at.isoformat()}."
+                    )
+            if causal_view is None or link.previous_canonical_id is None:
+                break
+            prev_vers = causal_view.get_instrument_versions(
+                canonical_instrument_id=link.previous_canonical_id,
+                as_of_utc=pred_ts,
+                limit=5,
             )
+            current = prev_vers[0] if prev_vers else None
         return None
 
     def _make_blocked_observation(
@@ -831,7 +900,9 @@ class CausalFeaturePipeline:
                 continue
 
             # Unadjusted series crossing capital corporate action
-            ca_reason = self._window_crosses_unadjusted_action(win_bars, version, pred_ts)
+            ca_reason = self._window_crosses_unadjusted_action(
+                win_bars, version, pred_ts, causal_view=causal_view
+            )
             if ca_reason is not None:
                 if spec.missing_data_policy == MissingDataPolicy.FAIL_CLOSED:
                     raise FeatureCorporateActionError(ca_reason)

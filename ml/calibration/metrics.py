@@ -546,6 +546,10 @@ def evaluate_uncertainty_intervals(
                 raise CalibrationCausalityError(
                     "Regime inference timestamp exceeds target issue timestamp."
                 )
+            if rr.available_at_utc is not None and rr.available_at_utc > tgt.issue_timestamp_utc:
+                raise CalibrationCausalityError(
+                    "Regime available_at_utc exceeds target issue timestamp."
+                )
             if (
                 rr.status in (RegimeInferenceStatus.VALID, RegimeInferenceStatus.VALID_BURN_IN)
                 and rr.canonical_label is not None

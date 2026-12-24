@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -1220,9 +1219,11 @@ class CalibratedForecastOutput(BaseModel):
                 raise CalibrationValidationError(
                     "Regression prediction_interval cannot be attached to BINARY_CLASS outputs."
                 )
-            pred_diff = abs(
-                (raw.point_prediction or math.nan) - self.prediction_interval.point_prediction
-            )
+            if raw.point_prediction is None:
+                raise CalibrationValidationError(
+                    "prediction_interval requires non-None raw_forecast.point_prediction."
+                )
+            pred_diff = abs(raw.point_prediction - self.prediction_interval.point_prediction)
             if pred_diff > 1e-12:
                 raise CalibrationValidationError(
                     "prediction_interval.point_prediction must match raw_forecast.point_prediction."

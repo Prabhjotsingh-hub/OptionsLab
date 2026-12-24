@@ -232,6 +232,21 @@ def _run_gmm_em_single_seed(
             break
         prev_ll = ll
 
+    # Re-evaluate final log-likelihood and occupancy on the returned M-step parameters
+    try:
+        final_log_pdfs = compute_gaussian_log_pdf_matrix(z_mat, means, covs)
+    except RegimeFitError:
+        return None
+    final_log_w = final_log_pdfs + np.log(np.maximum(weights, 1e-300))[None, :]
+    final_log_norm = logsumexp_rows(final_log_w)
+    ll = float(np.sum(final_log_norm))
+    if not math.isfinite(ll):
+        return None
+    final_resp = np.exp(np.clip(final_log_w - final_log_norm[:, None], -745.0, 0.0))
+    nk = np.sum(final_resp, axis=0)
+    if np.any(nk < min_occ_count):
+        return None
+
     return (converged, n_iter, ll, weights, means, covs, nk)
 
 
@@ -436,13 +451,16 @@ def infer_gmm_step(
         if obs.observation_timestamp_utc is not None:
             obs_list.append(obs.observation_timestamp_utc)
         if obs.status != FeatureObservationStatus.VALID or obs.value is None:
-            abstain_status = (
-                RegimeInferenceStatus.ABSTAINED_WARMUP
-                if obs.status == FeatureObservationStatus.WARMUP_INCOMPLETE
-                else RegimeInferenceStatus.ABSTAINED_MISSING_DATA
-            )
-            abstain_reason = f"GMM abstained because feature '{fid}' has status {obs.status.value}."
-            break
+            if abstain_status is None:
+                abstain_status = (
+                    RegimeInferenceStatus.ABSTAINED_WARMUP
+                    if obs.status == FeatureObservationStatus.WARMUP_INCOMPLETE
+                    else RegimeInferenceStatus.ABSTAINED_MISSING_DATA
+                )
+                abstain_reason = (
+                    f"GMM abstained because feature '{fid}' has status {obs.status.value}."
+                )
+            continue
         row.append(obs.value)
 
     prov = RegimeProvenance(
@@ -625,6 +643,8 @@ def select_gmm_model_order_within_fold(
     validation log-likelihood after fitting ONLY on `training_vectors`. Otherwise scores K by
     lowest BIC computed solely on `training_vectors` (never touching future test partitions).
     """
+    if not training_vectors:
+        raise RegimeModelSelectionError("training_vectors cannot be empty.")
     if not candidate_k:
         raise RegimeModelSelectionError("candidate_k cannot be empty.")
     cutoff = fold_end_cutoff_utc or training_vectors[-1].prediction_timestamp_utc
@@ -650,8 +670,10 @@ def select_gmm_model_order_within_fold(
     scores: dict[int, float] = {}
 
     for k in candidate_k:
-        k_cfg = cfg0.model_copy(update={"n_components": k})
         try:
+            k_cfg = GMMRegimeConfig.model_validate(
+                {**cfg0.model_dump(mode="python"), "n_components": k}
+            )
             art = fit_gmm_regime_model(
                 training_vectors,
                 feature_ids=feature_ids,

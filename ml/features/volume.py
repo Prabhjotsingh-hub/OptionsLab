@@ -46,7 +46,7 @@ def calculate_volume_change(volumes: NDArray[np.float64]) -> float:
         raise FeatureCalculationError(
             "Previous period volume is zero; cannot compute relative volume change."
         )
-    with np.errstate(all="raise"):
+    with np.errstate(divide="raise", over="raise", invalid="raise", under="ignore"):
         try:
             res = curr / prev - 1.0
         except FloatingPointError as exc:
@@ -62,7 +62,7 @@ def calculate_volume_relative_sma(volumes: NDArray[np.float64], *, window: int =
         raise FeatureCalculationError("window must be >= 1.")
     clean = _validate_nonneg_float64_array(volumes, "volumes", min_length=window)
     tail = clean[-window:]
-    with np.errstate(all="raise"):
+    with np.errstate(divide="raise", over="raise", invalid="raise", under="ignore"):
         try:
             mean_v = float(np.mean(tail))
             if mean_v <= 0.0:
@@ -81,7 +81,7 @@ def calculate_rolling_volume_zscore(volumes: NDArray[np.float64], *, window: int
         raise FeatureCalculationError("Volume z-score requires window >= 2.")
     clean = _validate_nonneg_float64_array(volumes, "volumes", min_length=window)
     tail = clean[-window:]
-    with np.errstate(all="raise"):
+    with np.errstate(divide="raise", over="raise", invalid="raise", under="ignore"):
         try:
             mean_v = float(np.mean(tail))
             diff = tail - mean_v
@@ -110,7 +110,7 @@ def calculate_high_low_relative_range(
         raise FeatureCalculationError("highs, lows, closes must have identical lengths.")
     if h[-1] < l_arr[-1]:
         raise FeatureCalculationError("Latest bar high < low.")
-    with np.errstate(all="raise"):
+    with np.errstate(divide="raise", over="raise", invalid="raise", under="ignore"):
         try:
             rng = float((h[-1] - l_arr[-1]) / c[-1])
         except FloatingPointError as exc:
@@ -140,7 +140,7 @@ def calculate_relative_atr(
     prev_c = c[-(window + 1) : -1]
     if np.any(h_tail < l_tail):
         raise FeatureCalculationError("Bar envelope violation: high < low in ATR window.")
-    with np.errstate(all="raise"):
+    with np.errstate(divide="raise", over="raise", invalid="raise", under="ignore"):
         try:
             hl = h_tail - l_tail
             hc = np.abs(h_tail - prev_c)

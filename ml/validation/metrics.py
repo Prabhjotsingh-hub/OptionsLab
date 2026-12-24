@@ -292,6 +292,19 @@ def compute_extended_regression_metrics(
     )
 
 
+def _require_numeric_target_values(
+    target_observations: Sequence[TargetObservation],
+    indices: Sequence[int],
+) -> list[float]:
+    values: list[float] = []
+    for idx in indices:
+        val = target_observations[idx].value
+        if val is None:
+            raise MLValidationConfigError(f"TargetObservation at index {idx} lacks numeric value.")
+        values.append(float(val))
+    return values
+
+
 def compute_regime_and_transition_metrics(
     *,
     raw_predictions: Sequence[float],
@@ -318,6 +331,10 @@ def compute_regime_and_transition_metrics(
             )
         if rr.inference_timestamp_utc > tgt.issue_timestamp_utc:
             raise MLValidationCausalityError("Regime timestamp exceeds target issue_timestamp_utc.")
+        if rr.available_at_utc is not None and rr.available_at_utc > tgt.issue_timestamp_utc:
+            raise MLValidationCausalityError(
+                "Regime available_at_utc exceeds target issue_timestamp_utc."
+            )
         if (
             rr.status in (RegimeInferenceStatus.VALID, RegimeInferenceStatus.VALID_BURN_IN)
             and rr.canonical_label is not None
@@ -351,7 +368,7 @@ def compute_regime_and_transition_metrics(
                 if calibrated_probabilities is not None
                 else None
             )
-            sub_y = [float(target_observations[i].value or 0.0) for i in idxs]
+            sub_y = _require_numeric_target_values(target_observations, idxs)
             splits.append(
                 RegimeSplitMetrics(
                     regime_label=lbl,
@@ -410,13 +427,15 @@ def compute_regime_and_transition_metrics(
             np.asarray([probs_all[i] for i in trans_idx], dtype=np.float64), 1e-12, 1.0 - 1e-12
         )
         y_t = np.asarray(
-            [float(target_observations[i].value or 0.0) for i in trans_idx], dtype=np.float64
+            _require_numeric_target_values(target_observations, trans_idx),
+            dtype=np.float64,
         )
         p_nt = np.clip(
             np.asarray([probs_all[i] for i in nontrans_idx], dtype=np.float64), 1e-12, 1.0 - 1e-12
         )
         y_nt = np.asarray(
-            [float(target_observations[i].value or 0.0) for i in nontrans_idx], dtype=np.float64
+            _require_numeric_target_values(target_observations, nontrans_idx),
+            dtype=np.float64,
         )
         t_ll = float(-np.mean(y_t * np.log(p_t) + (1.0 - y_t) * np.log(1.0 - p_t)))
         nt_ll = float(-np.mean(y_nt * np.log(p_nt) + (1.0 - y_nt) * np.log(1.0 - p_nt)))
@@ -431,11 +450,13 @@ def compute_regime_and_transition_metrics(
         )
     else:
         y_t = np.asarray(
-            [float(target_observations[i].value or 0.0) for i in trans_idx], dtype=np.float64
+            _require_numeric_target_values(target_observations, trans_idx),
+            dtype=np.float64,
         )
         p_t = np.asarray([raw_predictions[i] for i in trans_idx], dtype=np.float64)
         y_nt = np.asarray(
-            [float(target_observations[i].value or 0.0) for i in nontrans_idx], dtype=np.float64
+            _require_numeric_target_values(target_observations, nontrans_idx),
+            dtype=np.float64,
         )
         p_nt = np.asarray([raw_predictions[i] for i in nontrans_idx], dtype=np.float64)
         t_cov: float | None = None

@@ -7,9 +7,14 @@ from collections.abc import Sequence
 
 import numpy as np
 
+from ml.features.enums import FeatureObservationStatus
 from ml.forecasting.enums import ForecastStatus
 from ml.monitoring.enums import DriftBinningMethod, MonitoringAlertSeverity
-from ml.monitoring.exceptions import MLMonitoringConfigError, MLMonitoringDataError
+from ml.monitoring.exceptions import (
+    MLMonitoringCausalityError,
+    MLMonitoringConfigError,
+    MLMonitoringDataError,
+)
 from ml.monitoring.models import (
     FeatureBaselineStats,
     FeatureDriftMetric,
@@ -30,14 +35,27 @@ __all__ = [
 ]
 
 
+def _deduplicate_observations(
+    observations: Sequence[MonitoringObservationInput],
+) -> list[MonitoringObservationInput]:
+    seen: set[str] = set()
+    unique: list[MonitoringObservationInput] = []
+    for obs in observations:
+        if obs.observation_id not in seen:
+            seen.add(obs.observation_id)
+            unique.append(obs)
+    return unique
+
+
 def _extract_finite_feature_arrays(
     observations: Sequence[MonitoringObservationInput],
     feature_id: str,
 ) -> tuple[np.ndarray, int, int]:
     """Return finite values array, valid count, and total count without dropping outliers."""
+    deduped = _deduplicate_observations(observations)
     vals: list[float] = []
-    tot = len(observations)
-    for obs in observations:
+    tot = len(deduped)
+    for obs in deduped:
         fv = obs.feature_vector
         if fv is None:
             continue
@@ -45,7 +63,19 @@ def _extract_finite_feature_arrays(
             fobs = fv.get(feature_id)
         except Exception:
             continue
-        if fobs.value is not None and math.isfinite(float(fobs.value)):
+        if (
+            fobs.available_at_utc is not None
+            and fobs.available_at_utc > fv.prediction_timestamp_utc
+        ):
+            raise MLMonitoringCausalityError(
+                f"Observation '{obs.observation_id}' feature '{feature_id}' "
+                "available_at_utc exceeds prediction_timestamp_utc."
+            )
+        if (
+            fobs.status == FeatureObservationStatus.VALID
+            and fobs.value is not None
+            and math.isfinite(float(fobs.value))
+        ):
             vals.append(float(fobs.value))
     return np.asarray(vals, dtype=np.float64), len(vals), tot
 
@@ -311,13 +341,14 @@ def evaluate_prediction_drift(
     thresholds: MonitoringThresholdConfig,
 ) -> PredictionDriftReport:
     """Monitor output shifts, abstention rates & interval widths separately from targets."""
-    tot = len(observations)
+    deduped = _deduplicate_observations(observations)
+    tot = len(deduped)
     preds: list[float] = []
     pos_cnt = 0
     widths: list[float] = []
     disagrees: list[float] = []
 
-    for obs in observations:
+    for obs in deduped:
         out = obs.forecast_output
         if (
             out is not None

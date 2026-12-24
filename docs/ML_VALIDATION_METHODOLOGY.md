@@ -108,18 +108,17 @@ Testing 50 feature sets $\times$ 10 hyperparameters $\times$ 4 horizons ($M = 2,
 
 ---
 
-## 6. Model Promotion & Retirement Gates (Summary Checklist)
+## 6. Model Promotion & Retirement Gates (Implemented Checklist)
 
-A model transitions `RESEARCH` -> `CANDIDATE` -> `VALIDATED` -> `PRODUCTION` ONLY if every gate passes cleanly:
+Within the 9-state governance lifecycle in `ml/registry/` (`REGISTERED -> TRAINED -> VALIDATION_PENDING -> VALIDATED -> CANDIDATE -> PROMOTED <-> SUSPENDED -> RETIRED`, or terminal `REJECTED`), entering `PROMOTED` (research/staging promotion ONLY; `is_live_trading_authorized=False` permanently) requires all implemented gates to pass cleanly:
 
 | Gate | Requirement | Enforced By |
 | :--- | :--- | :--- |
-| **G1: Causal Audit** | Zero violations in `detect_validation_leakage`, `audit_causal_view_boundary`, and AST boundary checks | `ml/validation` |
-| **G2: Baseline Dominance** | Beats naive persistence / EWMA / Ridge-Logistic baseline on primary out-of-sample metric across $\ge 70\%$ of walk-forward folds & pooled OOS test | `ml/validation` |
-| **G3: Tail & Calibration** | Calibrated `ECE` & Log-Loss / QLIKE / Pinball targets verified; for risk models, passes `evaluate_var_backtest` + `evaluate_es_calibration` | `ml/validation` + `backtesting.risk_validation` |
-| **G4: Multi-Testing** | Survives `compute_benjamini_hochberg_fdr(q=0.05)` across cumulative `M_trials` & `compute_block_bootstrap_ci` lower bound > baseline | `ml/validation` |
-| **G5: Holdout Receipt** | Single unpeeked evaluation on locked `HoldoutRegistry` partition passes within pre-registered tolerance of WF OOS score | `backtesting.validation.HoldoutRegistry` |
-| **G6: Shadow & Sign-Off** | Minimum 20 trading sessions in `SHADOW` runtime log with zero `BLOCKED_SCHEMA`/stability incidents + explicit human operator approval | `ml/registry` |
+| **G1: Causal Audit & Non-Synthetic Evidence** | Zero critical/high findings in `detect_validation_leakage` (`leakage_clean=True`), `holdout_touched=False`, `is_synthetic_data=False`, and `HISTORICAL_MARKET_DATA_EVALUATED` | `ml/validation` + `ml/registry` |
+| **G2: Baseline Dominance & Stability** | Beats naive persistence / EWMA / Ridge-Logistic baseline on primary out-of-sample metric across `>= min_fold_dominance_fraction` (default `0.60`) of walk-forward folds & pooled OOS test (`ValidationVerdict.PASS`) | `ml/validation` |
+| **G3: Tail & Calibration** | Calibrated `ECE` & interval `coverage_error` verified within `coverage_tolerance`; non-None regression interval coverage summary required | `ml/validation` + `ml/calibration` |
+| **G4: Multi-Testing** | Survives Benjamini-Yekutieli / Benjamini-Hochberg FDR control (`rejected_fdr=True` with positive mean loss differential) over Bartlett Newey-West HAC DM + HLN statistics | `ml/validation` |
+| **G5: Locked Holdout Quarantine** | Holdout data at or after `holdout_start_utc` stays strictly excluded during fitting, tuning, calibration, and walk-forward comparison (`holdout_touched=False`) | `ml/validation` + `backtesting.validation` |
 
 ---
 

@@ -97,7 +97,7 @@ def compute_gaussian_log_pdf_matrix(
     k = means.shape[0]
     log_pdfs = np.empty((n, k), dtype=np.float64)
     const = float(d) * math.log(2.0 * math.pi)
-    with np.errstate(all="raise"):
+    with np.errstate(divide="raise", over="raise", invalid="raise", under="ignore"):
         for c in range(k):
             cov_c = 0.5 * (covariances[c] + covariances[c].T)
             try:
@@ -204,6 +204,8 @@ def compute_stationary_distribution(
     eigvals, eigvecs = np.linalg.eig(transition_matrix.T)
     idx = int(np.argmin(np.abs(eigvals - 1.0)))
     vec = np.real(eigvecs[:, idx])
+    if float(np.sum(vec)) < 0.0:
+        vec = -vec
     vec = np.maximum(vec, 0.0)
     s_vec = float(np.sum(vec))
     if s_vec <= 0.0:
@@ -236,9 +238,15 @@ def compute_regime_diagnostics(
     if canonical_labels is not None:
         labels_order = tuple(canonical_labels)
     else:
+        canon_rank = {
+            CanonicalRegimeLabel.LOW_VOLATILITY: 0,
+            CanonicalRegimeLabel.NORMAL_VOLATILITY: 1,
+            CanonicalRegimeLabel.ELEVATED_VOLATILITY: 2,
+            CanonicalRegimeLabel.HIGH_VOLATILITY_STRESS: 3,
+        }
         seen = sorted(
             {r.canonical_label for r in valid_results if r.canonical_label is not None},
-            key=lambda lbl: lbl.value,
+            key=lambda lbl: (canon_rank.get(lbl, 99), lbl.value),
         )
         labels_order = tuple(seen) if seen else canonical_labels_for_k(3)
 

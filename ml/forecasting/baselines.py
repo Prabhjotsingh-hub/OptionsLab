@@ -232,6 +232,14 @@ def validate_inference_compatibility(
             )
         if regime_result.available_at_utc is not None and regime_result.available_at_utc > issue_ts:
             raise ForecastCausalityError("Regime available_at_utc exceeds forecast issue time.")
+        if (
+            meta.regime_model_artifact_id is not None
+            and regime_result.artifact_id != meta.regime_model_artifact_id
+        ):
+            raise ForecastSchemaMismatchError(
+                f"Regime artifact '{regime_result.artifact_id}' mismatches expected "
+                f"'{meta.regime_model_artifact_id}'."
+            )
 
     return (
         issue_ts,

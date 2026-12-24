@@ -14,7 +14,10 @@ from backtesting.validation.models import (
     InformationInterval,
     TemporalObservation,
 )
-from backtesting.validation.purging import apply_purging_and_embargo
+from backtesting.validation.purging import (
+    apply_purging_and_embargo,
+    compute_embargo_excluded_ids,
+)
 from ml.calibration.enums import CalibrationPartitionRole
 from ml.calibration.exceptions import (
     CalibrationCausalityError,
@@ -386,13 +389,23 @@ def split_chronological_calibration_windows(
         by_id[sid] for sid in pf_train.train_sample_ids if _has_label_by(by_id[sid], tr_end)
     )
 
-    # Stage B: Purge CALIBRATION_FIT (+ optional CALIBRATION_SELECT) against FINAL_EVALUATION
+    # Stage B: Enforce post-TRAIN embargo onto downstream candidates, include tr_end cleanly
+    downstream_all = [o for o in obs_all if o.observation_timestamp_utc >= tr_end]
+    post_train_embargoed = compute_embargo_excluded_ids(
+        protected_eval_end_utc=tr_end,
+        candidate_observations=downstream_all,
+        embargo_config=emb_cfg,
+    )
+    downstream_after_train_emb = [
+        o for o in downstream_all if o.sample_id not in post_train_embargoed
+    ]
+
     if cal_select_fraction > 0.0:
         b_cal = FoldBoundary(
             fold_index=1,
             fold_id="cal_split_fit_select_eval",
             mode=WalkForwardMode.EXPANDING,
-            train_start_utc=tr_end + timedelta(microseconds=1),
+            train_start_utc=tr_end,
             train_end_utc=cf_end,
             validation_start_utc=cf_end + gap,
             validation_end_utc=cs_end,
@@ -401,44 +414,88 @@ def split_chronological_calibration_windows(
         )
         pf_cal = apply_purging_and_embargo(
             boundary=b_cal,
-            observations=[o for o in obs_all if o.observation_timestamp_utc > tr_end],
+            observations=downstream_after_train_emb,
             boundary_mode=OverlapBoundaryMode.INCLUSIVE_ENDPOINTS,
             embargo_config=emb_cfg,
             enforce_train_end_label_cutoff=True,
+        )
+        post_cf_embargoed = compute_embargo_excluded_ids(
+            protected_eval_end_utc=cf_end,
+            candidate_observations=[
+                o for o in downstream_after_train_emb if o.observation_timestamp_utc >= cf_end
+            ],
+            embargo_config=emb_cfg,
+        )
+        post_cs_embargoed = compute_embargo_excluded_ids(
+            protected_eval_end_utc=cs_end,
+            candidate_observations=[
+                o for o in downstream_after_train_emb if o.observation_timestamp_utc >= cs_end
+            ],
+            embargo_config=emb_cfg,
         )
         cal_fit_samples = tuple(
             by_id[sid] for sid in pf_cal.train_sample_ids if _has_label_by(by_id[sid], cf_end)
         )
         cal_select_samples = tuple(
-            by_id[sid] for sid in pf_cal.validation_sample_ids if _has_label_by(by_id[sid], cs_end)
+            by_id[sid]
+            for sid in pf_cal.validation_sample_ids
+            if sid not in post_cf_embargoed and _has_label_by(by_id[sid], cs_end)
         )
-        final_eval_samples = tuple(by_id[sid] for sid in pf_cal.test_sample_ids)
+        final_eval_samples = tuple(
+            by_id[sid] for sid in pf_cal.test_sample_ids if sid not in post_cs_embargoed
+        )
         purged_cf = len(pf_cal.purged_train_sample_ids)
-        emb_cnt = len(pf_cal.embargoed_sample_ids)
+        cs_excluded_set = post_cf_embargoed | {
+            rec.sample_id
+            for rec in pf_cal.exclusion_records
+            if rec.partition_role.value == "EXCLUDED"
+            and rec.sample_id not in set(pf_cal.purged_train_sample_ids)
+            and rec.sample_id not in set(pf_cal.embargoed_sample_ids)
+            and rec.sample_id not in set(pf_cal.future_label_excluded_sample_ids)
+        }
+        purged_cs = len(cs_excluded_set)
+        emb_cnt = (
+            len(post_train_embargoed)
+            + len(post_cf_embargoed)
+            + len(post_cs_embargoed)
+            + len(pf_cal.embargoed_sample_ids)
+        )
     else:
         b_cal = FoldBoundary(
             fold_index=1,
             fold_id="cal_split_fit_eval",
             mode=WalkForwardMode.EXPANDING,
-            train_start_utc=tr_end + timedelta(microseconds=1),
+            train_start_utc=tr_end,
             train_end_utc=cf_end,
             test_start_utc=cf_end + gap,
             test_end_utc=ev_end,
         )
         pf_cal = apply_purging_and_embargo(
             boundary=b_cal,
-            observations=[o for o in obs_all if o.observation_timestamp_utc > tr_end],
+            observations=downstream_after_train_emb,
             boundary_mode=OverlapBoundaryMode.INCLUSIVE_ENDPOINTS,
             embargo_config=emb_cfg,
             enforce_train_end_label_cutoff=True,
+        )
+        post_cf_embargoed = compute_embargo_excluded_ids(
+            protected_eval_end_utc=cf_end,
+            candidate_observations=[
+                o for o in downstream_after_train_emb if o.observation_timestamp_utc >= cf_end
+            ],
+            embargo_config=emb_cfg,
         )
         cal_fit_samples = tuple(
             by_id[sid] for sid in pf_cal.train_sample_ids if _has_label_by(by_id[sid], cf_end)
         )
         cal_select_samples = ()
-        final_eval_samples = tuple(by_id[sid] for sid in pf_cal.test_sample_ids)
+        final_eval_samples = tuple(
+            by_id[sid] for sid in pf_cal.test_sample_ids if sid not in post_cf_embargoed
+        )
         purged_cf = len(pf_cal.purged_train_sample_ids)
-        emb_cnt = len(pf_cal.embargoed_sample_ids)
+        purged_cs = 0
+        emb_cnt = (
+            len(post_train_embargoed) + len(post_cf_embargoed) + len(pf_cal.embargoed_sample_ids)
+        )
 
     return ChronologicalCalibrationSplit(
         train_samples=train_samples,
@@ -448,6 +505,6 @@ def split_chronological_calibration_windows(
         holdout_quarantined_count=holdout_quarantined,
         purged_train_count=len(pf_train.purged_train_sample_ids),
         purged_cal_fit_count=purged_cf,
-        purged_cal_select_count=len(pf_cal.future_label_excluded_sample_ids),
+        purged_cal_select_count=purged_cs,
         embargoed_count=emb_cnt,
     )

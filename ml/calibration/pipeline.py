@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
@@ -410,7 +411,14 @@ def fit_regime_conditioned_classification_calibrator(
     """Fit unconditional + causal forward-filtered regime-stratified classifier calibrators."""
     if len(samples) != len(raw_probabilities):
         raise CalibrationValidationError("samples length must equal raw_probabilities length.")
-    y_vals = [float(s.target_observation.value or 0.0) for s in samples]
+    y_vals: list[float] = []
+    for i, s in enumerate(samples):
+        val = s.target_observation.value
+        if val is None or s.target_observation.status != TargetObservationStatus.VALID:
+            raise CalibrationValidationError(
+                f"Sample at index {i} lacks VALID numeric target value."
+            )
+        y_vals.append(float(val))
     uncond = fit_classification_calibrator(
         raw_probabilities=raw_probabilities,
         true_labels=y_vals,
@@ -500,7 +508,14 @@ def fit_regime_conditioned_interval_calibrator(
     """Fit unconditional + causal forward-filtered regime-stratified interval calibrators."""
     if len(samples) != len(raw_predictions):
         raise CalibrationValidationError("samples length must equal raw_predictions length.")
-    y_vals = [float(s.target_observation.value or 0.0) for s in samples]
+    y_vals: list[float] = []
+    for i, s in enumerate(samples):
+        val = s.target_observation.value
+        if val is None or s.target_observation.status != TargetObservationStatus.VALID:
+            raise CalibrationValidationError(
+                f"Sample at index {i} lacks VALID numeric target value."
+            )
+        y_vals.append(float(val))
     uncond = fit_interval_calibrator(
         raw_predictions=raw_predictions,
         true_targets=y_vals,
@@ -918,9 +933,17 @@ def run_calibrated_walk_forward_evaluation(
     eligible: list[AlignedTrainingSample] = []
     by_id: dict[str, AlignedTrainingSample] = {}
     t_obs: list[TemporalObservation] = []
+    detected_synth = False
 
     for s in dataset.samples:
         tgt = s.target_observation
+        for fid in dataset.feature_ids:
+            if s.feature_vector.get(fid).provenance.is_synthetic_source:
+                detected_synth = True
+        if tgt.provenance.is_synthetic_source:
+            detected_synth = True
+        if s.regime_result is not None and s.regime_result.provenance.is_synthetic_source:
+            detected_synth = True
         if tgt.status != TargetObservationStatus.VALID or tgt.label_available_at_utc is None:
             continue
         if not all(
@@ -944,6 +967,12 @@ def run_calibrated_walk_forward_evaluation(
             )
         )
 
+    if is_synthetic_data is False and detected_synth:
+        raise CalibrationValidationError(
+            "Dataset provenance reports synthetic sources; cannot set is_synthetic_data=False."
+        )
+    eff_synth = detected_synth or is_synthetic_data
+
     schedule = generate_walk_forward_folds(observations=t_obs, config=walk_forward_config)
     is_binary = dataset.target_spec.unit == TargetUnit.BINARY_CLASS
 
@@ -954,6 +983,7 @@ def run_calibrated_walk_forward_evaluation(
     pooled_intervals: list[PredictionIntervalOutput] = []
     pooled_reg_tgts: list[TargetObservation] = []
     pooled_regimes: list[RegimeInferenceResult] = []
+    seen_test_ts: set[datetime] = set()
 
     for fold in schedule.folds:
         fold_dev: list[AlignedTrainingSample] = []
@@ -966,6 +996,12 @@ def run_calibrated_walk_forward_evaluation(
         n_dev = len(fold_dev)
         if n_dev < 30 or not test_samples:
             continue
+        fold_te_ts = {s.target_observation.issue_timestamp_utc for s in test_samples}
+        if seen_test_ts & fold_te_ts:
+            raise CalibrationValidationError(
+                f"Overlapping outer test folds detected in fold '{fold.boundary.fold_id}'."
+            )
+        seen_test_ts.update(fold_te_ts)
 
         # Inside outer fold D_train, partition chronologically into:
         # T_fit (model training & inner tuning) -> Cal_fit -> Cal_select (binary)
@@ -1091,6 +1127,38 @@ def run_calibrated_walk_forward_evaluation(
                 hmm_art, te_fvs, burn_in_vectors=post_cf_fvs, enforce_causal_training_boundary=True
             )
             hmm_te_regs = list(te_reg_ser.results)
+        elif use_regime_conditional_calibration or all(
+            s.regime_result is not None for s in test_samples
+        ):
+
+            def _checked_pre_regs(
+                sub_samples: Sequence[AlignedTrainingSample],
+                cutoff: datetime,
+            ) -> list[RegimeInferenceResult]:
+                out_r: list[RegimeInferenceResult] = []
+                for s in sub_samples:
+                    rr = s.regime_result
+                    assert rr is not None
+                    if not rr.is_forward_filtered:
+                        raise CalibrationCausalityError(
+                            "Precomputed regime input must be forward-filtered."
+                        )
+                    if (
+                        rr.provenance.training_end_utc is not None
+                        and rr.provenance.training_end_utc > cutoff
+                    ):
+                        raise CalibrationCausalityError(
+                            "Precomputed regime training_end_utc exceeds fold cutoff."
+                        )
+                    out_r.append(rr)
+                return out_r
+
+            if all(s.regime_result is not None for s in test_samples):
+                hmm_te_regs = _checked_pre_regs(test_samples, t_fit_cutoff)
+            if all(s.regime_result is not None for s in cal_fit_samples):
+                hmm_cf_regs = _checked_pre_regs(cal_fit_samples, t_fit_cutoff)
+            if cs_fvs and all(s.regime_result is not None for s in cal_sel_samples):
+                hmm_cs_regs = _checked_pre_regs(cal_sel_samples, t_fit_cutoff)
 
         chosen_cfg = model_config
         if search_grid is not None:
@@ -1130,20 +1198,30 @@ def run_calibrated_walk_forward_evaluation(
             ewma_burn_in_vectors=ewma_burn_cf,
             enforce_causal_training_boundary=True,
         )
-        cf_preds = [
-            float(o.point_prediction)
-            for o in cf_ser.outputs
+        cf_valid_idx = [
+            i
+            for i, o in enumerate(cf_ser.outputs)
             if o.status == ForecastStatus.VALID and o.point_prediction is not None
         ]
+        if not cf_valid_idx:
+            raise CalibrationValidationError(
+                f"Zero VALID calibration-fit outputs in fold '{fold.boundary.fold_id}'."
+            )
+        cf_samples_v = [cal_fit_samples[i] for i in cf_valid_idx]
+        cf_regs_v = [hmm_cf_regs[i] for i in cf_valid_idx] if hmm_cf_regs is not None else None
+        cf_preds = [
+            float(cf_ser.outputs[i].point_prediction)  # type: ignore[arg-type]
+            for i in cf_valid_idx
+        ]
         cf_ys = [
-            float(s.target_observation.value or 0.0)
-            for s, o in zip(cal_fit_samples, cf_ser.outputs, strict=True)
-            if o.status == ForecastStatus.VALID
+            float(val)
+            for i in cf_valid_idx
+            if (val := cal_fit_samples[i].target_observation.value) is not None
         ]
         cf_meta = build_calibration_partition_metadata(
             partition_id=f"{evaluation_id}_f{fold.boundary.fold_index}_cal_fit",
             role=CalibrationPartitionRole.CALIBRATION_FIT,
-            samples=cal_fit_samples,
+            samples=cf_samples_v,
             model_metadata=base_art.metadata,
             dataset_target_spec=dataset.target_spec,
         )
@@ -1168,20 +1246,29 @@ def run_calibrated_walk_forward_evaluation(
                     ewma_burn_in_vectors=ewma_burn_cs,
                     enforce_causal_training_boundary=True,
                 )
-                cs_preds = [
-                    float(o.point_prediction)
-                    for o in cs_ser.outputs
+                cs_valid_idx = [
+                    i
+                    for i, o in enumerate(cs_ser.outputs)
                     if o.status == ForecastStatus.VALID and o.point_prediction is not None
                 ]
+                if not cs_valid_idx:
+                    raise CalibrationValidationError(
+                        f"Zero VALID calibration-select outputs in fold '{fold.boundary.fold_id}'."
+                    )
+                cs_samples_v = [cal_sel_samples[i] for i in cs_valid_idx]
+                cs_preds = [
+                    float(cs_ser.outputs[i].point_prediction)  # type: ignore[arg-type]
+                    for i in cs_valid_idx
+                ]
                 cs_ys = [
-                    float(s.target_observation.value or 0.0)
-                    for s, o in zip(cal_sel_samples, cs_ser.outputs, strict=True)
-                    if o.status == ForecastStatus.VALID
+                    float(val)
+                    for i in cs_valid_idx
+                    if (val := cal_sel_samples[i].target_observation.value) is not None
                 ]
                 cs_meta = build_calibration_partition_metadata(
                     partition_id=f"{evaluation_id}_f{fold.boundary.fold_index}_cal_sel",
                     role=CalibrationPartitionRole.CALIBRATION_SELECT,
-                    samples=cal_sel_samples,
+                    samples=cs_samples_v,
                     model_metadata=base_art.metadata,
                     dataset_target_spec=dataset.target_spec,
                 )
@@ -1210,26 +1297,45 @@ def run_calibrated_walk_forward_evaluation(
                     partition_metadata=cf_meta,
                     method=fallback_m,
                 )
-            if use_regime_conditional_calibration and hmm_cf_regs is not None:
+                if (
+                    cls_cal.method == ClassificationCalibrationMethod.SIGMOID_PLATT
+                    and cls_cal.sigmoid_params is not None
+                    and cls_cal.sigmoid_params.non_positive_slope_warning
+                    and ClassificationCalibrationMethod.IDENTITY in candidate_classifier_methods
+                ):
+                    cls_cal = fit_classification_calibrator(
+                        raw_probabilities=cf_preds,
+                        true_labels=cf_ys,
+                        model_metadata=base_art.metadata,
+                        partition_metadata=cf_meta,
+                        method=ClassificationCalibrationMethod.IDENTITY,
+                    )
+            if use_regime_conditional_calibration and cf_regs_v is not None:
                 reg_cls_cal = fit_regime_conditioned_classification_calibrator(
-                    samples=cal_fit_samples,
+                    samples=cf_samples_v,
                     raw_probabilities=cf_preds,
-                    regime_results=hmm_cf_regs,
+                    regime_results=cf_regs_v,
                     model_metadata=base_art.metadata,
                     partition_metadata=cf_meta,
                     method=cls_cal.method,
                     min_regime_samples=min_regime_samples,
                 )
         else:
-            cf_scales = (
-                [
-                    float(s.feature_vector.get(local_scale_feature_id).value or 1e-4)
-                    for s in cal_fit_samples
-                ]
-                if local_scale_feature_id is not None
+            if (
+                local_scale_feature_id is not None
                 and interval_method == RegressionUncertaintyMethod.SPLIT_CONFORMAL_LOCALLY_WEIGHTED
-                else None
-            )
+            ):
+                cf_scales_list: list[float] = []
+                for s in cf_samples_v:
+                    fval = s.feature_vector.get(local_scale_feature_id).value
+                    if fval is None:
+                        raise CalibrationValidationError(
+                            f"Missing numeric local_scale feature '{local_scale_feature_id}'."
+                        )
+                    cf_scales_list.append(float(fval))
+                cf_scales: list[float] | None = cf_scales_list
+            else:
+                cf_scales = None
             int_cal = fit_interval_calibrator(
                 raw_predictions=cf_preds,
                 true_targets=cf_ys,
@@ -1239,11 +1345,11 @@ def run_calibrated_walk_forward_evaluation(
                 nominal_coverage=nominal_coverage,
                 local_scales=cf_scales,
             )
-            if use_regime_conditional_calibration and hmm_cf_regs is not None:
+            if use_regime_conditional_calibration and cf_regs_v is not None:
                 reg_int_cal = fit_regime_conditioned_interval_calibrator(
-                    samples=cal_fit_samples,
+                    samples=cf_samples_v,
                     raw_predictions=cf_preds,
-                    regime_results=hmm_cf_regs,
+                    regime_results=cf_regs_v,
                     model_metadata=base_art.metadata,
                     partition_metadata=cf_meta,
                     method=interval_method,
@@ -1252,15 +1358,21 @@ def run_calibrated_walk_forward_evaluation(
                     min_regime_samples=min_regime_samples,
                 )
 
-        te_scales = (
-            [
-                float(s.feature_vector.get(local_scale_feature_id).value or 1e-4)
-                for s in test_samples
-            ]
-            if local_scale_feature_id is not None
+        if (
+            local_scale_feature_id is not None
             and interval_method == RegressionUncertaintyMethod.SPLIT_CONFORMAL_LOCALLY_WEIGHTED
-            else None
-        )
+        ):
+            te_scales_list: list[float] = []
+            for s in test_samples:
+                fval = s.feature_vector.get(local_scale_feature_id).value
+                if fval is None:
+                    raise CalibrationValidationError(
+                        f"Missing numeric local_scale feature '{local_scale_feature_id}'."
+                    )
+                te_scales_list.append(float(fval))
+            te_scales: list[float] | None = te_scales_list
+        else:
+            te_scales = None
         cal_te_ser = predict_calibrated_forecast_series(
             base_art,
             te_fvs,
@@ -1348,6 +1460,6 @@ def run_calibrated_walk_forward_evaluation(
         classification_comparison=cls_comp,
         uncertainty_evaluation=unc_eval,
         holdout_touched=False,
-        is_synthetic_data=is_synthetic_data,
+        is_synthetic_data=eff_synth,
         report_checksum_sha256=rep_chk,
     )

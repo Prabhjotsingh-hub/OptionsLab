@@ -15,6 +15,7 @@ from backtesting.validation.statistics import (
     compute_block_bootstrap_ci,
 )
 from core.pricing import standard_normal_cdf
+from ml.targets.enums import TargetUnit
 from ml.validation.enums import HACWeightingKernel, LossDifferentialFunction
 from ml.validation.exceptions import MLValidationStatisticalError
 from ml.validation.models import (
@@ -48,21 +49,33 @@ def student_t_two_sided_pvalue(t_stat: float, df: int) -> float:
         return min(max(2.0 * (1.0 - cdf_val), 0.0), 1.0)
 
     # Half CDF integral from 0 to |t| via theta = arctan(x / sqrt(df)):
-    # I = (1 / (sqrt(df) * B(0.5, df/2))) * int_0^{theta_0} cos^(df - 1)(u) du * sqrt(df)
-    #   = (1 / B(0.5, df/2)) * int_0^{theta_0} cos^(df - 1)(u) du
+    # Avoid catastrophic cancellation in (1 - 2 * half_tail_mass) when |t| is large
+    # by integrating the complementary tail [theta_0, pi/2] directly when theta_0 > pi/4.
     theta_0 = math.atan(t_abs / math.sqrt(float(df)))
     n_steps = 800  # must be even for Simpson quadrature; 800 panels -> < 1e-12 error
-    h = theta_0 / float(n_steps)
     power = float(df - 1)
-    acc: float = float(math.cos(0.0) ** power) + float(math.cos(theta_0) ** power)
+    log_beta_half = (
+        math.lgamma(0.5) + math.lgamma(0.5 * float(df)) - math.lgamma(0.5 * float(df + 1))
+    )
+    if theta_0 > (0.25 * math.pi):
+        half_pi = 0.5 * math.pi
+        h = (half_pi - theta_0) / float(n_steps)
+        acc = float(math.cos(theta_0) ** power) + float(math.cos(half_pi) ** power)
+        for k in range(1, n_steps):
+            uk = theta_0 + float(k) * h
+            coeff = 4.0 if (k % 2 == 1) else 2.0
+            acc += coeff * float(math.cos(uk) ** power)
+        tail_integral = (h / 3.0) * acc
+        two_sided = 2.0 * tail_integral / math.exp(log_beta_half)
+        return float(min(max(two_sided, 0.0), 1.0))
+
+    h = theta_0 / float(n_steps)
+    acc = float(math.cos(0.0) ** power) + float(math.cos(theta_0) ** power)
     for k in range(1, n_steps):
         uk = float(k) * h
         coeff = 4.0 if (k % 2 == 1) else 2.0
         acc += coeff * float(math.cos(uk) ** power)
     integral = (h / 3.0) * acc
-    log_beta_half = (
-        math.lgamma(0.5) + math.lgamma(0.5 * float(df)) - math.lgamma(0.5 * float(df + 1))
-    )
     half_tail_mass = integral / math.exp(log_beta_half)
     # P(|T| >= |t|) = 1 - 2 * half_tail_mass
     return float(min(max(1.0 - 2.0 * half_tail_mass, 0.0), 1.0))
@@ -73,6 +86,7 @@ def compute_pointwise_loss_vector(
     predictions: Sequence[float],
     targets: Sequence[float],
     loss_function: LossDifferentialFunction,
+    target_unit: TargetUnit | None = None,
     interval_lows: Sequence[float] | None = None,
     interval_highs: Sequence[float] | None = None,
     nominal_coverage: float = 0.90,
@@ -88,9 +102,15 @@ def compute_pointwise_loss_vector(
     if loss_function == LossDifferentialFunction.ABSOLUTE_ERROR:
         return np.abs(yp - yt)
     if loss_function == LossDifferentialFunction.QLIKE:
-        # Assume predictions & targets represent annualized volatility (positive > floor)
-        rv_t = np.maximum(yt * yt, 1e-16)
-        rv_p = np.maximum(yp * yp, 1e-16)
+        if target_unit == TargetUnit.ANNUALIZED_VARIANCE:
+            rv_t = np.maximum(yt, 1e-16)
+            rv_p = np.maximum(yp, 1e-16)
+        elif target_unit == TargetUnit.LOG_VARIANCE:
+            rv_t = np.exp(np.clip(yt, -50.0, 50.0))
+            rv_p = np.exp(np.clip(yp, -50.0, 50.0))
+        else:
+            rv_t = np.maximum(yt * yt, 1e-16)
+            rv_p = np.where(yp > 1e-8, np.maximum(yp * yp, 1e-16), 1e-16)
         ratio = rv_t / rv_p
         return ratio - np.log(ratio) - 1.0
     if loss_function == LossDifferentialFunction.BRIER_SCORE:
@@ -163,7 +183,7 @@ def compute_diebold_mariano_test(
     ci_lo: float | None = None
     ci_hi: float | None = None
     if n >= 4:
-        dec_diffs = [Decimal(f"{float(x):.10f}") for x in d]
+        dec_diffs = [Decimal(f"{float(x):.15e}") for x in d]
         boot = compute_block_bootstrap_ci(
             periodic_returns=dec_diffs,
             method=BootstrapMethod.STATIONARY_GEOMETRIC,
@@ -325,7 +345,11 @@ def apply_multiple_comparison_control(
     pairs = [
         (
             r.hypothesis_id,
-            Decimal(f"{min(max(r.one_sided_improvement_p_value or 1.0, 0.0), 1.0):.15e}"),
+            Decimal(
+                f"{1.0:.15e}"
+                if r.one_sided_improvement_p_value is None
+                else f"{min(max(r.one_sided_improvement_p_value, 0.0), 1.0):.15e}"
+            ),
         )
         for r in valid
     ]

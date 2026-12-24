@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from types import MappingProxyType
@@ -55,6 +56,15 @@ __all__ = [
 
 _MIN_UTC = datetime(1970, 1, 1, tzinfo=UTC)
 _MAX_UTC = datetime(2100, 1, 1, tzinfo=UTC)
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
+
+
+def _m_sha256(value: object, field_name: str) -> str:
+    if not isinstance(value, str) or not _SHA256_RE.match(value):
+        raise MLMonitoringConfigError(
+            f"{field_name} must be a 64-character lowercase SHA-256 hex digest."
+        )
+    return value
 
 
 def _m_text(value: object, field_name: str, *, max_len: int = 512) -> str:
@@ -303,6 +313,16 @@ class MonitoringBaseline(BaseModel):
     def _v_bids(cls, value: object, info: Any) -> str:
         return validate_registry_identifier(value, str(info.field_name))
 
+    @field_validator("baseline_version", mode="before")
+    @classmethod
+    def _v_bver(cls, value: object) -> str:
+        return _m_text(value, "baseline_version", max_len=64)
+
+    @field_validator("baseline_checksum_sha256", mode="before")
+    @classmethod
+    def _v_bsha(cls, value: object) -> str:
+        return _m_sha256(value, "baseline_checksum_sha256")
+
     @field_validator("feature_versions", mode="before")
     @classmethod
     def _v_fvs(cls, value: object) -> Mapping[str, str]:
@@ -350,6 +370,18 @@ class MonitoringBaseline(BaseModel):
             raise MLMonitoringConfigError("horizon_bars mismatches target_spec.horizon_bars.")
         if self.reference_sample_count < 5:
             raise MLMonitoringConfigError("reference_sample_count must be >= 5.")
+        if set(self.feature_versions.keys()) != set(self.feature_ids):
+            raise MLMonitoringConfigError(
+                "feature_versions keys must match MonitoringBaseline feature_ids."
+            )
+        if set(self.feature_stats.keys()) != set(self.feature_ids):
+            raise MLMonitoringConfigError(
+                "feature_stats keys must match MonitoringBaseline feature_ids."
+            )
+        if DataOrigin.SYNTHETIC in self.source_data_origins and not self.is_synthetic_data:
+            raise MLMonitoringConfigError(
+                "MonitoringBaseline with DataOrigin.SYNTHETIC must keep is_synthetic_data=True."
+            )
         return self
 
 
@@ -612,10 +644,19 @@ class MonitoringReport(BaseModel):
     def _v_ts(cls, value: object, info: Any) -> datetime:
         return _m_utc(value, str(info.field_name))
 
+    @field_validator("baseline_checksum_sha256", "report_checksum_sha256", mode="before")
+    @classmethod
+    def _v_rshas(cls, value: object, info: Any) -> str:
+        return _m_sha256(value, str(info.field_name))
+
     @model_validator(mode="after")
     def _v_rep(self) -> MonitoringReport:
         if self.current_window_end_utc < self.current_window_start_utc:
             raise MLMonitoringConfigError(
                 "current_window_end_utc cannot precede current_window_start_utc."
+            )
+        if DataOrigin.SYNTHETIC in self.source_data_origins and not self.is_synthetic_data:
+            raise MLMonitoringConfigError(
+                "MonitoringReport with DataOrigin.SYNTHETIC must keep is_synthetic_data=True."
             )
         return self
