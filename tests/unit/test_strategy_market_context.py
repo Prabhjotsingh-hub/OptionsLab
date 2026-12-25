@@ -1101,6 +1101,7 @@ def test_stage_12_2_ast_architecture_and_dependency_boundaries() -> None:
         "context.py",
         "universe.py",
         "generator.py",
+        "evaluator.py",
     }
     assert {p.name for p in py_files} == allowed_names
 
@@ -1117,7 +1118,6 @@ def test_stage_12_2_ast_architecture_and_dependency_boundaries() -> None:
     }
     forbidden_prefixes = (
         "app.",
-        "strategy.evaluator",
         "strategy.portfolio_overlay",
         "strategy.ranking",
         "strategy.explainer",
@@ -1134,7 +1134,7 @@ def test_stage_12_2_ast_architecture_and_dependency_boundaries() -> None:
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    assert alias.name not in forbidden_modules
+                    assert alias.name.split(".", 1)[0] not in forbidden_modules
                     assert not alias.name.startswith(forbidden_prefixes)
             elif isinstance(node, ast.ImportFrom) and node.module is not None:
                 root_pkg = node.module.split(".", 1)[0]

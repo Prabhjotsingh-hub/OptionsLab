@@ -6,6 +6,8 @@ from enum import StrEnum
 
 __all__ = [
     "EpistemicOriginTag",
+    "EvaluationMetricStatus",
+    "EvaluationStatus",
     "ExpirySelectionMode",
     "LiquidityAssessmentStatus",
     "MarginAssessmentStatus",
@@ -233,3 +235,22 @@ class StrategyValidationVerdict(StrEnum):
     FAIL_UNVALIDATED_ML_DEPENDENCY = "FAIL_UNVALIDATED_ML_DEPENDENCY"
     FAIL_LEAKAGE_DETECTED = "FAIL_LEAKAGE_DETECTED"
     SYNTHETIC_FIXTURE_ONLY = "SYNTHETIC_FIXTURE_ONLY"
+
+
+class EvaluationMetricStatus(StrEnum):
+    """Availability and epistemic reliability status for a single evaluation metric."""
+
+    AVAILABLE = "AVAILABLE"
+    UNAVAILABLE = "UNAVAILABLE"
+    UNSUPPORTED = "UNSUPPORTED"
+    DEGRADED_PROXY = "DEGRADED_PROXY"
+    FAILED = "FAILED"
+
+
+class EvaluationStatus(StrEnum):
+    """Overall evaluation outcome status for a strategy candidate."""
+
+    EVALUATED = "EVALUATED"
+    EVALUATED_WITH_WARNINGS = "EVALUATED_WITH_WARNINGS"
+    REJECTED = "REJECTED"
+    FAILED = "FAILED"

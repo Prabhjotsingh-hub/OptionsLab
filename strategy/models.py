@@ -16,13 +16,14 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SerializationInfo,
     field_serializer,
     field_validator,
     model_validator,
 )
 
 from backtesting.accounting.models import MarginRequirementSnapshot
-from backtesting.execution.enums import OrderSide
+from backtesting.execution.enums import FreezeQuantityPolicy, OrderSide
 from backtesting.execution.fees import TransactionCostBreakdown
 from backtesting.execution.models import (
     ExecutionPolicyConfig,
@@ -31,17 +32,22 @@ from backtesting.execution.models import (
 )
 from core.enums import (
     AssetCategory,
+    BoundStatus,
     DataQualityStatus,
     ExerciseStyle,
     OptionType,
     PositionDirection,
+    ProbabilityMeasure,
     SettlementType,
     TradingSessionStatus,
 )
 from core.exceptions import DomainValidationError
 from core.models.asset import UnderlyingAsset
 from core.models.option import OptionContract
+from core.models.risk import StrategyGreeksSummary
+from core.models.scenario import ScenarioGridResult
 from core.models.strategy import Strategy
+from core.models.strategy_payoff import StrategyPayoffReport
 from core.models.volatility import VolatilitySkewResult, VolatilitySurface
 from core.validators import (
     calculation_decimal_context,
@@ -68,12 +74,15 @@ from ml.targets.enums import TargetUnit
 from ml.validation.enums import EmpiricalValidationStatus, ValidationVerdict
 from strategy.enums import (
     EpistemicOriginTag,
+    EvaluationMetricStatus,
+    EvaluationStatus,
     ExpirySelectionMode,
     LiquidityAssessmentStatus,
     MarginAssessmentStatus,
     MarketContextStatus,
     OperatingMode,
     PayoffRiskProfile,
+    PhysicalDistributionSource,
     RejectionReasonCode,
     StrategyFamily,
     StrategySupportLevel,
@@ -85,6 +94,7 @@ from strategy.exceptions import (
     StrategyConstructionError,
     StrategyContextError,
     StrategyDataProvenanceError,
+    StrategyEvaluationError,
     StrategyRankingError,
     StrategyResourceLimitError,
     StrategyValidationError,
@@ -103,19 +113,27 @@ __all__ = [
     "MAX_STRATEGY_TEXT_LENGTH",
     "STRATEGY_SCHEMA_VERSION",
     "CandidateGenerationResult",
+    "CapitalAndRiskSummary",
     "CashSecuredPutCollateralSpec",
     "ChainContractQuote",
     "ChainQuoteUniverse",
+    "CostAndFrictionSummary",
     "ExpirySelectionConfig",
     "ForecastDistributionInput",
     "InvalidationTrigger",
     "MarketContextSnapshot",
+    "MeasuredMetricValue",
     "ModelProvenanceSummary",
+    "ProbabilityMeasureMetadata",
     "ProvenanceAttestation",
     "RankingWeightSpec",
     "RecommendationEligibilityResult",
+    "RiskNeutralBenchmarkProxy",
     "StrategyArchetypeSpec",
     "StrategyCandidateSpec",
+    "StrategyEvaluationBatchResult",
+    "StrategyEvaluationConfig",
+    "StrategyEvaluationMetrics",
     "StrategyFreshnessConfig",
     "StrategyGenerationConfig",
     "StrategyLegSpec",
@@ -2778,4 +2796,1005 @@ class CandidateGenerationResult(BaseModel):
             raise StrategyValidationError(
                 "was_truncated_by_resource_limit=True requires resource_limit_reason."
             )
+        return self
+
+
+class StrategyEvaluationConfig(BaseModel):
+    """Configuration controlling Stage 12.4 physical, BSM, friction & stress evaluation."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    evaluation_horizon_days: int | None = None
+    allow_horizon_scaling: bool = False
+    allow_theoretical_gbm_fallback: bool = False
+    allow_empirical_historical_distribution: bool = True
+    min_historical_return_observations: int = 30
+    physical_tail_student_t_df: int = 5
+    mc_paths: int = 2_000
+    random_seed: int = 42
+    leverage_beta: Decimal = Decimal("-0.50")
+    vol_floor: Decimal = Decimal("0.01")
+    vol_cap: Decimal = Decimal("3.00")
+    include_long_itm_exercise_stt: bool = True
+    physical_delivery_fee_rate: Decimal = Decimal("0")
+    require_dividend_free_window: bool = True
+    has_known_ex_dividend_in_window: bool = False
+    gap_spot_shocks_pct: tuple[Decimal, ...] = (
+        Decimal("-0.20"),
+        Decimal("-0.15"),
+        Decimal("-0.10"),
+        Decimal("0.10"),
+        Decimal("0.15"),
+        Decimal("0.20"),
+    )
+    gap_vol_shocks_rel: tuple[Decimal, ...] = (Decimal("-0.35"), Decimal("0.50"))
+    max_candidates_per_batch: int = 500
+    fail_on_invalid_candidate: bool = False
+    exit_freeze_policy: FreezeQuantityPolicy = FreezeQuantityPolicy.REJECT_ABOVE_FREEZE
+
+    @field_validator("evaluation_horizon_days", mode="before")
+    @classmethod
+    def _v_eval_h(cls, value: object) -> int | None:
+        if value is None:
+            return None
+        return _s_int(value, "evaluation_horizon_days", minimum=1, maximum=3650)
+
+    @field_validator("min_historical_return_observations", mode="before")
+    @classmethod
+    def _v_min_hist(cls, value: object) -> int:
+        return _s_int(value, "min_historical_return_observations", minimum=5, maximum=5_000)
+
+    @field_validator("physical_tail_student_t_df", mode="before")
+    @classmethod
+    def _v_df(cls, value: object) -> int:
+        return _s_int(value, "physical_tail_student_t_df", minimum=3, maximum=100)
+
+    @field_validator("mc_paths", mode="before")
+    @classmethod
+    def _v_mc(cls, value: object) -> int:
+        return _s_int(value, "mc_paths", minimum=100, maximum=10_000)
+
+    @field_validator("random_seed", mode="before")
+    @classmethod
+    def _v_seed(cls, value: object) -> int:
+        return _s_int(value, "random_seed", minimum=0, maximum=2_147_483_647)
+
+    @field_validator("max_candidates_per_batch", mode="before")
+    @classmethod
+    def _v_max_cands(cls, value: object) -> int:
+        return _s_int(value, "max_candidates_per_batch", minimum=1, maximum=5_000)
+
+    @field_validator(
+        "allow_horizon_scaling",
+        "allow_theoretical_gbm_fallback",
+        "allow_empirical_historical_distribution",
+        "include_long_itm_exercise_stt",
+        "require_dividend_free_window",
+        "has_known_ex_dividend_in_window",
+        "fail_on_invalid_candidate",
+        mode="before",
+    )
+    @classmethod
+    def _v_bools(cls, value: object, info: Any) -> bool:
+        return _s_bool(value, str(info.field_name))
+
+    @field_validator("exit_freeze_policy", mode="before")
+    @classmethod
+    def _v_efreeze(cls, value: object) -> FreezeQuantityPolicy:
+        return _s_enum(value, FreezeQuantityPolicy, "exit_freeze_policy")
+
+    @field_validator("leverage_beta", mode="before")
+    @classmethod
+    def _v_lev(cls, value: object) -> Decimal:
+        val = _s_dec(value, "leverage_beta")
+        if val < Decimal("-5") or val > _ZERO:
+            raise StrategyValidationError(f"leverage_beta must lie in [-5, 0]; received {val}.")
+        return val
+
+    @field_validator("vol_floor", "vol_cap", mode="before")
+    @classmethod
+    def _v_vols(cls, value: object, info: Any) -> Decimal:
+        val = _s_pos_dec(value, str(info.field_name))
+        if val > Decimal("10"):
+            raise StrategyValidationError(f"{info.field_name} cannot exceed 10.0; received {val}.")
+        return val
+
+    @field_validator("physical_delivery_fee_rate", mode="before")
+    @classmethod
+    def _v_pdeliv(cls, value: object) -> Decimal:
+        val = _s_non_neg_dec(value, "physical_delivery_fee_rate")
+        if val > Decimal("0.05"):
+            raise StrategyValidationError("physical_delivery_fee_rate cannot exceed 0.05 (5%).")
+        return val
+
+    @field_validator("gap_spot_shocks_pct", mode="before")
+    @classmethod
+    def _v_spot_shocks(cls, value: object) -> tuple[Decimal, ...]:
+        raw = _s_seq(value, "gap_spot_shocks_pct", max_items=25)
+        if not raw:
+            raise StrategyValidationError("gap_spot_shocks_pct cannot be empty.")
+        cleaned = [_s_dec(x, "gap_spot_shocks_pct") for x in raw]
+        for x in cleaned:
+            if x <= Decimal("-1") or x > Decimal("5"):
+                raise StrategyValidationError(f"gap_spot_shocks_pct entry {x} must lie in (-1, 5].")
+        if len(set(cleaned)) != len(cleaned):
+            raise StrategyValidationError("gap_spot_shocks_pct entries must be distinct.")
+        return tuple(cleaned)
+
+    @field_validator("gap_vol_shocks_rel", mode="before")
+    @classmethod
+    def _v_vol_shocks(cls, value: object) -> tuple[Decimal, ...]:
+        raw = _s_seq(value, "gap_vol_shocks_rel", max_items=10)
+        if not raw:
+            raise StrategyValidationError("gap_vol_shocks_rel cannot be empty.")
+        cleaned = [_s_dec(x, "gap_vol_shocks_rel") for x in raw]
+        for x in cleaned:
+            if x < Decimal("-0.99") or x > Decimal("5"):
+                raise StrategyValidationError(
+                    f"gap_vol_shocks_rel entry {x} must lie in [-0.99, 5]."
+                )
+        if len(set(cleaned)) != len(cleaned):
+            raise StrategyValidationError("gap_vol_shocks_rel entries must be distinct.")
+        return tuple(cleaned)
+
+    @model_validator(mode="after")
+    def _v_eval_cfg(self) -> StrategyEvaluationConfig:
+        if self.vol_floor >= self.vol_cap:
+            raise StrategyValidationError("vol_floor must be strictly less than vol_cap.")
+        return self
+
+
+class MeasuredMetricValue(BaseModel):
+    """Explicit metric container pairing value, availability status, units & measure."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    status: EvaluationMetricStatus
+    value: Decimal | None = None
+    unit: str
+    currency: str | None = None
+    probability_measure: ProbabilityMeasure | None = None
+    note: str | None = None
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _v_st(cls, value: object) -> EvaluationMetricStatus:
+        return _s_enum(value, EvaluationMetricStatus, "status")
+
+    @field_validator("value", mode="before")
+    @classmethod
+    def _v_val(cls, value: object) -> Decimal | None:
+        if value is None:
+            return None
+        return _s_dec(value, "value")
+
+    @field_validator("unit", mode="before")
+    @classmethod
+    def _v_unit(cls, value: object) -> str:
+        return _s_text(value, "unit", max_len=64)
+
+    @field_validator("currency", mode="before")
+    @classmethod
+    def _v_ccy(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        return _s_currency(value, "currency")
+
+    @field_validator("probability_measure", mode="before")
+    @classmethod
+    def _v_pm(cls, value: object) -> ProbabilityMeasure | None:
+        if value is None:
+            return None
+        return _s_enum(value, ProbabilityMeasure, "probability_measure")
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def _v_note(cls, value: object) -> str | None:
+        return _s_opt_text(value, "note", max_len=512)
+
+    @model_validator(mode="after")
+    def _v_metric_status_value(self) -> MeasuredMetricValue:
+        if self.status in (EvaluationMetricStatus.AVAILABLE, EvaluationMetricStatus.DEGRADED_PROXY):
+            if self.value is None:
+                raise StrategyValidationError(
+                    f"MeasuredMetricValue status '{self.status.value}' requires non-None value."
+                )
+        elif self.value is not None:
+            raise StrategyValidationError(
+                f"MeasuredMetricValue with status '{self.status.value}' must have value=None."
+            )
+        return self
+
+
+class ProbabilityMeasureMetadata(BaseModel):
+    """Explicit physical distribution construction, sample, horizon, and provenance metadata."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    measure: ProbabilityMeasure
+    distribution_source: PhysicalDistributionSource
+    sample_count: int
+    student_t_df: int | None = None
+    horizon_days: int
+    horizon_scaled_proxy: bool = False
+    target_unit: TargetUnit | None = None
+    forecast_issue_utc: datetime | None = None
+    provenance_origins: tuple[EpistemicOriginTag, ...]
+    note: str
+
+    @field_validator("measure", mode="before")
+    @classmethod
+    def _v_m(cls, value: object) -> ProbabilityMeasure:
+        return _s_enum(value, ProbabilityMeasure, "measure")
+
+    @field_validator("distribution_source", mode="before")
+    @classmethod
+    def _v_ds(cls, value: object) -> PhysicalDistributionSource:
+        return _s_enum(value, PhysicalDistributionSource, "distribution_source")
+
+    @field_validator("sample_count", mode="before")
+    @classmethod
+    def _v_sc(cls, value: object) -> int:
+        return _s_int(value, "sample_count", minimum=0, maximum=10_000)
+
+    @field_validator("student_t_df", mode="before")
+    @classmethod
+    def _v_df(cls, value: object) -> int | None:
+        if value is None:
+            return None
+        return _s_int(value, "student_t_df", minimum=3, maximum=100)
+
+    @field_validator("horizon_days", mode="before")
+    @classmethod
+    def _v_hd(cls, value: object) -> int:
+        return _s_int(value, "horizon_days", minimum=1, maximum=3650)
+
+    @field_validator("horizon_scaled_proxy", mode="before")
+    @classmethod
+    def _v_hsp(cls, value: object) -> bool:
+        return _s_bool(value, "horizon_scaled_proxy")
+
+    @field_validator("target_unit", mode="before")
+    @classmethod
+    def _v_tu(cls, value: object) -> TargetUnit | None:
+        if value is None:
+            return None
+        return _s_enum(value, TargetUnit, "target_unit")
+
+    @field_validator("forecast_issue_utc", mode="before")
+    @classmethod
+    def _v_fts(cls, value: object) -> datetime | None:
+        if value is None:
+            return None
+        return _s_utc(value, "forecast_issue_utc")
+
+    @field_validator("provenance_origins", mode="before")
+    @classmethod
+    def _v_po(cls, value: object) -> tuple[EpistemicOriginTag, ...]:
+        raw = _s_seq(value, "provenance_origins", max_items=16)
+        if not raw:
+            raise StrategyDataProvenanceError("provenance_origins cannot be empty.")
+        return tuple(
+            sorted(
+                {_s_enum(x, EpistemicOriginTag, "provenance_origins") for x in raw},
+                key=lambda o: o.value,
+            )
+        )
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def _v_note(cls, value: object) -> str:
+        return _s_text(value, "note", max_len=512)
+
+    @model_validator(mode="after")
+    def _v_meta_invariants(self) -> ProbabilityMeasureMetadata:
+        if self.measure != ProbabilityMeasure.PHYSICAL:
+            raise StrategyEvaluationError(
+                "ProbabilityMeasureMetadata must use ProbabilityMeasure.PHYSICAL."
+            )
+        if self.distribution_source == PhysicalDistributionSource.DEGRADED_UNAVAILABLE:
+            if self.sample_count != 0:
+                raise StrategyEvaluationError(
+                    "DEGRADED_UNAVAILABLE distribution must report sample_count=0."
+                )
+        elif self.sample_count < 1:
+            raise StrategyEvaluationError(
+                "Non-unavailable physical distribution requires positive sample_count."
+            )
+        if (
+            self.distribution_source == PhysicalDistributionSource.ML_CALIBRATED_STUDENT_T
+            and self.student_t_df is None
+        ):
+            raise StrategyEvaluationError("ML_CALIBRATED_STUDENT_T requires student_t_df.")
+        return self
+
+
+class RiskNeutralBenchmarkProxy(BaseModel):
+    """Strictly isolated Q-measure ITM proxy (never conflated with physical POP)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    probability_measure: ProbabilityMeasure = ProbabilityMeasure.RISK_NEUTRAL
+    metric_tag: str = "RISK_NEUTRAL_ITM_PROXY"
+    status: EvaluationMetricStatus
+    proxy_probability: Decimal | None = None
+    note: str
+
+    @field_validator("probability_measure", mode="before")
+    @classmethod
+    def _v_pm(cls, value: object) -> ProbabilityMeasure:
+        return _s_enum(value, ProbabilityMeasure, "probability_measure")
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _v_st(cls, value: object) -> EvaluationMetricStatus:
+        return _s_enum(value, EvaluationMetricStatus, "status")
+
+    @field_validator("metric_tag", "note", mode="before")
+    @classmethod
+    def _v_txt(cls, value: object, info: Any) -> str:
+        return _s_text(value, str(info.field_name), max_len=512)
+
+    @field_validator("proxy_probability", mode="before")
+    @classmethod
+    def _v_prob(cls, value: object) -> Decimal | None:
+        if value is None:
+            return None
+        val = _s_dec(value, "proxy_probability")
+        if val < _ZERO or val > _ONE:
+            raise StrategyEvaluationError(
+                f"risk_neutral proxy_probability must lie in [0, 1]; received {val}."
+            )
+        return val
+
+    @model_validator(mode="after")
+    def _v_q_proxy(self) -> RiskNeutralBenchmarkProxy:
+        if self.probability_measure != ProbabilityMeasure.RISK_NEUTRAL:
+            raise StrategyEvaluationError(
+                "RiskNeutralBenchmarkProxy must use ProbabilityMeasure.RISK_NEUTRAL."
+            )
+        if self.metric_tag != "RISK_NEUTRAL_ITM_PROXY":
+            raise StrategyEvaluationError(
+                "RiskNeutralBenchmarkProxy.metric_tag must be 'RISK_NEUTRAL_ITM_PROXY'."
+            )
+        if self.status in (EvaluationMetricStatus.AVAILABLE, EvaluationMetricStatus.DEGRADED_PROXY):
+            if self.proxy_probability is None:
+                raise StrategyEvaluationError(
+                    "Available RiskNeutralBenchmarkProxy requires proxy_probability."
+                )
+        elif self.proxy_probability is not None:
+            raise StrategyEvaluationError(
+                "Unavailable RiskNeutralBenchmarkProxy must keep proxy_probability=None."
+            )
+        return self
+
+
+class CostAndFrictionSummary(BaseModel):
+    """Explicit separation of known entry fees, entry/exit slippage & exercise STT."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    currency: str
+    entry_gross_premium_cash_flow: Decimal
+    net_initial_cash_flow: Decimal
+    known_entry_transaction_cost: Decimal
+    estimated_entry_slippage_cost: Decimal
+    expected_exit_transaction_cost: Decimal | None = None
+    expected_long_itm_exercise_stt: Decimal | None = None
+    expected_physical_delivery_fee: Decimal | None = None
+    estimated_exit_slippage_cost: Decimal | None = None
+    expected_total_round_trip_cost: Decimal | None = None
+    stress_15x_friction_cost: Decimal | None = None
+
+    @field_validator("currency", mode="before")
+    @classmethod
+    def _v_ccy(cls, value: object) -> str:
+        return _s_currency(value, "currency")
+
+    @field_validator("entry_gross_premium_cash_flow", "net_initial_cash_flow", mode="before")
+    @classmethod
+    def _v_signed(cls, value: object, info: Any) -> Decimal:
+        return _s_dec(value, str(info.field_name))
+
+    @field_validator(
+        "known_entry_transaction_cost",
+        "estimated_entry_slippage_cost",
+        mode="before",
+    )
+    @classmethod
+    def _v_nonneg_req(cls, value: object, info: Any) -> Decimal:
+        return _s_non_neg_dec(value, str(info.field_name))
+
+    @field_validator(
+        "expected_exit_transaction_cost",
+        "expected_long_itm_exercise_stt",
+        "expected_physical_delivery_fee",
+        "estimated_exit_slippage_cost",
+        "expected_total_round_trip_cost",
+        "stress_15x_friction_cost",
+        mode="before",
+    )
+    @classmethod
+    def _v_nonneg_opt(cls, value: object, info: Any) -> Decimal | None:
+        return _s_opt_non_neg_dec(value, str(info.field_name))
+
+    @model_validator(mode="after")
+    def _v_costs(self) -> CostAndFrictionSummary:
+        with calculation_decimal_context():
+            expected_cf0 = self.entry_gross_premium_cash_flow - self.known_entry_transaction_cost
+            if abs(self.net_initial_cash_flow - expected_cf0) > Decimal("1e-18"):
+                raise StrategyEvaluationError(
+                    "net_initial_cash_flow mismatches entry_gross_premium_cash_flow - "
+                    "known_entry_transaction_cost."
+                )
+            if self.expected_total_round_trip_cost is not None:
+                if (
+                    self.expected_exit_transaction_cost is None
+                    or self.estimated_exit_slippage_cost is None
+                    or self.stress_15x_friction_cost is None
+                ):
+                    raise StrategyEvaluationError(
+                        "expected_total_round_trip_cost requires exit cost components and "
+                        "stress_15x_friction_cost."
+                    )
+                expected_rt = (
+                    self.known_entry_transaction_cost
+                    + self.estimated_entry_slippage_cost
+                    + self.expected_exit_transaction_cost
+                    + self.estimated_exit_slippage_cost
+                )
+                if abs(self.expected_total_round_trip_cost - expected_rt) > Decimal("1e-12"):
+                    raise StrategyEvaluationError(
+                        "expected_total_round_trip_cost mismatches component sum."
+                    )
+                if abs(self.stress_15x_friction_cost - (Decimal("1.5") * expected_rt)) > Decimal(
+                    "1e-12"
+                ):
+                    raise StrategyEvaluationError(
+                        "stress_15x_friction_cost must equal 1.5x expected_total_round_trip_cost."
+                    )
+                stt_val = self.expected_long_itm_exercise_stt or _ZERO
+                deliv_val = self.expected_physical_delivery_fee or _ZERO
+                if stt_val + deliv_val > self.expected_exit_transaction_cost + Decimal("0.01"):
+                    raise StrategyEvaluationError(
+                        "Exercise STT + physical delivery fee cannot exceed exit transaction cost."
+                    )
+            elif (
+                self.expected_exit_transaction_cost is not None
+                or self.expected_long_itm_exercise_stt is not None
+                or self.expected_physical_delivery_fee is not None
+                or self.estimated_exit_slippage_cost is not None
+                or self.stress_15x_friction_cost is not None
+            ):
+                raise StrategyEvaluationError(
+                    "Exit friction components require non-None expected_total_round_trip_cost."
+                )
+        return self
+
+
+class CapitalAndRiskSummary(BaseModel):
+    """Explicit separation of margin, CSP collateral, capital usage, max loss & gap loss."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    currency: str
+    initial_margin_required: Decimal
+    csp_gross_collateral: Decimal | None = None
+    capital_required: Decimal
+    max_profit_bound: BoundStatus
+    max_profit_amount: Decimal | None = None
+    max_loss_bound: BoundStatus
+    max_loss_magnitude: Decimal | None = None
+    practical_gap_loss_magnitude: Decimal
+
+    @field_validator("currency", mode="before")
+    @classmethod
+    def _v_ccy(cls, value: object) -> str:
+        return _s_currency(value, "currency")
+
+    @field_validator("max_profit_bound", "max_loss_bound", mode="before")
+    @classmethod
+    def _v_bounds(cls, value: object, info: Any) -> BoundStatus:
+        return _s_enum(value, BoundStatus, str(info.field_name))
+
+    @field_validator(
+        "initial_margin_required",
+        "capital_required",
+        "practical_gap_loss_magnitude",
+        mode="before",
+    )
+    @classmethod
+    def _v_req_nonneg(cls, value: object, info: Any) -> Decimal:
+        return _s_non_neg_dec(value, str(info.field_name))
+
+    @field_validator("csp_gross_collateral", "max_loss_magnitude", mode="before")
+    @classmethod
+    def _v_opt_nonneg(cls, value: object, info: Any) -> Decimal | None:
+        return _s_opt_non_neg_dec(value, str(info.field_name))
+
+    @field_validator("max_profit_amount", mode="before")
+    @classmethod
+    def _v_opt_signed(cls, value: object) -> Decimal | None:
+        if value is None:
+            return None
+        return _s_dec(value, "max_profit_amount")
+
+    @model_validator(mode="after")
+    def _v_cap_risk(self) -> CapitalAndRiskSummary:
+        if self.max_profit_bound == BoundStatus.UNLIMITED and self.max_profit_amount is not None:
+            raise StrategyEvaluationError(
+                "UNLIMITED max_profit_bound must have max_profit_amount=None."
+            )
+        if self.max_loss_bound == BoundStatus.UNLIMITED and self.max_loss_magnitude is not None:
+            raise StrategyEvaluationError(
+                "UNLIMITED max_loss_bound must have max_loss_magnitude=None."
+            )
+        return self
+
+
+def _empty_metric_records() -> Mapping[str, MeasuredMetricValue]:
+    return MappingProxyType({})
+
+
+class StrategyEvaluationMetrics(BaseModel):
+    """Immutable per-candidate Stage 12.4 quantitative evaluation result."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    candidate_id: str
+    family: StrategyFamily
+    support_level: StrategySupportLevel
+    risk_profile: PayoffRiskProfile
+    currency: str
+    as_of_utc: datetime
+    market_context_id: str
+    market_context_checksum_sha256: str
+    evaluation_config_checksum_sha256: str
+    metrics_checksum_sha256: str
+    evaluation_horizon_days: int
+    is_terminal_expiry_evaluation: bool
+    evaluation_status: EvaluationStatus
+    physical_status: EvaluationMetricStatus
+    physical_source: PhysicalDistributionSource
+    physical_metadata: ProbabilityMeasureMetadata
+    physical_expected_net_pnl: Decimal | None = None
+    physical_return_on_capital: Decimal | None = None
+    physical_probability_of_profit: Decimal | None = None
+    physical_var_95: Decimal | None = None
+    physical_es_95: Decimal | None = None
+    physical_var_99: Decimal | None = None
+    physical_es_99: Decimal | None = None
+    forecast_uncertainty_pnl_band: Decimal | None = None
+    model_disagreement_pnl_impact: Decimal | None = None
+    theoretical_mid_ev: Decimal | None = None
+    net_ev_under_15x_friction: Decimal | None = None
+    risk_neutral_itm_proxy: Decimal | None = None
+    risk_neutral_metadata: RiskNeutralBenchmarkProxy
+    costs: CostAndFrictionSummary
+    capital_and_risk: CapitalAndRiskSummary
+    theoretical_baseline_value: Decimal
+    inception_mtm_minus_entry_pnl: Decimal
+    payoff_report: StrategyPayoffReport | None = None
+    greeks: StrategyGreeksSummary
+    scenario_grid: ScenarioGridResult
+    metric_records: Mapping[str, MeasuredMetricValue] = Field(default_factory=_empty_metric_records)
+    data_origins: tuple[EpistemicOriginTag, ...]
+    is_synthetic: bool
+    warnings: tuple[str, ...] = ()
+    assumptions_notes: tuple[str, ...] = ()
+    research_only: bool = True
+    live_trading_authorized: bool = False
+
+    @field_validator("candidate_id", "market_context_id", mode="before")
+    @classmethod
+    def _v_ids(cls, value: object, info: Any) -> str:
+        return _s_text(value, str(info.field_name), max_len=256)
+
+    @field_validator("currency", mode="before")
+    @classmethod
+    def _v_ccy(cls, value: object) -> str:
+        return _s_currency(value, "currency")
+
+    @field_validator("as_of_utc", mode="before")
+    @classmethod
+    def _v_ts(cls, value: object) -> datetime:
+        return _s_utc(value, "as_of_utc")
+
+    @field_validator("family", mode="before")
+    @classmethod
+    def _v_fam(cls, value: object) -> StrategyFamily:
+        return _s_enum(value, StrategyFamily, "family")
+
+    @field_validator("support_level", mode="before")
+    @classmethod
+    def _v_sup(cls, value: object) -> StrategySupportLevel:
+        return _s_enum(value, StrategySupportLevel, "support_level")
+
+    @field_validator("risk_profile", mode="before")
+    @classmethod
+    def _v_rp(cls, value: object) -> PayoffRiskProfile:
+        return _s_enum(value, PayoffRiskProfile, "risk_profile")
+
+    @field_validator("evaluation_status", mode="before")
+    @classmethod
+    def _v_es(cls, value: object) -> EvaluationStatus:
+        return _s_enum(value, EvaluationStatus, "evaluation_status")
+
+    @field_validator("physical_status", mode="before")
+    @classmethod
+    def _v_ps(cls, value: object) -> EvaluationMetricStatus:
+        return _s_enum(value, EvaluationMetricStatus, "physical_status")
+
+    @field_validator("physical_source", mode="before")
+    @classmethod
+    def _v_psrc(cls, value: object) -> PhysicalDistributionSource:
+        return _s_enum(value, PhysicalDistributionSource, "physical_source")
+
+    @field_validator(
+        "market_context_checksum_sha256",
+        "evaluation_config_checksum_sha256",
+        "metrics_checksum_sha256",
+        mode="before",
+    )
+    @classmethod
+    def _v_shas(cls, value: object, info: Any) -> str:
+        return _s_sha256(value, str(info.field_name))
+
+    @field_validator("evaluation_horizon_days", mode="before")
+    @classmethod
+    def _v_ehd(cls, value: object) -> int:
+        return _s_int(value, "evaluation_horizon_days", minimum=1, maximum=3650)
+
+    @field_validator(
+        "is_terminal_expiry_evaluation",
+        "is_synthetic",
+        "research_only",
+        "live_trading_authorized",
+        mode="before",
+    )
+    @classmethod
+    def _v_bools(cls, value: object, info: Any) -> bool:
+        return _s_bool(value, str(info.field_name))
+
+    @field_validator(
+        "physical_expected_net_pnl",
+        "physical_return_on_capital",
+        "theoretical_mid_ev",
+        "net_ev_under_15x_friction",
+        "theoretical_baseline_value",
+        "inception_mtm_minus_entry_pnl",
+        mode="before",
+    )
+    @classmethod
+    def _v_opt_signed(cls, value: object, info: Any) -> Decimal | None:
+        fname = str(info.field_name)
+        if fname in ("theoretical_baseline_value", "inception_mtm_minus_entry_pnl"):
+            return _s_dec(value, fname)
+        if value is None:
+            return None
+        return _s_dec(value, fname)
+
+    @field_validator("physical_probability_of_profit", "risk_neutral_itm_proxy", mode="before")
+    @classmethod
+    def _v_opt_prob(cls, value: object, info: Any) -> Decimal | None:
+        if value is None:
+            return None
+        val = _s_dec(value, str(info.field_name))
+        if val < _ZERO or val > _ONE:
+            raise StrategyEvaluationError(f"{info.field_name} must lie in [0, 1]; received {val}.")
+        return val
+
+    @field_validator(
+        "physical_var_95",
+        "physical_es_95",
+        "physical_var_99",
+        "physical_es_99",
+        "forecast_uncertainty_pnl_band",
+        "model_disagreement_pnl_impact",
+        mode="before",
+    )
+    @classmethod
+    def _v_opt_nonneg(cls, value: object, info: Any) -> Decimal | None:
+        return _s_opt_non_neg_dec(value, str(info.field_name))
+
+    @field_validator("metric_records", mode="before")
+    @classmethod
+    def _v_mrecs(cls, value: object) -> Mapping[str, MeasuredMetricValue]:
+        if not isinstance(value, Mapping):
+            raise StrategyValidationError("metric_records must be a mapping.")
+        items = list(value.items())
+        if len(items) > 64:
+            raise StrategyResourceLimitError("metric_records exceeds limit of 64 entries.")
+        cleaned: dict[str, MeasuredMetricValue] = {}
+        for k, v in sorted(items, key=lambda kv: str(kv[0])):
+            ck = _s_text(k, "metric_records.key", max_len=128)
+            if isinstance(v, MeasuredMetricValue):
+                cleaned[ck] = v
+            elif isinstance(v, Mapping):
+                cleaned[ck] = MeasuredMetricValue.model_validate(v)
+            else:
+                raise StrategyValidationError(
+                    f"metric_records['{ck}'] must be a MeasuredMetricValue instance."
+                )
+        return MappingProxyType(cleaned)
+
+    @field_serializer("metric_records")
+    def _s_mrecs(
+        self, value: Mapping[str, MeasuredMetricValue], info: SerializationInfo
+    ) -> dict[str, Any]:
+        mode = "json" if info.mode == "json" else "python"
+        return {k: v.model_dump(mode=mode) for k, v in value.items()}
+
+    @field_validator("data_origins", mode="before")
+    @classmethod
+    def _v_origins(cls, value: object) -> tuple[EpistemicOriginTag, ...]:
+        raw = _s_seq(value, "data_origins", max_items=16)
+        if not raw:
+            raise StrategyDataProvenanceError("data_origins cannot be empty.")
+        return tuple(
+            sorted(
+                {_s_enum(x, EpistemicOriginTag, "data_origins") for x in raw}, key=lambda o: o.value
+            )
+        )
+
+    @field_validator("warnings", "assumptions_notes", mode="before")
+    @classmethod
+    def _v_str_tuples(cls, value: object, info: Any) -> tuple[str, ...]:
+        raw = _s_seq(value, str(info.field_name), max_items=64)
+        return tuple(_s_text(x, str(info.field_name), max_len=512) for x in raw)
+
+    @model_validator(mode="after")
+    def _v_eval_invariants(self) -> StrategyEvaluationMetrics:
+        if self.live_trading_authorized:
+            raise StrategyDataProvenanceError(
+                "StrategyEvaluationMetrics never authorizes live trading."
+            )
+        if not self.research_only:
+            raise StrategyDataProvenanceError(
+                "StrategyEvaluationMetrics must keep research_only=True."
+            )
+        exp_sup, exp_rp, _, _, exp_same_exp = _FAMILY_STRUCTURAL_TRUTH[self.family]
+        if self.support_level != exp_sup or self.risk_profile != exp_rp:
+            raise StrategyEvaluationError(
+                f"Evaluation metrics '{self.family.value}' mismatch structural support/risk."
+            )
+        if self.support_level == StrategySupportLevel.UNSUPPORTED_REQUIRES_UNDERLYING_LEG:
+            raise StrategyEvaluationError(
+                f"Unsupported family '{self.family.value}' cannot form evaluation metrics."
+            )
+        if self.support_level == StrategySupportLevel.CONDITIONALLY_SUPPORTED_HORIZON_ONLY:
+            if self.payoff_report is not None:
+                raise StrategyEvaluationError(
+                    "Horizon-only family cannot attach same-expiry StrategyPayoffReport."
+                )
+            if self.is_terminal_expiry_evaluation:
+                raise StrategyEvaluationError(
+                    "Horizon-only family cannot report is_terminal_expiry_evaluation=True."
+                )
+        elif exp_same_exp and self.payoff_report is None:
+            raise StrategyEvaluationError(
+                "FULLY_SUPPORTED_SAME_EXPIRY evaluation requires non-None StrategyPayoffReport."
+            )
+        if self.costs.currency != self.currency or self.capital_and_risk.currency != self.currency:
+            raise StrategyEvaluationError("costs and capital_and_risk currencies must match.")
+        if self.greeks.currency != self.currency or self.scenario_grid.currency != self.currency:
+            raise StrategyEvaluationError("greeks and scenario_grid currencies must match.")
+        if self.payoff_report is not None and self.payoff_report.currency != self.currency:
+            raise StrategyEvaluationError("payoff_report currency mismatch.")
+        if self.risk_neutral_itm_proxy != self.risk_neutral_metadata.proxy_probability:
+            raise StrategyEvaluationError(
+                "risk_neutral_itm_proxy must match risk_neutral_metadata.proxy_probability."
+            )
+        if self.physical_source != self.physical_metadata.distribution_source:
+            raise StrategyEvaluationError(
+                "physical_source must match physical_metadata.distribution_source."
+            )
+        if self.physical_metadata.horizon_days != self.evaluation_horizon_days:
+            raise StrategyEvaluationError(
+                "physical_metadata.horizon_days must match evaluation_horizon_days."
+            )
+        object.__setattr__(self, "metric_records", MappingProxyType(dict(self.metric_records)))
+
+        phys_fields = (
+            self.physical_expected_net_pnl,
+            self.physical_return_on_capital,
+            self.physical_probability_of_profit,
+            self.physical_var_95,
+            self.physical_es_95,
+            self.physical_var_99,
+            self.physical_es_99,
+            self.forecast_uncertainty_pnl_band,
+            self.theoretical_mid_ev,
+            self.net_ev_under_15x_friction,
+        )
+        if self.physical_status in (
+            EvaluationMetricStatus.AVAILABLE,
+            EvaluationMetricStatus.DEGRADED_PROXY,
+        ):
+            if self.physical_source == PhysicalDistributionSource.DEGRADED_UNAVAILABLE:
+                raise StrategyEvaluationError(
+                    "DEGRADED_UNAVAILABLE physical_source cannot pair with AVAILABLE status."
+                )
+            if any(val is None for val in phys_fields):
+                raise StrategyEvaluationError(
+                    "Available physical evaluation status requires all core physical metrics."
+                )
+            assert self.physical_var_95 is not None
+            assert self.physical_es_95 is not None
+            assert self.physical_var_99 is not None
+            assert self.physical_es_99 is not None
+            if self.physical_es_95 < self.physical_var_95:
+                raise StrategyEvaluationError("physical_es_95 cannot be less than physical_var_95.")
+            if self.physical_var_99 < self.physical_var_95:
+                raise StrategyEvaluationError(
+                    "physical_var_99 cannot be less than physical_var_95."
+                )
+            if self.physical_es_99 < self.physical_var_99:
+                raise StrategyEvaluationError("physical_es_99 cannot be less than physical_var_99.")
+            if self.physical_es_99 < self.physical_es_95:
+                raise StrategyEvaluationError("physical_es_99 cannot be less than physical_es_95.")
+        else:
+            if any(val is not None for val in phys_fields) or (
+                self.model_disagreement_pnl_impact is not None
+            ):
+                raise StrategyEvaluationError(
+                    f"Unavailable/unsupported physical_status '{self.physical_status.value}' "
+                    "must keep all physical metrics as None (never substitute zero)."
+                )
+        if (
+            EpistemicOriginTag.SYNTHETIC_TEST in self.data_origins
+            or EpistemicOriginTag.SYNTHETIC_TEST in self.physical_metadata.provenance_origins
+        ) and not self.is_synthetic:
+            raise StrategyDataProvenanceError(
+                "Synthetic provenance requires StrategyEvaluationMetrics.is_synthetic=True."
+            )
+        return self
+
+
+class StrategyEvaluationBatchResult(BaseModel):
+    """Immutable deterministic output of batch candidate evaluation."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    batch_id: str
+    as_of_utc: datetime
+    operating_mode: OperatingMode
+    market_context_id: str
+    market_context_checksum_sha256: str
+    evaluation_config_checksum_sha256: str
+    batch_checksum_sha256: str
+    evaluated: tuple[StrategyEvaluationMetrics, ...] = ()
+    rejections: tuple[StrategyRejectionRecord, ...] = ()
+    evaluated_count: int = 0
+    rejection_count: int = 0
+    data_origins: tuple[EpistemicOriginTag, ...]
+    is_synthetic: bool
+    research_only: bool = True
+    live_trading_authorized: bool = False
+
+    @field_validator("batch_id", "market_context_id", mode="before")
+    @classmethod
+    def _v_ids(cls, value: object, info: Any) -> str:
+        return _s_text(value, str(info.field_name), max_len=256)
+
+    @field_validator("as_of_utc", mode="before")
+    @classmethod
+    def _v_ts(cls, value: object) -> datetime:
+        return _s_utc(value, "as_of_utc")
+
+    @field_validator("operating_mode", mode="before")
+    @classmethod
+    def _v_mode(cls, value: object) -> OperatingMode:
+        return _s_enum(value, OperatingMode, "operating_mode")
+
+    @field_validator(
+        "market_context_checksum_sha256",
+        "evaluation_config_checksum_sha256",
+        "batch_checksum_sha256",
+        mode="before",
+    )
+    @classmethod
+    def _v_shas(cls, value: object, info: Any) -> str:
+        return _s_sha256(value, str(info.field_name))
+
+    @field_validator("evaluated", mode="before")
+    @classmethod
+    def _v_evals(cls, value: object) -> tuple[StrategyEvaluationMetrics, ...]:
+        raw = _s_seq(value, "evaluated", max_items=5_000)
+        items: list[StrategyEvaluationMetrics] = []
+        for idx, item in enumerate(raw):
+            if not isinstance(item, StrategyEvaluationMetrics):
+                raise StrategyValidationError(
+                    f"evaluated[{idx}] must be a StrategyEvaluationMetrics instance."
+                )
+            items.append(item)
+        return tuple(items)
+
+    @field_validator("rejections", mode="before")
+    @classmethod
+    def _v_rejs(cls, value: object) -> tuple[StrategyRejectionRecord, ...]:
+        raw = _s_seq(value, "rejections", max_items=50_000)
+        items: list[StrategyRejectionRecord] = []
+        for idx, item in enumerate(raw):
+            if not isinstance(item, StrategyRejectionRecord):
+                raise StrategyValidationError(
+                    f"rejections[{idx}] must be a StrategyRejectionRecord instance."
+                )
+            items.append(item)
+        return tuple(items)
+
+    @field_validator("evaluated_count", "rejection_count", mode="before")
+    @classmethod
+    def _v_counts(cls, value: object, info: Any) -> int:
+        return _s_int(value, str(info.field_name), minimum=0, maximum=1_000_000)
+
+    @field_validator("data_origins", mode="before")
+    @classmethod
+    def _v_origins(cls, value: object) -> tuple[EpistemicOriginTag, ...]:
+        raw = _s_seq(value, "data_origins", max_items=16)
+        if not raw:
+            raise StrategyDataProvenanceError("data_origins cannot be empty.")
+        return tuple(
+            sorted(
+                {_s_enum(x, EpistemicOriginTag, "data_origins") for x in raw}, key=lambda o: o.value
+            )
+        )
+
+    @field_validator("is_synthetic", "research_only", "live_trading_authorized", mode="before")
+    @classmethod
+    def _v_bools(cls, value: object, info: Any) -> bool:
+        return _s_bool(value, str(info.field_name))
+
+    @model_validator(mode="after")
+    def _v_batch(self) -> StrategyEvaluationBatchResult:
+        if self.live_trading_authorized:
+            raise StrategyDataProvenanceError(
+                "StrategyEvaluationBatchResult never authorizes live trading."
+            )
+        if not self.research_only:
+            raise StrategyDataProvenanceError(
+                "StrategyEvaluationBatchResult must keep research_only=True."
+            )
+        if self.evaluated_count != len(self.evaluated):
+            raise StrategyValidationError("evaluated_count must match len(evaluated).")
+        if self.rejection_count != len(self.rejections):
+            raise StrategyValidationError("rejection_count must match len(rejections).")
+        if len({e.candidate_id for e in self.evaluated}) != len(self.evaluated):
+            raise StrategyValidationError(
+                "StrategyEvaluationBatchResult cannot contain duplicate candidate_ids."
+            )
+        has_synth = EpistemicOriginTag.SYNTHETIC_TEST in self.data_origins or any(
+            e.is_synthetic for e in self.evaluated
+        )
+        if has_synth and not self.is_synthetic:
+            raise StrategyDataProvenanceError(
+                "Synthetic candidate/origin requires batch is_synthetic=True."
+            )
+        if self.operating_mode == OperatingMode.LIVE_ANALYTICAL and (
+            self.is_synthetic or has_synth
+        ):
+            raise StrategyDataProvenanceError(
+                "LIVE_ANALYTICAL StrategyEvaluationBatchResult cannot contain synthetic data."
+            )
+        batch_origins = set(self.data_origins)
+        for ev in self.evaluated:
+            if ev.as_of_utc != self.as_of_utc:
+                raise StrategyContextError(
+                    f"Evaluated item '{ev.candidate_id}' as_of_utc mismatches batch."
+                )
+            if (
+                ev.market_context_id != self.market_context_id
+                or ev.market_context_checksum_sha256 != self.market_context_checksum_sha256
+            ):
+                raise StrategyDataProvenanceError(
+                    f"Evaluated item '{ev.candidate_id}' mismatches batch context identity."
+                )
+            if ev.evaluation_config_checksum_sha256 != self.evaluation_config_checksum_sha256:
+                raise StrategyDataProvenanceError(
+                    f"Evaluated item '{ev.candidate_id}' mismatches batch config checksum."
+                )
+            if not set(ev.data_origins).issubset(batch_origins):
+                raise StrategyDataProvenanceError(
+                    f"Evaluated item '{ev.candidate_id}' origins missing from batch data_origins."
+                )
         return self

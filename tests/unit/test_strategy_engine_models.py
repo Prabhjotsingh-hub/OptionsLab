@@ -37,6 +37,8 @@ from ml.targets.enums import TargetUnit
 from ml.validation.enums import EmpiricalValidationStatus, ValidationVerdict
 from strategy.enums import (
     EpistemicOriginTag,
+    EvaluationMetricStatus,
+    EvaluationStatus,
     LiquidityAssessmentStatus,
     MarginAssessmentStatus,
     MarketContextStatus,
@@ -270,6 +272,8 @@ def test_enums_serialization_and_completeness() -> None:
         MarketContextStatus,
         EpistemicOriginTag,
         PhysicalDistributionSource,
+        EvaluationMetricStatus,
+        EvaluationStatus,
         LiquidityAssessmentStatus,
         MarginAssessmentStatus,
         PortfolioCompatibilityStatus,
