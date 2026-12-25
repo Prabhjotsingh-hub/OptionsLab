@@ -1093,7 +1093,15 @@ def test_stage_12_2_ast_architecture_and_dependency_boundaries() -> None:
     repo_root = Path(__file__).resolve().parents[2]
     strategy_dir = repo_root / "strategy"
     py_files = sorted(strategy_dir.glob("*.py"))
-    allowed_names = {"__init__.py", "enums.py", "exceptions.py", "models.py", "context.py"}
+    allowed_names = {
+        "__init__.py",
+        "enums.py",
+        "exceptions.py",
+        "models.py",
+        "context.py",
+        "universe.py",
+        "generator.py",
+    }
     assert {p.name for p in py_files} == allowed_names
 
     forbidden_modules = {
@@ -1109,10 +1117,6 @@ def test_stage_12_2_ast_architecture_and_dependency_boundaries() -> None:
     }
     forbidden_prefixes = (
         "app.",
-        "backtesting.execution",
-        "backtesting.accounting",
-        "strategy.universe",
-        "strategy.generator",
         "strategy.evaluator",
         "strategy.portfolio_overlay",
         "strategy.ranking",

@@ -6,6 +6,7 @@ from enum import StrEnum
 
 __all__ = [
     "EpistemicOriginTag",
+    "ExpirySelectionMode",
     "LiquidityAssessmentStatus",
     "MarginAssessmentStatus",
     "MarketContextStatus",
@@ -18,6 +19,7 @@ __all__ = [
     "StrategyFamily",
     "StrategySupportLevel",
     "StrategyValidationVerdict",
+    "StrikeSelectionMode",
     "TriggerComparisonOperator",
     "WeightCalibrationStatus",
 ]
@@ -170,6 +172,32 @@ class RejectionReasonCode(StrEnum):
     PORTFOLIO_STRESS_BREACH = "PORTFOLIO_STRESS_BREACH"
     PORTFOLIO_CASH_SHORTFALL = "PORTFOLIO_CASH_SHORTFALL"
     DOMINATED_ON_RISK_RETURN = "DOMINATED_ON_RISK_RETURN"
+    INVALID_MARKET_CONTEXT = "INVALID_MARKET_CONTEXT"
+    SYNTHETIC_DATA_BLOCKED = "SYNTHETIC_DATA_BLOCKED"
+    INCOMPATIBLE_OPERATING_MODE = "INCOMPATIBLE_OPERATING_MODE"
+    MISSING_CONTRACT_SPECIFICATION = "MISSING_CONTRACT_SPECIFICATION"
+    INCONSISTENT_UNDERLYING_OR_EXPIRY = "INCONSISTENT_UNDERLYING_OR_EXPIRY"
+    INVALID_STRIKE_STRUCTURE = "INVALID_STRIKE_STRUCTURE"
+    INVALID_EXPIRY_HORIZON = "INVALID_EXPIRY_HORIZON"
+    DUPLICATE_CANDIDATE = "DUPLICATE_CANDIDATE"
+    RESOURCE_LIMIT_REACHED = "RESOURCE_LIMIT_REACHED"
+
+
+class StrikeSelectionMode(StrEnum):
+    """Deterministic strike-filtering policy for option strategy candidate generation."""
+
+    EXACT_STRIKE = "EXACT_STRIKE"
+    NEAREST_ELIGIBLE = "NEAREST_ELIGIBLE"
+    RELATIVE_TO_SPOT_PCT = "RELATIVE_TO_SPOT_PCT"
+    MONEYNESS_BAND = "MONEYNESS_BAND"
+
+
+class ExpirySelectionMode(StrEnum):
+    """Deterministic expiration-filtering policy for option strategy candidate generation."""
+
+    EXACT_EXPIRY = "EXACT_EXPIRY"
+    DTE_RANGE = "DTE_RANGE"
+    HORIZON_BOUNDED = "HORIZON_BOUNDED"
 
 
 class TriggerComparisonOperator(StrEnum):

@@ -21,10 +21,27 @@ from pydantic import (
     model_validator,
 )
 
-from core.enums import DataQualityStatus, OptionType, TradingSessionStatus
+from backtesting.accounting.models import MarginRequirementSnapshot
+from backtesting.execution.enums import OrderSide
+from backtesting.execution.fees import TransactionCostBreakdown
+from backtesting.execution.models import (
+    ExecutionPolicyConfig,
+    FillPricingBreakdown,
+    LiquidityEvaluation,
+)
+from core.enums import (
+    AssetCategory,
+    DataQualityStatus,
+    ExerciseStyle,
+    OptionType,
+    PositionDirection,
+    SettlementType,
+    TradingSessionStatus,
+)
 from core.exceptions import DomainValidationError
 from core.models.asset import UnderlyingAsset
 from core.models.option import OptionContract
+from core.models.strategy import Strategy
 from core.models.volatility import VolatilitySkewResult, VolatilitySurface
 from core.validators import (
     calculation_decimal_context,
@@ -34,6 +51,7 @@ from core.validators import (
     validate_non_negative_decimal,
     validate_optional_non_negative_decimal,
     validate_positive_decimal,
+    validate_strict_date,
     validate_utc_timestamp,
 )
 from market_data.historical.enums import DataOrigin, HistoricalDataGrade
@@ -43,20 +61,28 @@ from market_data.policies import StalenessPolicy
 from ml.calibration.models import CalibratedForecastOutput
 from ml.forecasting.enums import ForecastStatus
 from ml.monitoring.enums import MonitoringAlertSeverity
+from ml.regimes.enums import CanonicalRegimeLabel
 from ml.regimes.models import RegimeInferenceResult
 from ml.registry.enums import ModelLifecycleState
 from ml.targets.enums import TargetUnit
 from ml.validation.enums import EmpiricalValidationStatus, ValidationVerdict
 from strategy.enums import (
     EpistemicOriginTag,
+    ExpirySelectionMode,
+    LiquidityAssessmentStatus,
+    MarginAssessmentStatus,
     MarketContextStatus,
     OperatingMode,
+    PayoffRiskProfile,
     RejectionReasonCode,
     StrategyFamily,
+    StrategySupportLevel,
+    StrikeSelectionMode,
     TriggerComparisonOperator,
     WeightCalibrationStatus,
 )
 from strategy.exceptions import (
+    StrategyConstructionError,
     StrategyContextError,
     StrategyDataProvenanceError,
     StrategyRankingError,
@@ -76,8 +102,11 @@ __all__ = [
     "MAX_MODEL_PROVENANCE_ENTRIES",
     "MAX_STRATEGY_TEXT_LENGTH",
     "STRATEGY_SCHEMA_VERSION",
+    "CandidateGenerationResult",
+    "CashSecuredPutCollateralSpec",
     "ChainContractQuote",
     "ChainQuoteUniverse",
+    "ExpirySelectionConfig",
     "ForecastDistributionInput",
     "InvalidationTrigger",
     "MarketContextSnapshot",
@@ -85,8 +114,14 @@ __all__ = [
     "ProvenanceAttestation",
     "RankingWeightSpec",
     "RecommendationEligibilityResult",
+    "StrategyArchetypeSpec",
+    "StrategyCandidateSpec",
     "StrategyFreshnessConfig",
+    "StrategyGenerationConfig",
+    "StrategyLegSpec",
+    "StrategyLegTemplate",
     "StrategyRejectionRecord",
+    "StrikeSelectionConfig",
     "VolatilitySurfaceSummary",
     "canonical_strategy_json_dumps",
     "compute_strategy_sha256",
@@ -1361,4 +1396,1386 @@ class RankingWeightSpec(BaseModel):
             total = sum((w for _, w in weights), _ZERO)
         if abs(total - _ONE) > Decimal("1e-9"):
             raise StrategyRankingError(f"RankingWeightSpec weights must sum to 1; got {total}.")
+        return self
+
+
+class StrategyLegTemplate(BaseModel):
+    """Canonical role specification for a single leg within a strategy family."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    role: str
+    option_type: OptionType | None = None
+    direction: PositionDirection
+    quantity_ratio: int = 1
+    strike_slot: int = 0
+    expiry_slot: int = 0
+
+    @field_validator("role", mode="before")
+    @classmethod
+    def _v_role(cls, value: object) -> str:
+        return _s_text(value, "role", max_len=64)
+
+    @field_validator("option_type", mode="before")
+    @classmethod
+    def _v_ot(cls, value: object) -> OptionType | None:
+        if value is None:
+            return None
+        return _s_enum(value, OptionType, "option_type")
+
+    @field_validator("direction", mode="before")
+    @classmethod
+    def _v_dir(cls, value: object) -> PositionDirection:
+        return _s_enum(value, PositionDirection, "direction")
+
+    @field_validator("quantity_ratio", "strike_slot", "expiry_slot", mode="before")
+    @classmethod
+    def _v_ints(cls, value: object, info: Any) -> int:
+        fname = str(info.field_name)
+        min_val = 1 if fname == "quantity_ratio" else 0
+        return _s_int(value, fname, minimum=min_val, maximum=16)
+
+
+_FAMILY_STRUCTURAL_TRUTH: Mapping[
+    StrategyFamily,
+    tuple[StrategySupportLevel, PayoffRiskProfile, int, int, bool],
+] = MappingProxyType(
+    {
+        StrategyFamily.LONG_CALL: (
+            StrategySupportLevel.FULLY_SUPPORTED_SAME_EXPIRY,
+            PayoffRiskProfile.ASYMMETRIC_LONG_OPTIONALITY,
+            1,
+            1,
+            True,
+        ),
+        StrategyFamily.LONG_PUT: (
+            StrategySupportLevel.FULLY_SUPPORTED_SAME_EXPIRY,
+            PayoffRiskProfile.ASYMMETRIC_LONG_OPTIONALITY,
+            1,
+            1,
+            True,
+        ),
+        StrategyFamily.CASH_SECURED_PUT: (
+            StrategySupportLevel.FULLY_SUPPORTED_SAME_EXPIRY,
+            PayoffRiskProfile.CASH_SECURED_DOWNSIDE,
+            1,
+            1,
+            True,
+        ),
+        StrategyFamily.BULL_CALL_SPREAD: (
+            StrategySupportLevel.FULLY_SUPPORTED_SAME_EXPIRY,
+            PayoffRiskProfile.DEFINED_RISK_DEBIT,
+            2,
+            2,
+            True,
+        ),
+        StrategyFamily.BEAR_PUT_SPREAD: (
+            StrategySupportLevel.FULLY_SUPPORTED_SAME_EXPIRY,
+            PayoffRiskProfile.DEFINED_RISK_DEBIT,
+            2,
+            2,
+            True,
+        ),
+        StrategyFamily.BULL_PUT_SPREAD: (
+            StrategySupportLevel.FULLY_SUPPORTED_SAME_EXPIRY,
+            PayoffRiskProfile.DEFINED_RISK_CREDIT,
+            2,
+            2,
+            True,
+        ),
+        StrategyFamily.BEAR_CALL_SPREAD: (
+            StrategySupportLevel.FULLY_SUPPORTED_SAME_EXPIRY,
+            PayoffRiskProfile.DEFINED_RISK_CREDIT,
+            2,
+            2,
+            True,
+        ),
+        StrategyFamily.LONG_STRADDLE: (
+            StrategySupportLevel.FULLY_SUPPORTED_SAME_EXPIRY,
+            PayoffRiskProfile.ASYMMETRIC_LONG_OPTIONALITY,
+            2,
+            2,
+            True,
+        ),
+        StrategyFamily.SHORT_STRADDLE: (
+            StrategySupportLevel.FULLY_SUPPORTED_SAME_EXPIRY,
+            PayoffRiskProfile.UNDEFINED_TWO_SIDED_TAIL_EXPOSED,
+            2,
+            2,
+            True,
+        ),
+        StrategyFamily.LONG_STRANGLE: (
+            StrategySupportLevel.FULLY_SUPPORTED_SAME_EXPIRY,
+            PayoffRiskProfile.ASYMMETRIC_LONG_OPTIONALITY,
+            2,
+            2,
+            True,
+        ),
+        StrategyFamily.SHORT_STRANGLE: (
+            StrategySupportLevel.FULLY_SUPPORTED_SAME_EXPIRY,
+            PayoffRiskProfile.UNDEFINED_TWO_SIDED_TAIL_EXPOSED,
+            2,
+            2,
+            True,
+        ),
+        StrategyFamily.IRON_CONDOR: (
+            StrategySupportLevel.FULLY_SUPPORTED_SAME_EXPIRY,
+            PayoffRiskProfile.DEFINED_RISK_CREDIT,
+            4,
+            4,
+            True,
+        ),
+        StrategyFamily.IRON_BUTTERFLY: (
+            StrategySupportLevel.FULLY_SUPPORTED_SAME_EXPIRY,
+            PayoffRiskProfile.DEFINED_RISK_CREDIT,
+            4,
+            4,
+            True,
+        ),
+        StrategyFamily.CALENDAR_SPREAD: (
+            StrategySupportLevel.CONDITIONALLY_SUPPORTED_HORIZON_ONLY,
+            PayoffRiskProfile.DEFINED_RISK_DEBIT,
+            2,
+            2,
+            False,
+        ),
+        StrategyFamily.DIAGONAL_SPREAD: (
+            StrategySupportLevel.CONDITIONALLY_SUPPORTED_HORIZON_ONLY,
+            PayoffRiskProfile.DEFINED_RISK_DEBIT,
+            2,
+            2,
+            False,
+        ),
+        StrategyFamily.COVERED_CALL: (
+            StrategySupportLevel.UNSUPPORTED_REQUIRES_UNDERLYING_LEG,
+            PayoffRiskProfile.CASH_SECURED_DOWNSIDE,
+            2,
+            2,
+            True,
+        ),
+        StrategyFamily.PROTECTIVE_PUT: (
+            StrategySupportLevel.UNSUPPORTED_REQUIRES_UNDERLYING_LEG,
+            PayoffRiskProfile.ASYMMETRIC_LONG_OPTIONALITY,
+            2,
+            2,
+            True,
+        ),
+    }
+)
+
+
+class StrategyArchetypeSpec(BaseModel):
+    """Authoritative capability and structural truth specification for one strategy family."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    family: StrategyFamily
+    support_level: StrategySupportLevel
+    risk_profile: PayoffRiskProfile
+    leg_templates: tuple[StrategyLegTemplate, ...] = ()
+    min_legs: int
+    max_legs: int
+    requires_same_expiry: bool
+    requires_same_option_type: bool = True
+    requires_same_underlying: bool = True
+    requires_underlying_leg: bool = False
+    requires_margin_model: bool = True
+    strike_relationship: str
+    expiry_relationship: str
+    required_exercise_style: ExerciseStyle = ExerciseStyle.EUROPEAN
+    requires_explicit_settlement_type: bool = True
+    supported_settlement_types: tuple[SettlementType, ...] = (
+        SettlementType.CASH,
+        SettlementType.PHYSICAL,
+    )
+    required_underlying_fields: tuple[str, ...] = ("spot_price", "currency", "asset_id")
+    required_chain_fields: tuple[str, ...] = (
+        "bid",
+        "ask",
+        "strike_price",
+        "expiration_date",
+        "multiplier",
+        "settlement_type",
+    )
+    requires_volatility_summary: bool = False
+    required_volatility_fields: tuple[str, ...] = ()
+    min_dte_days: int = 1
+    supported_asset_categories: tuple[AssetCategory, ...]
+    compatible_regimes: tuple[CanonicalRegimeLabel, ...]
+    rejection_conditions: tuple[RejectionReasonCode, ...]
+    limitations: tuple[str, ...] = ()
+
+    @field_validator("family", mode="before")
+    @classmethod
+    def _v_fam(cls, value: object) -> StrategyFamily:
+        return _s_enum(value, StrategyFamily, "family")
+
+    @field_validator("support_level", mode="before")
+    @classmethod
+    def _v_sup(cls, value: object) -> StrategySupportLevel:
+        return _s_enum(value, StrategySupportLevel, "support_level")
+
+    @field_validator("risk_profile", mode="before")
+    @classmethod
+    def _v_rp(cls, value: object) -> PayoffRiskProfile:
+        return _s_enum(value, PayoffRiskProfile, "risk_profile")
+
+    @field_validator("leg_templates", mode="before")
+    @classmethod
+    def _v_leg_tmpls(cls, value: object) -> tuple[StrategyLegTemplate, ...]:
+        raw = _s_seq(value, "leg_templates", max_items=8)
+        items: list[StrategyLegTemplate] = []
+        for idx, item in enumerate(raw):
+            if not isinstance(item, StrategyLegTemplate):
+                raise StrategyValidationError(
+                    f"leg_templates[{idx}] must be a StrategyLegTemplate instance."
+                )
+            items.append(item)
+        return tuple(items)
+
+    @field_validator("required_exercise_style", mode="before")
+    @classmethod
+    def _v_es(cls, value: object) -> ExerciseStyle:
+        return _s_enum(value, ExerciseStyle, "required_exercise_style")
+
+    @field_validator(
+        "requires_same_expiry",
+        "requires_same_option_type",
+        "requires_same_underlying",
+        "requires_underlying_leg",
+        "requires_margin_model",
+        "requires_explicit_settlement_type",
+        "requires_volatility_summary",
+        mode="before",
+    )
+    @classmethod
+    def _v_bools(cls, value: object, info: Any) -> bool:
+        return _s_bool(value, str(info.field_name))
+
+    @field_validator("min_legs", "max_legs", "min_dte_days", mode="before")
+    @classmethod
+    def _v_cnts(cls, value: object, info: Any) -> int:
+        return _s_int(value, str(info.field_name), minimum=0, maximum=3650)
+
+    @field_validator("strike_relationship", "expiry_relationship", mode="before")
+    @classmethod
+    def _v_rels(cls, value: object, info: Any) -> str:
+        return _s_text(value, str(info.field_name), max_len=256)
+
+    @field_validator(
+        "required_underlying_fields",
+        "required_chain_fields",
+        "required_volatility_fields",
+        "limitations",
+        mode="before",
+    )
+    @classmethod
+    def _v_strs(cls, value: object, info: Any) -> tuple[str, ...]:
+        raw = _s_seq(value, str(info.field_name), max_items=32)
+        return tuple(_s_text(x, str(info.field_name), max_len=256) for x in raw)
+
+    @field_validator("supported_settlement_types", mode="before")
+    @classmethod
+    def _v_setts(cls, value: object) -> tuple[SettlementType, ...]:
+        raw = _s_seq(value, "supported_settlement_types", max_items=4)
+        if not raw:
+            raise StrategyValidationError(
+                "StrategyArchetypeSpec requires non-empty supported_settlement_types."
+            )
+        return tuple(_s_enum(x, SettlementType, "supported_settlement_types") for x in raw)
+
+    @field_validator("supported_asset_categories", mode="before")
+    @classmethod
+    def _v_cats(cls, value: object) -> tuple[AssetCategory, ...]:
+        raw = _s_seq(value, "supported_asset_categories", max_items=16)
+        if not raw:
+            raise StrategyValidationError(
+                "StrategyArchetypeSpec requires non-empty supported_asset_categories."
+            )
+        return tuple(_s_enum(x, AssetCategory, "supported_asset_categories") for x in raw)
+
+    @field_validator("compatible_regimes", mode="before")
+    @classmethod
+    def _v_regs(cls, value: object) -> tuple[CanonicalRegimeLabel, ...]:
+        raw = _s_seq(value, "compatible_regimes", max_items=16)
+        return tuple(_s_enum(x, CanonicalRegimeLabel, "compatible_regimes") for x in raw)
+
+    @field_validator("rejection_conditions", mode="before")
+    @classmethod
+    def _v_rejs(cls, value: object) -> tuple[RejectionReasonCode, ...]:
+        raw = _s_seq(value, "rejection_conditions", max_items=32)
+        return tuple(_s_enum(x, RejectionReasonCode, "rejection_conditions") for x in raw)
+
+    @model_validator(mode="after")
+    def _v_archetype_invariants(self) -> StrategyArchetypeSpec:
+        if self.min_legs > self.max_legs:
+            raise StrategyValidationError("min_legs cannot exceed max_legs.")
+        exp_sup, exp_rp, exp_min_l, exp_max_l, exp_same_exp = _FAMILY_STRUCTURAL_TRUTH[self.family]
+        if (
+            self.support_level != exp_sup
+            or self.risk_profile != exp_rp
+            or self.min_legs != exp_min_l
+            or self.max_legs != exp_max_l
+            or self.requires_same_expiry != exp_same_exp
+        ):
+            raise StrategyValidationError(
+                f"StrategyArchetypeSpec for '{self.family.value}' contradicts structural truth."
+            )
+        if self.support_level == StrategySupportLevel.UNSUPPORTED_REQUIRES_UNDERLYING_LEG:
+            if not self.requires_underlying_leg:
+                raise StrategyValidationError(
+                    "UNSUPPORTED_REQUIRES_UNDERLYING_LEG requires requires_underlying_leg=True."
+                )
+            if not self.limitations:
+                raise StrategyValidationError(
+                    "Unsupported strategy archetypes must state explicit limitations."
+                )
+        else:
+            if self.requires_underlying_leg:
+                raise StrategyValidationError(
+                    "Supported option strategies cannot require an unmodeled underlying leg."
+                )
+            if len(self.leg_templates) < 1:
+                raise StrategyValidationError(
+                    "Supported strategy archetypes require at least one leg template."
+                )
+            if not (self.min_legs <= len(self.leg_templates) <= self.max_legs):
+                raise StrategyValidationError(
+                    "len(leg_templates) must lie within [min_legs, max_legs]."
+                )
+        if self.leg_templates:
+            roles = [t.role for t in self.leg_templates]
+            if len(set(roles)) != len(roles):
+                raise StrategyValidationError(
+                    "StrategyArchetypeSpec leg_templates roles must be distinct."
+                )
+            exp_slots = {t.expiry_slot for t in self.leg_templates}
+            if self.requires_same_expiry and len(exp_slots) != 1:
+                raise StrategyValidationError(
+                    "requires_same_expiry=True requires a single shared expiry_slot across legs."
+                )
+            if not self.requires_same_expiry and len(exp_slots) < 2:
+                raise StrategyValidationError(
+                    "requires_same_expiry=False requires at least two distinct expiry_slots."
+                )
+            opt_types = {t.option_type for t in self.leg_templates}
+            if self.requires_same_option_type and len(opt_types) != 1:
+                raise StrategyValidationError(
+                    "requires_same_option_type=True requires uniform option_type in leg_templates."
+                )
+        if self.support_level == StrategySupportLevel.CONDITIONALLY_SUPPORTED_HORIZON_ONLY:
+            if self.requires_same_expiry:
+                raise StrategyValidationError(
+                    "CONDITIONALLY_SUPPORTED_HORIZON_ONLY strategies require differing expiries."
+                )
+            if not self.limitations:
+                raise StrategyValidationError(
+                    "Conditionally supported strategies must state explicit limitations."
+                )
+        if (
+            self.support_level == StrategySupportLevel.FULLY_SUPPORTED_SAME_EXPIRY
+            and not self.requires_same_expiry
+        ):
+            raise StrategyValidationError(
+                "FULLY_SUPPORTED_SAME_EXPIRY requires requires_same_expiry=True."
+            )
+        return self
+
+
+class StrikeSelectionConfig(BaseModel):
+    """Deterministic strike selection and distance constraints for candidate construction."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    mode: StrikeSelectionMode = StrikeSelectionMode.NEAREST_ELIGIBLE
+    exact_strikes: tuple[Decimal, ...] = ()
+    target_spot_offsets_pct: tuple[Decimal, ...] = (
+        Decimal("-0.05"),
+        Decimal("0"),
+        Decimal("0.05"),
+    )
+    min_moneyness_ratio: Decimal | None = None
+    max_moneyness_ratio: Decimal | None = None
+    max_strike_distance_pct: Decimal = Decimal("0.20")
+    require_two_sided_l1: bool = True
+    min_quote_grade: HistoricalDataGrade = HistoricalDataGrade.GOLD
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _v_mode(cls, value: object) -> StrikeSelectionMode:
+        return _s_enum(value, StrikeSelectionMode, "mode")
+
+    @field_validator("min_quote_grade", mode="before")
+    @classmethod
+    def _v_grade(cls, value: object) -> HistoricalDataGrade:
+        g = _s_enum(value, HistoricalDataGrade, "min_quote_grade")
+        if g == HistoricalDataGrade.REJECTED:
+            raise StrategyValidationError("min_quote_grade cannot be REJECTED.")
+        return g
+
+    @field_validator("require_two_sided_l1", mode="before")
+    @classmethod
+    def _v_req_l1(cls, value: object) -> bool:
+        return _s_bool(value, "require_two_sided_l1")
+
+    @field_validator("exact_strikes", mode="before")
+    @classmethod
+    def _v_ex_strikes(cls, value: object) -> tuple[Decimal, ...]:
+        raw = _s_seq(value, "exact_strikes", max_items=64)
+        cleaned = sorted({_s_pos_dec(x, "exact_strikes[]") for x in raw})
+        return tuple(cleaned)
+
+    @field_validator("target_spot_offsets_pct", mode="before")
+    @classmethod
+    def _v_offsets(cls, value: object) -> tuple[Decimal, ...]:
+        raw = _s_seq(value, "target_spot_offsets_pct", max_items=32)
+        cleaned: set[Decimal] = set()
+        for item in raw:
+            d = _s_dec(item, "target_spot_offsets_pct[]")
+            if d <= Decimal("-1") or d > Decimal("5"):
+                raise StrategyValidationError(
+                    f"target_spot_offsets_pct entry {d} must lie in (-1, 5]."
+                )
+            cleaned.add(d)
+        return tuple(sorted(cleaned))
+
+    @field_validator(
+        "min_moneyness_ratio",
+        "max_moneyness_ratio",
+        "max_strike_distance_pct",
+        mode="before",
+    )
+    @classmethod
+    def _v_ratios(cls, value: object, info: Any) -> Decimal | None:
+        fname = str(info.field_name)
+        if value is None and fname != "max_strike_distance_pct":
+            return None
+        return _s_pos_dec(value, fname)
+
+    @model_validator(mode="after")
+    def _v_strike_cfg(self) -> StrikeSelectionConfig:
+        if self.max_strike_distance_pct > _ONE:
+            raise StrategyValidationError("max_strike_distance_pct cannot exceed 1.0 (100%).")
+        if self.mode == StrikeSelectionMode.EXACT_STRIKE and not self.exact_strikes:
+            raise StrategyValidationError("EXACT_STRIKE mode requires non-empty exact_strikes.")
+        if (
+            self.mode == StrikeSelectionMode.RELATIVE_TO_SPOT_PCT
+            and not self.target_spot_offsets_pct
+        ):
+            raise StrategyValidationError(
+                "RELATIVE_TO_SPOT_PCT mode requires non-empty target_spot_offsets_pct."
+            )
+        if (
+            self.min_moneyness_ratio is not None
+            and self.max_moneyness_ratio is not None
+            and self.min_moneyness_ratio > self.max_moneyness_ratio
+        ):
+            raise StrategyValidationError("min_moneyness_ratio cannot exceed max_moneyness_ratio.")
+        if (
+            self.mode == StrikeSelectionMode.MONEYNESS_BAND
+            and self.min_moneyness_ratio is None
+            and self.max_moneyness_ratio is None
+        ):
+            raise StrategyValidationError(
+                "MONEYNESS_BAND mode requires min_moneyness_ratio and/or max_moneyness_ratio."
+            )
+        return self
+
+
+class ExpirySelectionConfig(BaseModel):
+    """Deterministic expiration and DTE horizon filtering configuration."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    mode: ExpirySelectionMode = ExpirySelectionMode.DTE_RANGE
+    exact_expiries: tuple[date, ...] = ()
+    min_dte_days: int = 5
+    max_dte_days: int = 45
+    min_calendar_leg_gap_days: int = 7
+    max_horizon_days: int | None = None
+    physical_expiry_week_min_dte: int = 5
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _v_mode(cls, value: object) -> ExpirySelectionMode:
+        return _s_enum(value, ExpirySelectionMode, "mode")
+
+    @field_validator("exact_expiries", mode="before")
+    @classmethod
+    def _v_ex_exp(cls, value: object) -> tuple[date, ...]:
+        raw = _s_seq(value, "exact_expiries", max_items=32)
+        cleaned: set[date] = set()
+        for item in raw:
+            try:
+                cleaned.add(validate_strict_date(item, "exact_expiries[]"))
+            except DomainValidationError as exc:
+                raise StrategyValidationError(str(exc)) from exc
+        return tuple(sorted(cleaned))
+
+    @field_validator(
+        "min_dte_days",
+        "max_dte_days",
+        "min_calendar_leg_gap_days",
+        "physical_expiry_week_min_dte",
+        mode="before",
+    )
+    @classmethod
+    def _v_dtes(cls, value: object, info: Any) -> int:
+        fname = str(info.field_name)
+        min_v = 1 if fname in ("min_dte_days", "min_calendar_leg_gap_days") else 0
+        return _s_int(value, fname, minimum=min_v, maximum=3650)
+
+    @field_validator("max_horizon_days", mode="before")
+    @classmethod
+    def _v_horiz(cls, value: object) -> int | None:
+        if value is None:
+            return None
+        return _s_int(value, "max_horizon_days", minimum=1, maximum=3650)
+
+    @model_validator(mode="after")
+    def _v_exp_cfg(self) -> ExpirySelectionConfig:
+        if self.min_dte_days > self.max_dte_days:
+            raise StrategyValidationError("min_dte_days cannot exceed max_dte_days.")
+        if self.mode == ExpirySelectionMode.EXACT_EXPIRY and not self.exact_expiries:
+            raise StrategyValidationError("EXACT_EXPIRY mode requires non-empty exact_expiries.")
+        if self.mode == ExpirySelectionMode.HORIZON_BOUNDED and self.max_horizon_days is None:
+            raise StrategyValidationError(
+                "HORIZON_BOUNDED mode requires explicit max_horizon_days."
+            )
+        return self
+
+
+class StrategyGenerationConfig(BaseModel):
+    """Explicit generation, liquidity, risk budget, and resource-cap configuration."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    allowed_families: tuple[StrategyFamily, ...]
+    allow_undefined_risk: bool = False
+    allow_conditional_horizon_strategies: bool = True
+    strike_selection: StrikeSelectionConfig = Field(default_factory=StrikeSelectionConfig)
+    expiry_selection: ExpirySelectionConfig = Field(default_factory=ExpirySelectionConfig)
+    max_relative_bid_ask_spread: Decimal = Decimal("0.15")
+    execution_policy: ExecutionPolicyConfig = Field(default_factory=ExecutionPolicyConfig)
+    contract_quantity: Decimal = Decimal("1")
+    available_capital_budget: Decimal
+    existing_reserved_cash: Decimal = Decimal("0")
+    max_risk_per_trade: Decimal
+    default_segment: str | None = None
+    default_tick_size: Decimal | None = None
+    allow_physical_expiry_week: bool = False
+    allow_synthetic_in_backtest: bool = False
+    fail_on_ineligible_context: bool = False
+    fail_on_resource_limit: bool = False
+    max_candidates_per_family: int = 25
+    max_generated_candidates: int = 100
+    max_combinations_examined: int = 2_000
+
+    @field_validator("allowed_families", mode="before")
+    @classmethod
+    def _v_fams(cls, value: object) -> tuple[StrategyFamily, ...]:
+        raw = _s_seq(value, "allowed_families", max_items=32)
+        if not raw:
+            raise StrategyValidationError("allowed_families must contain at least one family.")
+        deduped: list[StrategyFamily] = []
+        seen: set[StrategyFamily] = set()
+        for item in raw:
+            fam = _s_enum(item, StrategyFamily, "allowed_families")
+            if fam not in seen:
+                seen.add(fam)
+                deduped.append(fam)
+        return tuple(deduped)
+
+    @field_validator(
+        "allow_undefined_risk",
+        "allow_conditional_horizon_strategies",
+        "allow_physical_expiry_week",
+        "allow_synthetic_in_backtest",
+        "fail_on_ineligible_context",
+        "fail_on_resource_limit",
+        mode="before",
+    )
+    @classmethod
+    def _v_bools(cls, value: object, info: Any) -> bool:
+        return _s_bool(value, str(info.field_name))
+
+    @field_validator("max_relative_bid_ask_spread", "existing_reserved_cash", mode="before")
+    @classmethod
+    def _v_nonneg(cls, value: object, info: Any) -> Decimal:
+        return _s_non_neg_dec(value, str(info.field_name))
+
+    @field_validator(
+        "contract_quantity",
+        "available_capital_budget",
+        "max_risk_per_trade",
+        mode="before",
+    )
+    @classmethod
+    def _v_pos(cls, value: object, info: Any) -> Decimal:
+        return _s_pos_dec(value, str(info.field_name))
+
+    @field_validator("default_tick_size", mode="before")
+    @classmethod
+    def _v_tick(cls, value: object) -> Decimal | None:
+        if value is None:
+            return None
+        return _s_pos_dec(value, "default_tick_size")
+
+    @field_validator("default_segment", mode="before")
+    @classmethod
+    def _v_seg(cls, value: object) -> str | None:
+        cleaned = _s_opt_text(value, "default_segment", max_len=64)
+        return cleaned.upper() if cleaned is not None else None
+
+    @field_validator(
+        "max_candidates_per_family",
+        "max_generated_candidates",
+        "max_combinations_examined",
+        mode="before",
+    )
+    @classmethod
+    def _v_limits(cls, value: object, info: Any) -> int:
+        fname = str(info.field_name)
+        max_lim = 50_000 if fname == "max_combinations_examined" else 2_000
+        return _s_int(value, fname, minimum=1, maximum=max_lim)
+
+    @model_validator(mode="after")
+    def _v_gen_cfg(self) -> StrategyGenerationConfig:
+        if self.max_relative_bid_ask_spread > _ONE:
+            raise StrategyValidationError("max_relative_bid_ask_spread cannot exceed 1.0.")
+        if self.contract_quantity != self.contract_quantity.to_integral_value():
+            raise StrategyValidationError("contract_quantity must be an integer contract count.")
+        if self.max_candidates_per_family > self.max_generated_candidates:
+            raise StrategyValidationError(
+                "max_candidates_per_family cannot exceed max_generated_candidates."
+            )
+        if self.existing_reserved_cash > self.available_capital_budget:
+            raise StrategyConstructionError(
+                "existing_reserved_cash cannot exceed available_capital_budget."
+            )
+        return self
+
+
+class StrategyLegSpec(BaseModel):
+    """Immutable economic, contract, and execution-quote provenance specification per leg."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    role: str
+    instrument_id: str
+    contract_id: str
+    underlying_asset_id: str
+    option_type: OptionType
+    direction: PositionDirection
+    strike_price: Decimal
+    expiration_date: date
+    quantity: Decimal
+    multiplier: Decimal
+    lot_size: Decimal | None = None
+    exercise_style: ExerciseStyle
+    settlement_type: SettlementType
+    currency: str
+    contract: OptionContract
+    quote_source: str
+    quote_origin: DataOrigin
+    epistemic_origin: EpistemicOriginTag
+    quote_grade: HistoricalDataGrade
+    data_quality: DataQualityStatus
+    bid: Decimal | None = None
+    ask: Decimal | None = None
+    mid_price: Decimal | None = None
+    last_price: Decimal | None = None
+    quote_timestamp_utc: datetime
+    liquidity_evaluation: LiquidityEvaluation
+    entry_pricing: FillPricingBreakdown
+    entry_transaction_cost: TransactionCostBreakdown
+    executable_entry_price: Decimal
+
+    @field_validator(
+        "role", "instrument_id", "contract_id", "underlying_asset_id", "quote_source", mode="before"
+    )
+    @classmethod
+    def _v_ids(cls, value: object, info: Any) -> str:
+        return _s_text(value, str(info.field_name), max_len=128)
+
+    @field_validator("option_type", mode="before")
+    @classmethod
+    def _v_ot(cls, value: object) -> OptionType:
+        return _s_enum(value, OptionType, "option_type")
+
+    @field_validator("direction", mode="before")
+    @classmethod
+    def _v_dir(cls, value: object) -> PositionDirection:
+        return _s_enum(value, PositionDirection, "direction")
+
+    @field_validator("exercise_style", mode="before")
+    @classmethod
+    def _v_es(cls, value: object) -> ExerciseStyle:
+        return _s_enum(value, ExerciseStyle, "exercise_style")
+
+    @field_validator("settlement_type", mode="before")
+    @classmethod
+    def _v_st(cls, value: object) -> SettlementType:
+        return _s_enum(value, SettlementType, "settlement_type")
+
+    @field_validator("quote_origin", mode="before")
+    @classmethod
+    def _v_qo(cls, value: object) -> DataOrigin:
+        return _s_enum(value, DataOrigin, "quote_origin")
+
+    @field_validator("epistemic_origin", mode="before")
+    @classmethod
+    def _v_eo(cls, value: object) -> EpistemicOriginTag:
+        return _s_enum(value, EpistemicOriginTag, "epistemic_origin")
+
+    @field_validator("quote_grade", mode="before")
+    @classmethod
+    def _v_qg(cls, value: object) -> HistoricalDataGrade:
+        return _s_enum(value, HistoricalDataGrade, "quote_grade")
+
+    @field_validator("data_quality", mode="before")
+    @classmethod
+    def _v_dq(cls, value: object) -> DataQualityStatus:
+        return _s_enum(value, DataQualityStatus, "data_quality")
+
+    @field_validator("currency", mode="before")
+    @classmethod
+    def _v_ccy(cls, value: object) -> str:
+        return _s_currency(value, "currency")
+
+    @field_validator("expiration_date", mode="before")
+    @classmethod
+    def _v_exp(cls, value: object) -> date:
+        try:
+            return validate_strict_date(value, "expiration_date")
+        except DomainValidationError as exc:
+            raise StrategyValidationError(str(exc)) from exc
+
+    @field_validator("quote_timestamp_utc", mode="before")
+    @classmethod
+    def _v_qts(cls, value: object) -> datetime:
+        return _s_utc(value, "quote_timestamp_utc")
+
+    @field_validator(
+        "strike_price",
+        "quantity",
+        "multiplier",
+        "executable_entry_price",
+        mode="before",
+    )
+    @classmethod
+    def _v_pos_decs(cls, value: object, info: Any) -> Decimal:
+        return _s_pos_dec(value, str(info.field_name))
+
+    @field_validator("lot_size", mode="before")
+    @classmethod
+    def _v_lot(cls, value: object) -> Decimal | None:
+        if value is None:
+            return None
+        return _s_pos_dec(value, "lot_size")
+
+    @field_validator("bid", "ask", "mid_price", "last_price", mode="before")
+    @classmethod
+    def _v_opt_px(cls, value: object, info: Any) -> Decimal | None:
+        return _s_opt_non_neg_dec(value, str(info.field_name))
+
+    @model_validator(mode="after")
+    def _v_leg_spec_invariants(self) -> StrategyLegSpec:
+        c = self.contract
+        if c.contract_id != self.contract_id or self.instrument_id != self.contract_id:
+            raise StrategyConstructionError(
+                "StrategyLegSpec contract_id, instrument_id, and contract.contract_id must match."
+            )
+        if c.underlying_asset_id != self.underlying_asset_id:
+            raise StrategyConstructionError(
+                "StrategyLegSpec underlying_asset_id mismatches contract.underlying_asset_id."
+            )
+        if c.option_type != self.option_type:
+            raise StrategyConstructionError("StrategyLegSpec option_type mismatches contract.")
+        if c.strike_price != self.strike_price:
+            raise StrategyConstructionError("StrategyLegSpec strike_price mismatches contract.")
+        if c.expiration_date != self.expiration_date:
+            raise StrategyConstructionError("StrategyLegSpec expiration_date mismatches contract.")
+        if c.multiplier != self.multiplier:
+            raise StrategyConstructionError("StrategyLegSpec multiplier mismatches contract.")
+        if c.currency != self.currency:
+            raise StrategyConstructionError("StrategyLegSpec currency mismatches contract.")
+        if c.exercise_style != self.exercise_style:
+            raise StrategyConstructionError("StrategyLegSpec exercise_style mismatches contract.")
+        if c.settlement_type != self.settlement_type:
+            raise StrategyConstructionError(
+                "StrategyLegSpec settlement_type mismatches contract.settlement_type."
+            )
+        if self.bid is not None and self.ask is not None and self.bid > self.ask:
+            raise StrategyConstructionError(
+                f"StrategyLegSpec bid ({self.bid}) cannot exceed ask ({self.ask})."
+            )
+        if (
+            self.bid is not None
+            and self.ask is not None
+            and self.mid_price is not None
+            and not (self.bid <= self.mid_price <= self.ask)
+        ):
+            raise StrategyConstructionError(
+                f"StrategyLegSpec mid_price ({self.mid_price}) must lie within "
+                f"[bid={self.bid}, ask={self.ask}]."
+            )
+        expected_side = (
+            OrderSide.BUY if self.direction == PositionDirection.LONG else OrderSide.SELL
+        )
+        if self.entry_transaction_cost.side != expected_side:
+            raise StrategyConstructionError(
+                f"entry_transaction_cost.side ({self.entry_transaction_cost.side.value}) "
+                f"mismatches leg direction '{self.direction.value}'."
+            )
+        if self.entry_transaction_cost.currency != self.currency:
+            raise StrategyConstructionError(
+                "entry_transaction_cost.currency mismatches StrategyLegSpec currency."
+            )
+        if self.executable_entry_price != self.entry_pricing.rounded_fill_price:
+            raise StrategyConstructionError(
+                "executable_entry_price must match entry_pricing.rounded_fill_price."
+            )
+        if self.entry_pricing.liquidity_source != self.liquidity_evaluation.source_kind:
+            raise StrategyConstructionError(
+                "entry_pricing.liquidity_source mismatches liquidity_evaluation.source_kind."
+            )
+        if self.entry_pricing.quote_grade != self.quote_grade:
+            raise StrategyConstructionError(
+                "entry_pricing.quote_grade mismatches StrategyLegSpec.quote_grade."
+            )
+        if self.entry_pricing.quote_origin != self.quote_origin:
+            raise StrategyConstructionError(
+                "entry_pricing.quote_origin mismatches StrategyLegSpec.quote_origin."
+            )
+        if self.entry_pricing.quote_timestamp_utc != self.quote_timestamp_utc:
+            raise StrategyConstructionError(
+                "entry_pricing.quote_timestamp_utc mismatches StrategyLegSpec.quote_timestamp_utc."
+            )
+        if self.entry_pricing.bid_at_exec != self.bid or self.entry_pricing.ask_at_exec != self.ask:
+            raise StrategyConstructionError(
+                "entry_pricing bid/ask snapshots mismatch StrategyLegSpec bid/ask."
+            )
+        if self.liquidity_evaluation.available_quantity < self.quantity:
+            raise StrategyConstructionError(
+                "liquidity_evaluation.available_quantity is insufficient for leg quantity."
+            )
+        return self
+
+
+class CashSecuredPutCollateralSpec(BaseModel):
+    """Explicit Cash-Secured Put cash-lock, notional, and capital decomposition."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    contract_id: str
+    strike_price: Decimal
+    quantity: Decimal
+    multiplier: Decimal
+    contract_notional: Decimal
+    gross_collateral_required: Decimal
+    existing_reserved_cash: Decimal
+    available_eligible_cash: Decimal
+    net_entry_cash_flow: Decimal
+    capital_required: Decimal
+    max_loss_at_zero: Decimal
+    collateral_sufficiency_verified: bool
+
+    @field_validator("contract_id", mode="before")
+    @classmethod
+    def _v_cid(cls, value: object) -> str:
+        return _s_text(value, "contract_id", max_len=128)
+
+    @field_validator(
+        "strike_price",
+        "quantity",
+        "multiplier",
+        "contract_notional",
+        "gross_collateral_required",
+        mode="before",
+    )
+    @classmethod
+    def _v_pos(cls, value: object, info: Any) -> Decimal:
+        return _s_pos_dec(value, str(info.field_name))
+
+    @field_validator(
+        "existing_reserved_cash",
+        "available_eligible_cash",
+        "capital_required",
+        "max_loss_at_zero",
+        mode="before",
+    )
+    @classmethod
+    def _v_nonneg(cls, value: object, info: Any) -> Decimal:
+        return _s_non_neg_dec(value, str(info.field_name))
+
+    @field_validator("net_entry_cash_flow", mode="before")
+    @classmethod
+    def _v_signed(cls, value: object) -> Decimal:
+        return _s_dec(value, "net_entry_cash_flow")
+
+    @field_validator("collateral_sufficiency_verified", mode="before")
+    @classmethod
+    def _v_bool(cls, value: object) -> bool:
+        return _s_bool(value, "collateral_sufficiency_verified")
+
+    @model_validator(mode="after")
+    def _v_csp_math(self) -> CashSecuredPutCollateralSpec:
+        with calculation_decimal_context():
+            expected_notional = self.strike_price * self.quantity * self.multiplier
+            expected_zero_loss = max(
+                _ZERO, self.gross_collateral_required - self.net_entry_cash_flow
+            )
+        if self.contract_notional != expected_notional:
+            raise StrategyConstructionError(
+                f"CSP contract_notional ({self.contract_notional}) != {expected_notional}."
+            )
+        if self.gross_collateral_required != self.contract_notional:
+            raise StrategyConstructionError(
+                "CSP gross_collateral_required must equal contract_notional (K * q * m)."
+            )
+        if self.capital_required < expected_zero_loss:
+            raise StrategyConstructionError(
+                "CSP capital_required cannot be less than K*q*m - net_entry_cash_flow "
+                "(no hidden naked margin)."
+            )
+        if self.max_loss_at_zero != expected_zero_loss:
+            raise StrategyConstructionError(
+                f"CSP max_loss_at_zero ({self.max_loss_at_zero}) != {expected_zero_loss}."
+            )
+        if self.collateral_sufficiency_verified != (
+            self.capital_required <= self.available_eligible_cash
+        ):
+            raise StrategyConstructionError(
+                "CSP collateral_sufficiency_verified conflicts with capital_required vs "
+                "available_eligible_cash."
+            )
+        return self
+
+
+class StrategyCandidateSpec(BaseModel):
+    """Validated, executable-priced candidate option strategy ready for evaluation."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    candidate_id: str
+    family: StrategyFamily
+    support_level: StrategySupportLevel
+    risk_profile: PayoffRiskProfile
+    strategy: Strategy
+    leg_specs: tuple[StrategyLegSpec, ...]
+    csp_collateral: CashSecuredPutCollateralSpec | None = None
+    evaluation_horizon_days: int
+    liquidity_status: LiquidityAssessmentStatus
+    margin_status: MarginAssessmentStatus
+    net_initial_cash_flow: Decimal
+    total_entry_transaction_cost: Decimal
+    estimated_entry_slippage_cost: Decimal
+    initial_margin_required: Decimal
+    capital_required: Decimal
+    spread_groups: tuple[tuple[tuple[str, ...], Decimal], ...] = ()
+    margin_snapshot: MarginRequirementSnapshot
+    selection_method: str
+    data_origins: tuple[EpistemicOriginTag, ...]
+    is_synthetic: bool
+    research_only: bool = True
+    live_trading_authorized: bool = False
+
+    @field_validator("candidate_id", "selection_method", mode="before")
+    @classmethod
+    def _v_txt(cls, value: object, info: Any) -> str:
+        return _s_text(value, str(info.field_name), max_len=256)
+
+    @field_validator("family", mode="before")
+    @classmethod
+    def _v_fam(cls, value: object) -> StrategyFamily:
+        return _s_enum(value, StrategyFamily, "family")
+
+    @field_validator("support_level", mode="before")
+    @classmethod
+    def _v_sup(cls, value: object) -> StrategySupportLevel:
+        return _s_enum(value, StrategySupportLevel, "support_level")
+
+    @field_validator("risk_profile", mode="before")
+    @classmethod
+    def _v_rp(cls, value: object) -> PayoffRiskProfile:
+        return _s_enum(value, PayoffRiskProfile, "risk_profile")
+
+    @field_validator("liquidity_status", mode="before")
+    @classmethod
+    def _v_liq(cls, value: object) -> LiquidityAssessmentStatus:
+        return _s_enum(value, LiquidityAssessmentStatus, "liquidity_status")
+
+    @field_validator("margin_status", mode="before")
+    @classmethod
+    def _v_mar(cls, value: object) -> MarginAssessmentStatus:
+        return _s_enum(value, MarginAssessmentStatus, "margin_status")
+
+    @field_validator("evaluation_horizon_days", mode="before")
+    @classmethod
+    def _v_hd(cls, value: object) -> int:
+        return _s_int(value, "evaluation_horizon_days", minimum=0, maximum=3650)
+
+    @field_validator("net_initial_cash_flow", mode="before")
+    @classmethod
+    def _v_ncf(cls, value: object) -> Decimal:
+        return _s_dec(value, "net_initial_cash_flow")
+
+    @field_validator(
+        "total_entry_transaction_cost",
+        "estimated_entry_slippage_cost",
+        "initial_margin_required",
+        "capital_required",
+        mode="before",
+    )
+    @classmethod
+    def _v_nonneg_costs(cls, value: object, info: Any) -> Decimal:
+        return _s_non_neg_dec(value, str(info.field_name))
+
+    @field_validator("data_origins", mode="before")
+    @classmethod
+    def _v_origins(cls, value: object) -> tuple[EpistemicOriginTag, ...]:
+        raw = _s_seq(value, "data_origins", max_items=16)
+        if not raw:
+            raise StrategyDataProvenanceError(
+                "StrategyCandidateSpec requires non-empty data_origins."
+            )
+        deduped = {_s_enum(x, EpistemicOriginTag, "data_origins") for x in raw}
+        return tuple(sorted(deduped, key=lambda o: o.value))
+
+    @field_validator("spread_groups", mode="before")
+    @classmethod
+    def _v_spread_groups(cls, value: object) -> tuple[tuple[tuple[str, ...], Decimal], ...]:
+        raw_groups = _s_seq(value, "spread_groups", max_items=16)
+        cleaned_groups: list[tuple[tuple[str, ...], Decimal]] = []
+        for idx, grp in enumerate(raw_groups):
+            if isinstance(grp, (str, bytes, Mapping)) or not isinstance(grp, Sequence):
+                raise StrategyValidationError(
+                    f"spread_groups[{idx}] must be a (contract_ids, max_loss_cap) tuple."
+                )
+            if len(grp) != 2:
+                raise StrategyValidationError(
+                    f"spread_groups[{idx}] must contain exactly 2 items: (contract_ids, cap)."
+                )
+            raw_cids = _s_seq(grp[0], f"spread_groups[{idx}].contract_ids", max_items=8)
+            cleaned_cids = tuple(
+                _s_text(cid, f"spread_groups[{idx}].contract_ids", max_len=128) for cid in raw_cids
+            )
+            cleaned_cap = _s_non_neg_dec(grp[1], f"spread_groups[{idx}].cap")
+            cleaned_groups.append((cleaned_cids, cleaned_cap))
+        return tuple(cleaned_groups)
+
+    @field_validator("is_synthetic", "research_only", "live_trading_authorized", mode="before")
+    @classmethod
+    def _v_bools(cls, value: object, info: Any) -> bool:
+        return _s_bool(value, str(info.field_name))
+
+    @model_validator(mode="after")
+    def _v_candidate_invariants(self) -> StrategyCandidateSpec:
+        if self.live_trading_authorized:
+            raise StrategyDataProvenanceError(
+                "StrategyCandidateSpec never authorizes live trading."
+            )
+        if not self.research_only:
+            raise StrategyDataProvenanceError("StrategyCandidateSpec must keep research_only=True.")
+        if self.support_level == StrategySupportLevel.UNSUPPORTED_REQUIRES_UNDERLYING_LEG:
+            raise StrategyConstructionError(
+                f"Unsupported family '{self.family.value}' cannot form a StrategyCandidateSpec."
+            )
+        exp_sup, exp_rp, exp_min_l, exp_max_l, exp_same_exp = _FAMILY_STRUCTURAL_TRUTH[self.family]
+        if self.support_level != exp_sup or self.risk_profile != exp_rp:
+            raise StrategyConstructionError(
+                f"StrategyCandidateSpec '{self.family.value}' mismatches structural support/risk."
+            )
+        if not (exp_min_l <= len(self.leg_specs) <= exp_max_l):
+            raise StrategyConstructionError(
+                f"StrategyCandidateSpec '{self.family.value}' leg count {len(self.leg_specs)} "
+                f"outside [{exp_min_l}, {exp_max_l}]."
+            )
+        distinct_expiries = {ls.expiration_date for ls in self.leg_specs}
+        if exp_same_exp and len(distinct_expiries) != 1:
+            raise StrategyConstructionError(
+                f"Same-expiry family '{self.family.value}' cannot span multiple expiries."
+            )
+        if not exp_same_exp and len(distinct_expiries) < 2:
+            raise StrategyConstructionError(
+                f"Horizon-only family '{self.family.value}' requires distinct expiries."
+            )
+        if len(self.leg_specs) != len(self.strategy.legs):
+            raise StrategyConstructionError(
+                "StrategyCandidateSpec leg_specs count must match strategy.legs count."
+            )
+        seen_cids: set[str] = set()
+        multipliers: set[Decimal] = set()
+        for spec, sleg in zip(self.leg_specs, self.strategy.legs, strict=True):
+            if spec.contract != sleg.contract:
+                raise StrategyConstructionError("leg_specs contract mismatches strategy.legs.")
+            if spec.direction != sleg.direction or spec.quantity != sleg.quantity:
+                raise StrategyConstructionError(
+                    "leg_specs direction/quantity mismatches strategy.legs."
+                )
+            if (
+                sleg.entry_premium != spec.executable_entry_price
+                or sleg.transaction_cost != spec.entry_transaction_cost.total_charges
+            ):
+                raise StrategyConstructionError(
+                    "leg_specs executable price/fee mismatches strategy.legs."
+                )
+            if spec.contract_id in seen_cids:
+                raise StrategyConstructionError(
+                    f"Duplicate/contradictory contract_id '{spec.contract_id}' within candidate."
+                )
+            seen_cids.add(spec.contract_id)
+            multipliers.add(spec.multiplier)
+        if len(multipliers) != 1:
+            raise StrategyConstructionError(
+                "All legs within a StrategyCandidateSpec must share an identical multiplier."
+            )
+        if self.net_initial_cash_flow != self.strategy.net_initial_cash_flow:
+            raise StrategyConstructionError(
+                "net_initial_cash_flow mismatches strategy.net_initial_cash_flow."
+            )
+        if self.total_entry_transaction_cost != self.strategy.total_transaction_cost:
+            raise StrategyConstructionError(
+                "total_entry_transaction_cost mismatches strategy.total_transaction_cost."
+            )
+        if self.initial_margin_required != self.margin_snapshot.initial_margin:
+            raise StrategyConstructionError(
+                "initial_margin_required mismatches margin_snapshot.initial_margin."
+            )
+        if self.margin_snapshot.currency != self.strategy.currency:
+            raise StrategyConstructionError(
+                "margin_snapshot.currency mismatches strategy.currency."
+            )
+        if not set(self.margin_snapshot.per_instrument_initial_margin).issubset(seen_cids):
+            raise StrategyConstructionError(
+                "margin_snapshot contains unknown contract IDs not present in leg_specs."
+            )
+        grouped_cids: set[str] = set()
+        for grp_cids, _ in self.spread_groups:
+            if len(grp_cids) < 2 or len(set(grp_cids)) != len(grp_cids):
+                raise StrategyConstructionError(
+                    "Each spread_group requires at least 2 unique contract IDs."
+                )
+            if not set(grp_cids).issubset(seen_cids):
+                raise StrategyConstructionError(
+                    "spread_groups contains contract IDs not present in candidate leg_specs."
+                )
+            if grouped_cids & set(grp_cids):
+                raise StrategyConstructionError(
+                    "spread_groups cannot assign the same contract ID to multiple groups."
+                )
+            grouped_cids.update(grp_cids)
+        if self.family in (
+            StrategyFamily.BULL_CALL_SPREAD,
+            StrategyFamily.BEAR_PUT_SPREAD,
+            StrategyFamily.BULL_PUT_SPREAD,
+            StrategyFamily.BEAR_CALL_SPREAD,
+            StrategyFamily.IRON_CONDOR,
+            StrategyFamily.IRON_BUTTERFLY,
+        ) and (len(self.spread_groups) != 1 or set(self.spread_groups[0][0]) != seen_cids):
+            raise StrategyConstructionError(
+                f"Defined-risk family '{self.family.value}' requires one full-leg spread_group."
+            )
+        if self.family == StrategyFamily.CASH_SECURED_PUT:
+            if self.csp_collateral is None or len(self.leg_specs) != 1:
+                raise StrategyConstructionError(
+                    "CASH_SECURED_PUT candidate requires 1 leg and CashSecuredPutCollateralSpec."
+                )
+            only_leg = self.leg_specs[0]
+            csp = self.csp_collateral
+            if (
+                csp.contract_id != only_leg.contract_id
+                or csp.strike_price != only_leg.strike_price
+                or csp.quantity != only_leg.quantity
+                or csp.multiplier != only_leg.multiplier
+                or csp.net_entry_cash_flow != self.net_initial_cash_flow
+                or csp.capital_required != self.capital_required
+            ):
+                raise StrategyConstructionError(
+                    "csp_collateral fields mismatch CASH_SECURED_PUT candidate summary/leg."
+                )
+            if self.capital_required < (
+                self.initial_margin_required + self.total_entry_transaction_cost
+            ):
+                raise StrategyConstructionError(
+                    "CASH_SECURED_PUT capital_required cannot fall below margin + open fees."
+                )
+        elif self.csp_collateral is not None:
+            raise StrategyConstructionError(
+                "csp_collateral may only be attached to CASH_SECURED_PUT candidates."
+            )
+        has_synth_origin = EpistemicOriginTag.SYNTHETIC_TEST in self.data_origins or any(
+            ls.epistemic_origin == EpistemicOriginTag.SYNTHETIC_TEST
+            or ls.quote_origin == DataOrigin.SYNTHETIC
+            for ls in self.leg_specs
+        )
+        if has_synth_origin and not self.is_synthetic:
+            raise StrategyDataProvenanceError(
+                "Synthetic leg origin requires StrategyCandidateSpec.is_synthetic=True."
+            )
+        return self
+
+
+class CandidateGenerationResult(BaseModel):
+    """Reproducible output of Stage 12.3 candidate generation with resource & provenance audit."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    generation_id: str
+    universe_version: str
+    as_of_utc: datetime
+    operating_mode: OperatingMode
+    market_context_id: str
+    market_context_checksum_sha256: str
+    option_chain_checksum_sha256: str
+    generation_config_checksum_sha256: str
+    result_checksum_sha256: str
+    selection_method: str
+    data_origins: tuple[EpistemicOriginTag, ...]
+    is_synthetic: bool
+    candidates: tuple[StrategyCandidateSpec, ...] = ()
+    rejections: tuple[StrategyRejectionRecord, ...] = ()
+    combinations_examined: int = 0
+    generated_candidate_count: int = 0
+    rejection_count: int = 0
+    is_complete: bool = True
+    was_truncated_by_resource_limit: bool = False
+    resource_limit_reason: str | None = None
+    research_only: bool = True
+    live_trading_authorized: bool = False
+
+    @field_validator(
+        "generation_id", "universe_version", "market_context_id", "selection_method", mode="before"
+    )
+    @classmethod
+    def _v_txt(cls, value: object, info: Any) -> str:
+        return _s_text(value, str(info.field_name), max_len=256)
+
+    @field_validator("resource_limit_reason", mode="before")
+    @classmethod
+    def _v_rlim(cls, value: object) -> str | None:
+        return _s_opt_text(value, "resource_limit_reason", max_len=512)
+
+    @field_validator("as_of_utc", mode="before")
+    @classmethod
+    def _v_ts(cls, value: object) -> datetime:
+        return _s_utc(value, "as_of_utc")
+
+    @field_validator("operating_mode", mode="before")
+    @classmethod
+    def _v_mode(cls, value: object) -> OperatingMode:
+        return _s_enum(value, OperatingMode, "operating_mode")
+
+    @field_validator(
+        "market_context_checksum_sha256",
+        "option_chain_checksum_sha256",
+        "generation_config_checksum_sha256",
+        "result_checksum_sha256",
+        mode="before",
+    )
+    @classmethod
+    def _v_shas(cls, value: object, info: Any) -> str:
+        return _s_sha256(value, str(info.field_name))
+
+    @field_validator("data_origins", mode="before")
+    @classmethod
+    def _v_origins(cls, value: object) -> tuple[EpistemicOriginTag, ...]:
+        raw = _s_seq(value, "data_origins", max_items=16)
+        if not raw:
+            raise StrategyDataProvenanceError("CandidateGenerationResult requires data_origins.")
+        deduped = {_s_enum(x, EpistemicOriginTag, "data_origins") for x in raw}
+        return tuple(sorted(deduped, key=lambda o: o.value))
+
+    @field_validator("candidates", mode="before")
+    @classmethod
+    def _v_candidates(cls, value: object) -> tuple[StrategyCandidateSpec, ...]:
+        raw = _s_seq(value, "candidates", max_items=5_000)
+        items: list[StrategyCandidateSpec] = []
+        for idx, item in enumerate(raw):
+            if not isinstance(item, StrategyCandidateSpec):
+                raise StrategyValidationError(
+                    f"candidates[{idx}] must be a StrategyCandidateSpec instance."
+                )
+            items.append(item)
+        return tuple(items)
+
+    @field_validator("rejections", mode="before")
+    @classmethod
+    def _v_rejections(cls, value: object) -> tuple[StrategyRejectionRecord, ...]:
+        raw = _s_seq(value, "rejections", max_items=50_000)
+        items: list[StrategyRejectionRecord] = []
+        for idx, item in enumerate(raw):
+            if not isinstance(item, StrategyRejectionRecord):
+                raise StrategyValidationError(
+                    f"rejections[{idx}] must be a StrategyRejectionRecord instance."
+                )
+            items.append(item)
+        return tuple(items)
+
+    @field_validator(
+        "combinations_examined",
+        "generated_candidate_count",
+        "rejection_count",
+        mode="before",
+    )
+    @classmethod
+    def _v_counts(cls, value: object, info: Any) -> int:
+        return _s_int(value, str(info.field_name), minimum=0, maximum=1_000_000)
+
+    @field_validator(
+        "is_synthetic",
+        "is_complete",
+        "was_truncated_by_resource_limit",
+        "research_only",
+        "live_trading_authorized",
+        mode="before",
+    )
+    @classmethod
+    def _v_bools(cls, value: object, info: Any) -> bool:
+        return _s_bool(value, str(info.field_name))
+
+    @model_validator(mode="after")
+    def _v_res_invariants(self) -> CandidateGenerationResult:
+        if self.live_trading_authorized:
+            raise StrategyDataProvenanceError(
+                "CandidateGenerationResult never authorizes live trading."
+            )
+        if not self.research_only:
+            raise StrategyDataProvenanceError(
+                "CandidateGenerationResult must keep research_only=True."
+            )
+        if self.generated_candidate_count != len(self.candidates):
+            raise StrategyValidationError("generated_candidate_count must match len(candidates).")
+        if self.rejection_count != len(self.rejections):
+            raise StrategyValidationError("rejection_count must match len(rejections).")
+        if len({c.candidate_id for c in self.candidates}) != len(self.candidates):
+            raise StrategyValidationError(
+                "CandidateGenerationResult candidates must have distinct candidate_ids."
+            )
+        if self.combinations_examined < self.generated_candidate_count:
+            raise StrategyValidationError(
+                "combinations_examined cannot be less than generated_candidate_count."
+            )
+        has_synth = EpistemicOriginTag.SYNTHETIC_TEST in self.data_origins or any(
+            c.is_synthetic for c in self.candidates
+        )
+        if has_synth and not self.is_synthetic:
+            raise StrategyDataProvenanceError(
+                "Synthetic candidate or origin requires CandidateGenerationResult.is_synthetic."
+            )
+        if self.operating_mode == OperatingMode.LIVE_ANALYTICAL and (
+            self.is_synthetic or has_synth
+        ):
+            raise StrategyDataProvenanceError(
+                "LIVE_ANALYTICAL CandidateGenerationResult cannot contain synthetic data."
+            )
+        if self.is_complete == self.was_truncated_by_resource_limit:
+            raise StrategyValidationError(
+                "is_complete and was_truncated_by_resource_limit must be complementary booleans."
+            )
+        if self.was_truncated_by_resource_limit and self.resource_limit_reason is None:
+            raise StrategyValidationError(
+                "was_truncated_by_resource_limit=True requires resource_limit_reason."
+            )
         return self
