@@ -1,8 +1,12 @@
 # OptionsLab Phase 12 — Strategy Recommendation Methodology & Financial Contracts
 
-**Document Status:** Phase 12.1 Research & Quantitative Design (Post-Audit 1 Remediated)  
-**Baseline Commit:** `ae610503e611d99f093d3acedb3a47e208117b36`  
-**Scope:** Exact mathematical, financial, risk, ranking, explanation, and portfolio-compatibility contracts for Components A–G.
+**Document Status:** Phase 12.1 Research & Quantitative Design (Synchronized through Phase 12.8)
+
+**Baseline Commit (Phase 12.1):** `ae610503e611d99f093d3acedb3a47e208117b36`
+
+**Integration Synchronization Baseline (Phase 12.8):** `d7604fab6994b575dfe8eefef94ba5cb92366daf`
+
+**Scope:** Exact mathematical, financial, risk, ranking, explanation, and portfolio-compatibility contracts for Components A–G, orchestrated via `strategy/pipeline.py` (`StrategyPipelineRequest` -> `StrategyPipelineResult`).
 
 ---
 
@@ -119,10 +123,10 @@ Evaluates each candidate $S_{\text{cand}}$ incrementally against $\mathcal{P}_0$
    - Compute pro-forma portfolio margin with `S_cand` included (allowing exchange margin offsets where `S_cand` hedges an existing leg on the same underlying) plus any CSP strike cash lock (`K * q * m` only, NOT `K * q * m - CF_0^{exec}`, because `CF_0^{exec}` was already added to `cash_balance_total` in Step 1): `pro_forma_free_cash = cash_balance_total - pro_forma_margin_and_reserves`. Reject with `PORTFOLIO_CASH_SHORTFALL` if `pro_forma_free_cash < min_free_cash_buffer`.
 3. **Asset Concentration Without `hhi_risk_concentration` Currency Distortion:**
    - Read underlying asset gross notional share directly from `PortfolioAssetExposure.gross_notional_concentration_share` (avoiding `PortfolioRiskSummary.hhi_risk_concentration`, which switches to currency HHI when foreign cash exists) AND asset-level `component_es` contribution.
-   - If a candidate *reduces* portfolio ES ($\Delta \text{ES}_{0.95} < 0$), exempt it from naive $N=1$ asset HHI veto unless it breaches gross notional/Greek ceilings.
+   - Controlled by `PortfolioOverlayConfig.exempt_single_asset_hhi_when_hedging`, if a candidate *reduces* portfolio ES ($\Delta \text{ES}_{0.95} < 0$), exempt it from naive $N=1$ asset HHI veto unless it breaches gross notional/Greek ceilings.
 4. **Incremental VaR, ES & Stress Loss:**
    - Route `HISTORICAL_SIMULATION` via `calculate_portfolio_historical_var_es(aligned_returns=...)` and `MONTE_CARLO` / `PARAMETRIC_DELTA_NORMAL` via `covariance_spec=...`.
-   - Compute worst incremental scenario loss across `stress_scenarios` using `evaluate_portfolio_stress_batch` (`stress_loss_delta = worst(P0_stressed_pnl - P_prime_stressed_pnl)`). Veto breaches with `PORTFOLIO_VAR_ES_BREACH`, `PORTFOLIO_GREEK_BREACH`, or `PORTFOLIO_STRESS_BREACH`.
+   - Compute worst incremental scenario loss across `stress_scenarios` using `evaluate_portfolio_stress_batch` (`stress_loss_delta = worst(P0_stressed_pnl - P_prime_stressed_pnl)`). Veto breaches with `PORTFOLIO_VAR_ES_BREACH`, `PORTFOLIO_GREEK_BREACH`, or `PORTFOLIO_STRESS_BREACH`. Missing optional `aligned_returns`, `covariance_spec`, or `stress_scenarios` degrade gracefully into `unavailable_checks` and surface `PARTIAL` on Stage 5 (`PORTFOLIO_OVERLAY`) when `Stage 5` produces partial assessments.
 
 ---
 
@@ -149,11 +153,17 @@ Ranking eliminates cross-candidate scaling leaks (IIA violations), Pareto/utilit
 
 ---
 
-## 8. Component F: Explanation Engine
+## 8. Component F: Explanation Engine & Phase 12.8 Unified Orchestration
 
-Every recommendation & rejection emits deterministic structured evidence:
+Every recommendation & rejection in `strategy/explainer.py` emits deterministic structured evidence:
 - Selection summary, exact metric edge over rejected alternatives, and full `StrategyRejectionRecord` ledger.
 - Supporting `MarketContextSnapshot` readings (`CanonicalRegimeLabel`, posterior confidence, calibrated return/vol forecasts, RV vs IV comparison, skew).
 - Key model assumptions (`q=0` BSM, physical density mode & $\nu$, friction schedules, horizon bounds).
 - Primary risk factors & structured machine-checkable **`InvalidationTrigger`** list (e.g., `OUTSIDE_RANGE [lower_be, upper_be]` for defined-risk range credits; `INSIDE_RANGE [lower_be, upper_be]` + `theta_decay` horizon trigger for long straddles/strangles; explicit spot/regime/spread triggers for calendar spreads where `break_even = None`).
 - Data origin, monitoring health, and synthetic banner warnings (`ProvenanceAttestation`).
+
+At the unified pipeline layer (`strategy/pipeline.py`), `run_strategy_pipeline` and `generate_strategy_recommendations` enforce weakest-link integrity across all stages (`StrategyPipelineResult`):
+- Ranking never overrides portfolio-risk blocks (`not rec.portfolio_impact.is_blocking`).
+- Provisional ranking (`PROVISIONAL_EQUAL_WEIGHT`) cannot masquerade as calibrated ranking.
+- Incomplete explanations (`EXPLANATION == FAILED`) downgrade `PipelineOutcomeStatus` to `PARTIAL_RECOMMENDATIONS_PRODUCED`.
+- Successful pipeline execution alone never sets `is_empirically_validated = True`; empirical validation requires a `StrategyValidationRequest`, Stage 8 execution (`validate_strategy_evidence`), non-synthetic market/chain/aligned-return inputs, and `EmpiricalValidationStatus.VALIDATED`.

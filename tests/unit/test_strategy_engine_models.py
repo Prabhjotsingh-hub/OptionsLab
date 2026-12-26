@@ -51,6 +51,9 @@ from strategy.enums import (
     OperatingMode,
     PayoffRiskProfile,
     PhysicalDistributionSource,
+    PipelineOutcomeStatus,
+    PipelineStageName,
+    PipelineStageStatus,
     PortfolioCompatibilityStatus,
     RecommendationStatus,
     RejectionReasonCode,
@@ -267,8 +270,14 @@ def _regime_result(*, forward_filtered: bool = True) -> RegimeInferenceResult:
     )
 
 
-def test_package_root_exports_deferred_until_stage_12_8() -> None:
-    assert strategy.__all__ == ()
+def test_package_root_exports_populated_in_stage_12_8() -> None:
+    assert len(strategy.__all__) > 0
+    assert "run_strategy_pipeline" in strategy.__all__
+    assert "generate_strategy_recommendations" in strategy.__all__
+    assert "StrategyPipelineRequest" in strategy.__all__
+    assert "StrategyPipelineResult" in strategy.__all__
+    assert "StrategyEngineConfig" in strategy.__all__
+    assert all(not name.startswith("_") for name in strategy.__all__)
     assert STRATEGY_SCHEMA_VERSION == "1.0.0"
 
 
@@ -278,6 +287,9 @@ def test_enums_serialization_and_completeness() -> None:
         DecisionRootCauseCategory,
         ExplanationCompletenessStatus,
         OperatingMode,
+        PipelineOutcomeStatus,
+        PipelineStageName,
+        PipelineStageStatus,
         StrategyBenchmarkRole,
         StrategyFamily,
         StrategySupportLevel,

@@ -1,8 +1,10 @@
 # OptionsLab Phase 12 — Strategy Empirical Validation & Research Methodology
 
-**Document Status:** Phase 12.1 Validation & Model-Risk Design (Post-Audit 1 Remediated)  
-**Baseline Commit:** `ae610503e611d99f093d3acedb3a47e208117b36`  
-**Scope:** Causal historical backtesting, multi-day purge/embargo mechanics, statistical hypothesis testing, spread/friction counterfactual sweeps, and empirical validation gates reusing Phases 10 and 11.
+**Document Status:** Phase 12.1 Validation & Model-Risk Design — **Synchronized with Phase 12.8 Implementation**
+
+**Phase 12.1 Design Baseline:** `ae610503e611d99f093d3acedb3a47e208117b36`
+
+**Scope:** Causal historical backtesting, multi-day purge/embargo mechanics, statistical hypothesis testing, spread/friction counterfactual sweeps, and empirical validation gates reusing Phases 10 and 11 (`strategy/validation.py`, orchestrated as Stage 8 in `strategy/pipeline.py`).
 
 ---
 
@@ -84,4 +86,4 @@ A strategy family reaches `EMPIRICALLY_VALIDATED` status **only when ALL criteri
 | **One-Shot Holdout Check** | Single execution against locked holdout (`HoldoutRegistry`) confirms positive net risk-adjusted return without structural collapse vs OOS folds | `FAIL_HOLDOUT_DEGRADATION` |
 | **ML Provenance Gate** | Every ML input carries `ValidationVerdict.PASS`, `EmpiricalValidationStatus.HISTORICAL_MARKET_DATA_EVALUATED`, `is_synthetic_data=False`, and non-`CRITICAL` monitoring health | `FAIL_UNVALIDATED_ML_DEPENDENCY` |
 
-Synthetic runs (`DataOrigin.SYNTHETIC`, `is_synthetic_data=True`) NEVER satisfy `EMPIRICALLY_VALIDATED` regardless of test metrics.
+Synthetic runs (`DataOrigin.SYNTHETIC`, `is_synthetic_data=True`) NEVER satisfy `EMPIRICALLY_VALIDATED` regardless of test metrics. Furthermore, inside the unified pipeline (`strategy/pipeline.py`), `StrategyPipelineResult.is_empirically_validated` remains `False` unless a non-synthetic `EMPIRICALLY_VALIDATED` `StrategyValidationReport` matches all recommended strategy families. (See `docs/STRATEGY_VALIDATION_ENGINE.md` for implemented Stage 12.7 APIs: `assess_empirical_data_availability`, `build_spread_widened_chain_universe`, `build_spread_widened_counterfactual`, `compute_centered_block_bootstrap_excess_pvalue`, and `validate_strategy_evidence`.)

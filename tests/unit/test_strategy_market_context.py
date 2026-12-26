@@ -1105,6 +1105,7 @@ def test_stage_12_2_ast_architecture_and_dependency_boundaries() -> None:
         "portfolio_overlay.py",
         "ranking.py",
         "explainer.py",
+        "pipeline.py",
         "validation.py",
     }
     assert {p.name for p in py_files} == allowed_names
@@ -1120,7 +1121,7 @@ def test_stage_12_2_ast_architecture_and_dependency_boundaries() -> None:
         "httpx",
         "aiohttp",
     }
-    forbidden_prefixes = ("app.", "strategy.pipeline")
+    forbidden_prefixes = ("app.",)
 
     for py_path in py_files:
         src = py_path.read_text(encoding="utf-8")
@@ -1133,6 +1134,8 @@ def test_stage_12_2_ast_architecture_and_dependency_boundaries() -> None:
                 for alias in node.names:
                     assert alias.name.split(".", 1)[0] not in forbidden_modules
                     assert not alias.name.startswith(forbidden_prefixes)
+                    if py_path.name not in ("__init__.py", "pipeline.py"):
+                        assert not alias.name.startswith("strategy.pipeline")
                     if py_path.name == "explainer.py":
                         assert not alias.name.startswith("strategy.validation")
                     if py_path.name == "validation.py":
@@ -1141,6 +1144,8 @@ def test_stage_12_2_ast_architecture_and_dependency_boundaries() -> None:
                 root_pkg = node.module.split(".", 1)[0]
                 assert root_pkg not in forbidden_modules
                 assert not node.module.startswith(forbidden_prefixes)
+                if py_path.name not in ("__init__.py", "pipeline.py"):
+                    assert not node.module.startswith("strategy.pipeline")
                 if py_path.name == "explainer.py":
                     assert not node.module.startswith("strategy.validation")
                 if py_path.name == "validation.py":

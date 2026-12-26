@@ -1,8 +1,10 @@
 # OptionsLab Phase 12 — Strategy Data, Provenance & Epistemic Safeguards Specification
 
-**Document Status:** Phase 12.1 Data Governance Specification (Post-Audit 1 Remediated)  
-**Baseline Commit:** `ae610503e611d99f093d3acedb3a47e208117b36`  
-**Scope:** Exact repository data inventory, required observed market feeds, epistemic provenance taxonomy, freshness/causality ceilings, and fail-closed rejection matrix.
+**Document Status:** Phase 12.1 Data Governance Specification — **Synchronized with Phase 12.8 Implementation**
+
+**Phase 12.1 Design Baseline:** `ae610503e611d99f093d3acedb3a47e208117b36`
+
+**Scope:** Exact repository data inventory, required observed market feeds, epistemic provenance taxonomy, freshness/causality ceilings, and fail-closed rejection matrix across `strategy/`.
 
 ---
 
@@ -36,7 +38,7 @@ Every input and bundle carries an explicit `EpistemicOriginTag`:
 | `THEORETICAL_BSM` | Theoretical proxy explicitly disclosed when forecast/market input is substituted (never silent) | **Warning Only** (e.g., `risk_neutral_itm_proxy` or non-ML fallback) | **No** |
 | `SYNTHETIC_TEST` | Test fixtures or simulated bars (`DataOrigin.SYNTHETIC`, `is_synthetic_data=True`) | **NEVER (Hard Rejected)** | **NEVER (Hard Rejected)** |
 
-**Weakest-Link Provenance Rule:** Any composite object (`MarketContextSnapshot`, `StrategyEvaluationMetrics`, `StrategyRecommendationBundle`) inherits `is_synthetic=True` if ANY underlying input bar, chain snapshot, regime artifact, or ML model carries `SYNTHETIC_TEST` / `is_synthetic_data=True`.
+**Weakest-Link Provenance Rule:** Any composite object (`MarketContextSnapshot`, `StrategyEvaluationMetrics`, `PortfolioImpactAssessment`, `StrategyRankingAndSelectionResult`, `StrategyExplanationReport`, `StrategyValidationReport`, `StrategyPipelineResult`) inherits `is_synthetic=True` if ANY underlying input bar, chain snapshot, regime artifact, or ML model carries `SYNTHETIC_TEST` / `is_synthetic_data=True`.
 
 ---
 

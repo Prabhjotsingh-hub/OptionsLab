@@ -1,15 +1,17 @@
 # OptionsLab Phase 12 — Strategy Recommendations & Signal Engine Architecture
 
-**Document Status:** Phase 12.1 Architecture Specification (Post-Audit 1 Remediated — Design Only)  
-**Baseline Commit:** `ae610503e611d99f093d3acedb3a47e208117b36` (`chore(ml): close phase 11 forecasting and validation foundation`)  
-**Scope Boundary:** Defines top-level `strategy/` modular monolith, domain contracts, verified Phase 1–11 API integrations, dependency DAG, error/provenance controls, and phased implementation roadmap. Strictly separates **analytical strategy recommendations** from **executable broker trading instructions**.
+**Document Status:** Phase 12.1 Architecture Specification — **Synchronized with Phase 12.8 Final Implementation**
+
+**Phase 12.1 Design Baseline:** `ae610503e611d99f093d3acedb3a47e208117b36` (`chore(ml): close phase 11 forecasting and validation foundation`)
+
+**Scope Boundary:** Defines top-level `strategy/` modular monolith, domain contracts, verified Phase 1–11 API integrations, dependency DAG, error/provenance controls, and unified Phase 12.8 orchestration (`strategy/pipeline.py` and lazy `strategy/__init__.py`). Strictly separates **analytical strategy recommendations** from **executable broker trading instructions**.
 
 ---
 
 ## 1. Architectural Vision & Core Design Principles
 
 1. **Analytical Decision Support, Never Auto-Execution:**
-   The Strategy Recommendations & Signal Engine produces auditable, reproducible, explainable **research and analytical recommendations** (`StrategyRecommendationBundle`). It NEVER places orders, routes broker traffic, holds order-management state, or emits live trading instructions (`BrokerOrderRequest` or exchange execution payloads remain outside Phase 12 scope).
+   The Strategy Recommendations & Signal Engine produces auditable, reproducible, explainable **research and analytical recommendations** (`StrategyPipelineResult` containing `RankedStrategyEntry`, `StrategyExplanationReport`, and `StrategyValidationReport`). It NEVER places orders, routes broker traffic, holds order-management state, or emits live trading instructions (`BrokerOrderRequest` or exchange execution payloads remain outside Phase 12 scope).
 2. **Modular Monolith Outside `core/`:**
    All new strategy intelligence modules reside under a single top-level package `strategy/`, completely outside `core/`, `market_data/`, `backtesting/`, `ml/`, `config/`, and `app/`. No dependency arrow points backward into Phases 1–11; all Phase 1–11 packages remain untouched.
 3. **Reuse Over Reimplementation:**
@@ -50,10 +52,10 @@ OptionsLab/
 ├── config/                    # Read-only AppSettings
 ├── app/                       # Downstream UI consumer (future stage)
 └── strategy/                  # NEW MODULAR MONOLITH (uses stdlib + pydantic + workspace packages)
-    ├── __init__.py            # Stage 12.8 unified public exports (deferred until closure)
-    ├── enums.py               # Strategy families, support levels, statuses, rejection codes
+    ├── __init__.py            # Stage 12.8 lazy PEP 562 public exports (141 symbols, zero eager side effects)
+    ├── enums.py               # Strategy families, support levels, pipeline stages, statuses, rejection codes
     ├── exceptions.py          # Fail-closed StrategyEngineError hierarchy
-    ├── models.py              # Immutable Pydantic v2 schemas, configs, weights, InvalidationTrigger
+    ├── models.py              # Immutable Pydantic v2 schemas, configs, weights, InvalidationTrigger, pipeline contracts
     ├── context.py             # Component A: Market Context Engine + ChainQuoteUniverse builder
     ├── universe.py            # Component B: Strategy Universe & Capability Truth Registry
     ├── generator.py           # Component C: Candidate Generator, Quote Adapter, Liquidity & Margin Filter
@@ -61,13 +63,13 @@ OptionsLab/
     ├── portfolio_overlay.py   # Component G: Phase 9 Portfolio Compatibility & Collateral Netting
     ├── ranking.py             # Component E: Invariant-Scaled Pareto & Calibrated Utility Selector
     ├── explainer.py           # Component F: Structured Rationale, Rejections & Invalidation Engine
-    ├── pipeline.py            # Orchestrator: generate_strategy_recommendations(...)
-    └── validation.py          # Walk-Forward Strategy Validation, Spread Stress, ES/DSR/FDR & Holdout
+    ├── validation.py          # Walk-Forward Strategy Validation, Spread Stress, ES/DSR/FDR & Holdout
+    └── pipeline.py            # Stage 12.8 Orchestrator: run_strategy_pipeline / generate_strategy_recommendations
 ```
 
-*(Note on tooling configuration: `strategy/` introduces **zero new PyPI dependencies** beyond `[project.dependencies]` plus existing optional `numpy>=1.26.0` under `[project.optional-dependencies] ml`. During implementation Stage 12.8, `pyproject.toml` will add `"strategy*"` to `setuptools`, `coverage`, `ruff.lint.isort.known-first-party`, and `mypy.files` so strict MyPy and branch coverage cover `strategy/` alongside existing packages.)*
+*(Note on tooling configuration: `strategy/` introduces **zero new PyPI dependencies** beyond `[project.dependencies]` plus existing optional `numpy>=1.26.0` under `[project.optional-dependencies] ml`. In Stage 12.8, `pyproject.toml` added `"strategy*"` to `setuptools.packages.find.include` and `"strategy"` to `coverage.run.source`, `ruff.lint.isort.known-first-party`, and `mypy.files` so strict MyPy and branch coverage cover `strategy/` alongside existing packages.)*
 
-### Strict Acyclic Dependency DAG
+### Verified Acyclic Dependency DAG (Implemented Phases 12.2–12.8)
 
 ```mermaid
 flowchart TD
@@ -115,26 +117,28 @@ flowchart TD
     RANK --> EXPL
     MODELS --> EXPL
 
-    EXPL --> PIPE["strategy/pipeline.py"]
+    MD --> SVAL["strategy/validation.py"]
+    BT --> SVAL
+    ML --> SVAL
+    MODELS --> SVAL
+
+    CTX --> PIPE["strategy/pipeline.py"]
+    GEN --> PIPE
+    EVAL --> PIPE
+    PORT --> PIPE
+    RANK --> PIPE
+    EXPL --> PIPE
+    SVAL --> PIPE
     CORE --> PIPE
     MD --> PIPE
     BT --> PIPE
     ML --> PIPE
     MODELS --> PIPE
-    CTX --> PIPE
-    GEN --> PIPE
-    EVAL --> PIPE
-    PORT --> PIPE
-    RANK --> PIPE
 
-    PIPE --> SVAL["strategy/validation.py"]
-    MD --> SVAL
-    BT --> SVAL
-    ML --> SVAL
-    MODELS --> SVAL
+    PIPE --> INIT["strategy/__init__.py (PEP 562 Lazy Exports)"]
 ```
 
-Notice `strategy/validation.py` sits strictly **downstream** of `pipeline.py` and never back-feeds `ranking.py`; shared weight schemas (`RankingWeightSpec`, `WeightCalibrationStatus`) live in `strategy/models.py` to guarantee zero cycles.
+*(Deviation Note vs. Phase 12.1 Design Sketch: Phase 12.1 originally sketched `pipeline.py` in Stage 12.6 upstream of `validation.py`. During Stages 12.6–12.8 implementation, `ranking.py` was completed in Stage 12.6, `explainer.py` and `validation.py` were completed in Stage 12.7 with zero imports of `pipeline.py`, and `pipeline.py` was placed in Stage 12.8 at the top orchestration tier calling all components—including Stage 8 `assess_empirical_data_availability` / `validate_strategy_evidence`—preserving a strictly acyclic DAG.)*
 
 ---
 
@@ -163,7 +167,7 @@ sequenceDiagram
     Port->>Rank: Standalone & Portfolio-Adjusted Candidates
     Rank-->>Rank: Hard Feasibility Gates -> Aligned 5-Objective Pareto -> Invariant-Scaled Utility & Sensitivity
     Rank->>Expl: Top Recommendations + All Rejections
-    Expl-->>Caller: Immutable StrategyRecommendationBundle (Analytical Only + Structured InvalidationTriggers)
+    Expl-->>Caller: Immutable StrategyPipelineResult (Analytical Only + Structured InvalidationTriggers + Empirical Status)
 ```
 
 ---
@@ -187,6 +191,9 @@ sequenceDiagram
 | `TriggerComparisonOperator` | `LT`, `LE`, `GT`, `GE`, `OUTSIDE_RANGE`, `INSIDE_RANGE`, `EQUALS` | Enables unambiguous machine-checkable `InvalidationTrigger` semantics. |
 | `WeightCalibrationStatus` | `EQUAL_WEIGHT_UNOPTIMIZED`, `WALK_FORWARD_CALIBRATED`, `SINGLE_RATIO_SORT` | Explicitly identifies whether ranking weights underwent Phase 10.8 validation. |
 | `StrategyValidationVerdict` | `EMPIRICALLY_VALIDATED`, `INCONCLUSIVE_INSUFFICIENT_DATA`, `FAIL_FRICTION_FRAGILE`, `FAIL_BENCHMARK_NOT_BEATEN`, `FAIL_INSTABILITY_ACROSS_FOLDS`, `FAIL_TAIL_RISK_EXCEEDED`, `FAIL_HOLDOUT_DEGRADATION`, `FAIL_UNVALIDATED_ML_DEPENDENCY`, `FAIL_LEAKAGE_DETECTED`, `SYNTHETIC_FIXTURE_ONLY` | Strategy-level backtest verdict (mapped alongside ML `ValidationVerdict` on forecast inputs). |
+| `PipelineStageName`, `PipelineStageStatus`, `PipelineOutcomeStatus` | Ordered 8-stage names, explicit `COMPLETED..FAILED/SKIPPED/UNAVAILABLE` stage statuses, and `RECOMMENDATIONS_PRODUCED`, `PARTIAL_RECOMMENDATIONS_PRODUCED`, `NO_ELIGIBLE_CANDIDATES`, `BLOCKED_INVALID_CONTEXT`, `FAILED_UPSTREAM_UNAVAILABLE` | Explicit Phase 12.8 unified pipeline orchestration & partial-result observability. |
+
+*(Additional implemented Stage 12.3–12.7 enums in `strategy/enums.py`: `StrikeSelectionMode`, `ExpirySelectionMode`, `EvaluationMetricStatus`, `EvaluationStatus`, `PortfolioConstraintStatus`, `PortfolioBreachTransition`, `CalibrationAvailabilityStatus`, `ObjectiveOptimizationDirection`, `ExplanationCompletenessStatus`, `DecisionRootCauseCategory`, `ValidationDimension`, `ValidationEvidenceStatus`, `StrategyBenchmarkRole`.)*
 
 ---
 
@@ -213,20 +220,21 @@ sequenceDiagram
 12. **`RankingWeightSpec`**: `weight_calibration_id: str`, `calibration_status: WeightCalibrationStatus`, `w_net_roc: Decimal`, `w_tail_es: Decimal`, `w_model_uncertainty: Decimal`, `w_liquidity_drag: Decimal`, `w_portfolio_es: Decimal` (validating $\sum w_i = 1$, $w_i \ge 0.05$).
 13. **`StrategyScoreBreakdown`**: `weight_calibration_id: str`, `calibration_status: WeightCalibrationStatus`, `norm_net_roc: Decimal`, `norm_tail_es: Decimal`, `norm_model_uncertainty: Decimal`, `norm_liquidity_drag: Decimal`, `norm_portfolio_es: Decimal`, `composite_utility: Decimal`, `is_pareto_efficient: bool`, `weight_sensitivity_rank_spread: int`, `low_rank_separation: bool`.
 14. **`StrategyExplanation`**: `selection_summary: str`, `supporting_evidence: tuple[str, ...]`, `key_assumptions: tuple[str, ...]`, `primary_risk_factors: tuple[str, ...]`, `invalidation_triggers: tuple[InvalidationTrigger, ...]`, `cost_and_liquidity_notes: tuple[str, ...]`, `epistemic_warnings: tuple[str, ...]`.
-15. **`StrategyRecommendation`**, **`StrategyRejectionRecord`**, and **`StrategyRecommendationBundle`**:
-    - `StrategyRecommendation`: `status: RecommendationStatus`, `rank: int`, `candidate: StrategyCandidateSpec`, `metrics: StrategyEvaluationMetrics`, `portfolio_impact: PortfolioImpactAssessment`, `score: StrategyScoreBreakdown`, `explanation: StrategyExplanation`.
-    - `StrategyRejectionRecord`: `candidate_id: str`, `family: StrategyFamily`, `reason_code: RejectionReasonCode`, `detail: str`, `observed_value: str | None`, `threshold_value: str | None`.
-    - `StrategyRecommendationBundle`: `bundle_id: str`, `as_of_utc: datetime`, `operating_mode: OperatingMode`, `bundle_status: MarketContextStatus`, `is_synthetic: bool`, `empirical_status: EmpiricalValidationStatus`, `context: MarketContextSnapshot`, `recommendations: tuple[StrategyRecommendation, ...]`, `rejections: tuple[StrategyRejectionRecord, ...]`, `assumptions_disclosure: str`, `bundle_checksum_sha256: str`.
+15. **`RankedStrategyEntry`**, **`StrategyRejectionRecord`**, **`StrategyExplanationReport`**, **`StrategyPipelineRequest`**, and **`StrategyPipelineResult`**:
+    - `RankedStrategyEntry`: `candidate`, `evaluation`, `portfolio_impact`, `eligibility`, `score`, `recommendation_status: RecommendationStatus`, `selection_rank`, `overall_eligible_rank`, `selection_reason`.
+    - `StrategyRejectionRecord`: `candidate_id`, `family`, `reason_code`, `detail`, `observed_value`, `threshold_value`.
+    - `StrategyPipelineRequest` & `StrategyPipelineResult`: Typed request and tamper-resistant immutable result (`pipeline_id`, `as_of_utc`, `operating_mode`, `outcome_status`, `is_partial`, `market_context`, upstream artifact IDs/checksums, `recommendations`, `alternatives`, `rejections`, `explanation_report`, `data_availability`, `validation_report`, `stage_records`, `is_synthetic`, `empirical_validation_status`, `is_empirically_validated`, `research_only=True`, `live_trading_authorized=False`, `pipeline_checksum_sha256`).
 
 ### B. Configuration & Validation Result Models (`strategy/models.py`)
 
-- **`StrategyFreshnessConfig`**: `underlying_staleness: StalenessPolicy`, `chain_staleness: StalenessPolicy`, `max_forecast_age_seconds: int`, `require_regular_session_for_live: bool`.
-- **`StrategyGenerationConfig`**: `allowed_families: tuple[StrategyFamily, ...]`, `allow_undefined_risk: bool = False`, `min_dte_days: int`, `max_dte_days: int`, `physical_expiry_week_min_dte: int = 5`, `max_relative_bid_ask_spread: Decimal`, `execution_policy: ExecutionPolicyConfig`, `max_risk_per_trade: Decimal`, `available_capital_budget: Decimal`, `max_generated_candidates: int = 250`.
-- **`StrategyEvaluationConfig`**: `evaluation_horizon_days: int | None` (defaults to strategy expiry for same-expiry, capped `<= front_dte` for horizon-only), `allow_horizon_scaling: bool = False`, `physical_tail_student_t_df: int = 5`, `mc_paths: int = 2_000`, `random_seed: int = 42`, `include_long_itm_exercise_stt: bool = True`, `require_dividend_free_window: bool = True`, `gap_spot_shocks_pct: tuple[Decimal, ...]` (e.g. `("-0.20", "-0.15", "-0.10", "0.10", "0.15", "0.20")`), `gap_vol_shocks_rel: tuple[Decimal, ...]` (e.g. `("-0.35", "0.50")`).
-- **`PortfolioOverlayConfig`**: `methodology: RiskMethodology`, `confidence_level: Decimal = Decimal("0.95")`, `horizon_days: int = 1`, `max_incremental_var_95: Decimal`, `max_incremental_es_95: Decimal`, `max_pro_forma_asset_notional_share: Decimal`, `max_pro_forma_asset_es_share: Decimal`, `min_free_cash_buffer: Decimal`, `max_stress_loss_delta: Decimal`, `encumbered_cash_by_position: Mapping[str, Decimal]`.
-- **`StrategyRankingConfig`**: `min_expected_roc: Decimal`, `min_pop_p: Decimal | None`, `require_positive_15x_friction_ev: bool = True`, `weight_spec: RankingWeightSpec`, `top_k: int = 5`, `weight_perturbation_pct: Decimal = Decimal("0.20")`.
-- **`StrategyEngineConfig`**: Composite frozen container grouping all 5 configs + `operating_mode: OperatingMode`.
-- **`StrategyValidationReport`**: `validation_id: str`, `operating_mode: OperatingMode`, `empirical_status: EmpiricalValidationStatus`, `deflated_sharpe_probability: Decimal`, `by_fdr_q_values: Mapping[str, Decimal]`, `friction_sweep_results: tuple[FrictionSweepComparisonResult, ...]`, `var_backtest_result: VaRBacktestResult | None`, `es_calibration_result: ESCalibrationResult | None`, `regime_stratified_summary: Mapping[CanonicalRegimeLabel, PerformanceAnalyticsReport]`, `holdout_touched: bool`, `verdict: StrategyValidationVerdict`, `report_checksum_sha256: str`.
+- **`StrategyFreshnessConfig`**: `underlying_staleness: StalenessPolicy`, `chain_staleness: StalenessPolicy`, `max_forecast_age_seconds: int`, `max_monitoring_age_seconds: int`, `require_regular_session_for_live: bool`, `require_two_sided_l1_for_live: bool`.
+- **`StrategyGenerationConfig`**: `allowed_families`, `allow_undefined_risk`, `allow_conditional_horizon_strategies`, `strike_selection`, `expiry_selection`, `max_relative_bid_ask_spread`, `execution_policy`, `contract_quantity`, `available_capital_budget`, `existing_reserved_cash`, `max_risk_per_trade`, `max_candidates_per_family`, `max_generated_candidates`, `max_combinations_examined`.
+- **`StrategyEvaluationConfig`**: `evaluation_horizon_days`, `allow_horizon_scaling`, `allow_theoretical_gbm_fallback`, `allow_empirical_historical_distribution`, `physical_tail_student_t_df`, `mc_paths`, `random_seed`, `include_long_itm_exercise_stt`, `physical_delivery_fee_rate`, `require_dividend_free_window`, `gap_spot_shocks_pct`, `gap_vol_shocks_rel`, `exit_freeze_policy`.
+- **`PortfolioOverlayConfig`**: `preferred_risk_methodology`, `use_conservative_max_tail_risk`, `require_portfolio_assessment`, `min_free_cash_base`, `max_single_underlying_notional_share`, `max_single_underlying_es_share`, `max_portfolio_var_base`, `max_portfolio_es_base`, `max_incremental_var_base`, `max_incremental_es_base`, `max_portfolio_stress_loss_base`, `existing_reserved_cash_by_currency`, `margin_schedules_by_currency`, `existing_spread_groups`, `existing_csp_contract_ids`.
+- **`StrategyRankingConfig`**: `weight_spec`, `calibration_evidence`, `top_k`, `select_only_pareto_efficient`, `min_expected_roc`, `min_pop_p`, `require_positive_15x_friction_ev`, `weight_perturbation_pct`.
+- **`StrategyExplanationConfig` & `StrategyValidationConfig`**: Structured explanation caps and empirical validation thresholds (`min_sample_days=500`, `min_non_overlapping_cycles=60`, `min_oos_folds=4`, `min_dsr_probability=0.95`, `max_by_fdr_q=0.05`).
+- **`StrategyEngineConfig`**: Composite frozen container grouping all 7 stage configs + `operating_mode`, `allow_partial_results`, `fail_on_ineligible_context`, and `require_empirical_validation`.
+- **`StrategyValidationReport`**: `validation_id`, `strategy_family`, `operating_mode`, `dimension_assessments` (7 `ValidationDimension`s), `deflated_sharpe_probability`, `by_fdr_q_values`, `friction_sweep_result`, `spread_stress_results`, `var_backtest_result`, `es_calibration_result`, `regime_oos_reports`, `holdout_touched`, `verdict`, `empirical_status`, `report_checksum_sha256`.
 
 ### C. Error Hierarchy (`strategy/exceptions.py`)
 
@@ -238,26 +246,12 @@ sequenceDiagram
 
 ---
 
-## 7. Public API Contracts (`strategy/`)
+## 7. Verified Public API Contracts (`strategy/`)
+
+*(All 141 public symbols are re-exported lazily via `strategy/__init__.py`.)*
 
 ```python
-build_market_context(
-    underlying_quote: UnderlyingQuote | HistoricalUnderlyingObservation,
-    option_chain: OptionChainSnapshot | HistoricalOptionChainSnapshot | None = None,
-    *,
-    as_of_utc: datetime,
-    risk_free_rate: Decimal,
-    freshness_config: StrategyFreshnessConfig,
-    operating_mode: OperatingMode,
-    historical_bars: HistoricalOHLCVSeries | Sequence[HistoricalPriceBar] | None = None,
-    regime_result: RegimeInferenceResult | None = None,
-    forecast_outputs: Sequence[CalibratedForecastOutput] | None = None,
-    model_versions: Mapping[str, ModelVersionRecord] | None = None,
-    validation_reports: Mapping[str, ComprehensiveWalkForwardReport] | None = None,
-    monitoring_reports: Mapping[str, MonitoringReport] | None = None,
-    instrument_registry: InstrumentRegistry | None = None,
-    calendar: HistoricalExchangeCalendar | None = None,
-) -> tuple[MarketContextSnapshot, ChainQuoteUniverse | None]
+build_market_context(...) -> tuple[MarketContextSnapshot, ChainQuoteUniverse | None]
 
 generate_strategy_candidates(
     context: MarketContextSnapshot,
@@ -266,88 +260,91 @@ generate_strategy_candidates(
     generation_config: StrategyGenerationConfig,
     fee_registry: VersionedFeeScheduleRegistry,
     margin_registry: VersionedMarginScheduleRegistry,
-) -> tuple[tuple[StrategyCandidateSpec, ...], tuple[StrategyRejectionRecord, ...]]
+) -> CandidateGenerationResult
 
-evaluate_strategy_candidate(
-    candidate: StrategyCandidateSpec,
+evaluate_strategy_candidates(
+    candidates_or_result: CandidateGenerationResult | Sequence[StrategyCandidateSpec],
     context: MarketContextSnapshot,
     chain_universe: ChainQuoteUniverse,
     *,
     evaluation_config: StrategyEvaluationConfig,
     fee_registry: VersionedFeeScheduleRegistry,
-) -> StrategyEvaluationMetrics
+    historical_bars: HistoricalOHLCVSeries | Sequence[HistoricalPriceBar] | None = None,
+    calendar: HistoricalExchangeCalendar | None = None,
+) -> StrategyEvaluationBatchResult
 
-assess_portfolio_compatibility(
-    candidate: StrategyCandidateSpec,
-    metrics: StrategyEvaluationMetrics,
-    portfolio: Portfolio | None,
+assess_portfolio_compatibility_batch(
+    candidates: Sequence[StrategyCandidateSpec],
+    evaluations: Sequence[StrategyEvaluationMetrics],
+    portfolio: Portfolio | None = None,
+    portfolio_market_snapshot: PortfolioMarketSnapshot | None = None,
+    overlay_config: PortfolioOverlayConfig | None = None,
     *,
-    portfolio_config: PortfolioOverlayConfig,
-    market_snapshot: PortfolioMarketSnapshot | None = None,
-    covariance_spec: CovarianceMatrixSpec | None = None,
     aligned_returns: AlignedFactorReturns | None = None,
-    stress_scenarios: StressScenarioSet | Sequence[PortfolioStressScenario] = (),
-    margin_registry: VersionedMarginScheduleRegistry | None = None,
-) -> PortfolioImpactAssessment
+    covariance_spec: CovarianceMatrixSpec | None = None,
+    historical_var_config: PortfolioHistoricalVarConfig | None = None,
+    parametric_var_config: PortfolioParametricVarConfig | None = None,
+    monte_carlo_config: PortfolioMonteCarloConfig | None = None,
+    stress_scenarios: StressScenarioSet | Sequence[PortfolioStressScenario] | None = None,
+    margin_schedule: MarginScheduleConfig | VersionedMarginScheduleRegistry | None = None,
+    contract_tenor_buckets: Mapping[str, str] | None = None,
+    market_context: MarketContextSnapshot | None = None,
+    candidate_assets: Mapping[str, UnderlyingAsset] | None = None,
+    operating_mode: OperatingMode | None = None,
+) -> PortfolioImpactBatchResult
 
-rank_and_explain_candidates(
+rank_and_select_strategies(
     context: MarketContextSnapshot,
-    evaluated: Sequence[tuple[StrategyCandidateSpec, StrategyEvaluationMetrics, PortfolioImpactAssessment]],
-    prior_rejections: Sequence[StrategyRejectionRecord],
+    candidates: CandidateGenerationResult | Sequence[StrategyCandidateSpec],
+    evaluations: StrategyEvaluationBatchResult | Sequence[StrategyEvaluationMetrics],
     *,
-    ranking_config: StrategyRankingConfig,
-) -> StrategyRecommendationBundle
+    ranking_config: StrategyRankingConfig | None = None,
+    portfolio_assessments: PortfolioImpactBatchResult | Sequence[PortfolioImpactAssessment] | None = None,
+    prior_rejections: Sequence[StrategyRejectionRecord] = (),
+) -> StrategyRankingAndSelectionResult
+
+explain_ranking_and_selection(
+    ranking_result: StrategyRankingAndSelectionResult,
+    *,
+    context: MarketContextSnapshot | None = None,
+    config: StrategyExplanationConfig | None = None,
+) -> StrategyExplanationReport
+
+run_strategy_pipeline(request: StrategyPipelineRequest) -> StrategyPipelineResult
 
 generate_strategy_recommendations(
     underlying_quote: UnderlyingQuote | HistoricalUnderlyingObservation,
     option_chain: OptionChainSnapshot | HistoricalOptionChainSnapshot | None,
     *,
     as_of_utc: datetime,
-    risk_free_rate: Decimal,
+    risk_free_rate: Decimal | int | str,
     engine_config: StrategyEngineConfig,
     fee_registry: VersionedFeeScheduleRegistry,
     margin_registry: VersionedMarginScheduleRegistry,
-    historical_bars: HistoricalOHLCVSeries | Sequence[HistoricalPriceBar] | None = None,
-    regime_result: RegimeInferenceResult | None = None,
-    forecast_outputs: Sequence[CalibratedForecastOutput] | None = None,
-    model_versions: Mapping[str, ModelVersionRecord] | None = None,
-    validation_reports: Mapping[str, ComprehensiveWalkForwardReport] | None = None,
-    monitoring_reports: Mapping[str, MonitoringReport] | None = None,
-    instrument_registry: InstrumentRegistry | None = None,
-    portfolio: Portfolio | None = None,
-    market_snapshot: PortfolioMarketSnapshot | None = None,
-    covariance_spec: CovarianceMatrixSpec | None = None,
-    aligned_returns: AlignedFactorReturns | None = None,
-    stress_scenarios: StressScenarioSet | Sequence[PortfolioStressScenario] = (),
-    calendar: HistoricalExchangeCalendar | None = None,
-) -> StrategyRecommendationBundle
+    ...,
+) -> StrategyPipelineResult
 
-run_walk_forward_strategy_validation(
-    historical_repository: HistoricalRepository,
+assess_empirical_data_availability(...) -> RepositoryDataAvailabilityReport
+
+validate_strategy_evidence(
+    request: StrategyValidationRequest,
     *,
-    canonical_underlying_id: str,
-    validation_id: str,
-    risk_free_rate_by_date: Mapping[date, Decimal] | Decimal,
-    engine_config: StrategyEngineConfig,
-    walk_forward_config: WalkForwardConfig,
-    fee_registry: VersionedFeeScheduleRegistry,
-    margin_registry: VersionedMarginScheduleRegistry,
-    ranking_weight_grid: Sequence[RankingWeightSpec] = (),
-    holdout_registry: HoldoutRegistry | None = None,
+    raw_risk_series: AlignedRiskSeries | None = None,
+    causal_view: CausalDataView | None = None,
 ) -> StrategyValidationReport
 ```
 
 ---
 
-## 8. Phased Implementation Roadmap (Stage 12.1 -> Stage 12.8)
+## 8. Phased Implementation Status (Stages 12.1 -> 12.8 Completed)
 
-| Stage | Scope | Key Deliverables | Hard Exit Gate |
+| Stage | Scope | Key Deliverables | Final Status |
 |---|---|---|---|
-| **12.1 (Current)** | Architecture, math, data & validation design | 4 `docs/STRATEGY_*.md` + Phase 12.1 report | Two design audits PASS; zero production code edited. |
-| **12.2** | Domain models, enums, exceptions & Market Context Engine (A) | `strategy/enums.py`, `exceptions.py`, `models.py`, `context.py` | Strict Decimal/UTC tests, `calculate_historical_volatility_from_prices` tests, separate Call/Put surfaces, ML validation & freshness rejections. |
-| **12.3** | Strategy Universe (B) & Candidate Generator (C) | `strategy/universe.py`, `generator.py` | Exact structural filtering, explicit block of Covered Call / Protective Put, `ChainContractQuote` -> `HistoricalOptionQuote` adapter, `spread_groups` margin, freeze caps, CSP collateral. |
-| **12.4** | Evaluation Engine (D): Physical `P` vs `Q` + Execution Costs | `strategy/evaluator.py` | Oracle tests proving $\text{POP}_{\mathbb{P}} \ne N(d_2)$, LONG ITM exercise STT on `S_T*m*q`, bidirectional gap stress, `horizon <= T_front` mixed-expiry tests. |
-| **12.5** | Portfolio Compatibility Engine (G) | `strategy/portfolio_overlay.py` | Phase 9 `value_portfolio` / asset share / incremental VaR/ES / collateral netting / stress tests. |
-| **12.6** | Invariant-Scaled Ranking, Sensitivity & Explainer (E & F) | `strategy/ranking.py`, `explainer.py`, `pipeline.py` | Shared 5-objective Pareto consistency, IIA invariance (adding outliers cannot flip top ranks), deterministic tie-break, structured `InvalidationTrigger` tests. |
-| **12.7** | Purged Walk-Forward Strategy Validation & Spread Stress | `strategy/validation.py` | Causal replay via `CausalDataView` + `FourLedgerAccountant` + counterfactual spread-widening + `DSR >= 0.95` + BY FDR + `evaluate_es_calibration` + `HoldoutRegistry` (all repo tests tagged `SYNTHETIC_FIXTURE_ONLY`). |
-| **12.8** | Public Exports, `pyproject.toml` Tooling, Docs Sync & Closure | `strategy/__init__.py`, `pyproject.toml` (`strategy*` added), final audits | Full repo pytest + branch coverage + `mypy --strict` + `ruff` + Audit 1 & 2 PASS. |
+| **12.1** | Architecture, math, data & validation design | 4 `docs/STRATEGY_*.md` + Phase 12.1 report | **Completed** |
+| **12.2** | Domain models, enums, exceptions & Market Context Engine (A) | `strategy/{enums,exceptions,models,context}.py` | **Completed** |
+| **12.3** | Strategy Universe (B) & Candidate Generator (C) | `strategy/{universe,generator}.py` | **Completed** |
+| **12.4** | Evaluation Engine (D): Physical `P` vs `Q` + Execution Costs | `strategy/evaluator.py` | **Completed** |
+| **12.5** | Portfolio Compatibility Engine (G) | `strategy/portfolio_overlay.py` | **Completed** |
+| **12.6** | Invariant-Scaled Ranking & Pareto Selection (E) | `strategy/ranking.py` | **Completed** |
+| **12.7** | Structured Explainer (F) & Empirical Validation Engine | `strategy/{explainer,validation}.py` | **Completed** |
+| **12.8** | Unified Pipeline, Root Exports, `pyproject.toml`, Docs Sync & Closure | `strategy/{pipeline,__init__}.py`, `pyproject.toml`, Phase 12.8 tests & report | **Completed** |

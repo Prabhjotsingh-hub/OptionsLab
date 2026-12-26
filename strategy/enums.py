@@ -19,6 +19,9 @@ __all__ = [
     "OperatingMode",
     "PayoffRiskProfile",
     "PhysicalDistributionSource",
+    "PipelineOutcomeStatus",
+    "PipelineStageName",
+    "PipelineStageStatus",
     "PortfolioBreachTransition",
     "PortfolioCompatibilityStatus",
     "PortfolioConstraintStatus",
@@ -361,3 +364,38 @@ class StrategyBenchmarkRole(StrEnum):
     B1_UNCONDITIONAL_RULE = "B1_UNCONDITIONAL_RULE"
     B2_REGIME_HYSTERESIS_RULE = "B2_REGIME_HYSTERESIS_RULE"
     B3_EQUAL_WEIGHT_PARETO = "B3_EQUAL_WEIGHT_PARETO"
+
+
+class PipelineStageName(StrEnum):
+    """Canonical ordered stages of the unified Phase 12 strategy pipeline."""
+
+    REQUEST_VALIDATION = "REQUEST_VALIDATION"
+    MARKET_CONTEXT = "MARKET_CONTEXT"
+    CANDIDATE_GENERATION = "CANDIDATE_GENERATION"
+    QUANTITATIVE_EVALUATION = "QUANTITATIVE_EVALUATION"
+    PORTFOLIO_OVERLAY = "PORTFOLIO_OVERLAY"
+    RANKING_AND_SELECTION = "RANKING_AND_SELECTION"
+    EXPLANATION = "EXPLANATION"
+    EMPIRICAL_VALIDATION = "EMPIRICAL_VALIDATION"
+
+
+class PipelineStageStatus(StrEnum):
+    """Explicit execution status for each unified strategy pipeline stage."""
+
+    COMPLETED = "COMPLETED"
+    COMPLETED_WITH_WARNINGS = "COMPLETED_WITH_WARNINGS"
+    PARTIAL = "PARTIAL"
+    BLOCKED = "BLOCKED"
+    UNAVAILABLE = "UNAVAILABLE"
+    SKIPPED = "SKIPPED"
+    FAILED = "FAILED"
+
+
+class PipelineOutcomeStatus(StrEnum):
+    """Overall analytical outcome status of an end-to-end pipeline execution."""
+
+    RECOMMENDATIONS_PRODUCED = "RECOMMENDATIONS_PRODUCED"
+    PARTIAL_RECOMMENDATIONS_PRODUCED = "PARTIAL_RECOMMENDATIONS_PRODUCED"
+    NO_ELIGIBLE_CANDIDATES = "NO_ELIGIBLE_CANDIDATES"
+    BLOCKED_INVALID_CONTEXT = "BLOCKED_INVALID_CONTEXT"
+    FAILED_UPSTREAM_UNAVAILABLE = "FAILED_UPSTREAM_UNAVAILABLE"

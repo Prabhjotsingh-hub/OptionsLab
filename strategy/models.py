@@ -32,16 +32,22 @@ from pydantic import (
     model_validator,
 )
 
+from backtesting.accounting.margin import VersionedMarginScheduleRegistry
 from backtesting.accounting.models import MarginRequirementSnapshot, MarginScheduleConfig
 from backtesting.analytics.models import FrictionSweepComparisonResult, PerformanceAnalyticsReport
+from backtesting.events.causal_view import CausalDataView
 from backtesting.execution.enums import FreezeQuantityPolicy, OrderSide
-from backtesting.execution.fees import TransactionCostBreakdown
+from backtesting.execution.fees import TransactionCostBreakdown, VersionedFeeScheduleRegistry
 from backtesting.execution.models import (
     ExecutionPolicyConfig,
     FillPricingBreakdown,
     LiquidityEvaluation,
 )
-from backtesting.risk_validation.models import ESCalibrationResult, VaRBacktestResult
+from backtesting.risk_validation.models import (
+    AlignedRiskSeries,
+    ESCalibrationResult,
+    VaRBacktestResult,
+)
 from backtesting.validation.enums import FoldPartitionRole
 from backtesting.validation.models import (
     BlockBootstrapSummary,
@@ -67,7 +73,17 @@ from core.enums import (
 )
 from core.exceptions import DomainValidationError
 from core.models.asset import UnderlyingAsset
+from core.models.covariance import AlignedFactorReturns, CovarianceMatrixSpec
+from core.models.market_data import HistoricalOHLCVSeries, OptionChainSnapshot, UnderlyingQuote
 from core.models.option import OptionContract
+from core.models.portfolio import Portfolio
+from core.models.portfolio_risk import (
+    PortfolioHistoricalVarConfig,
+    PortfolioMonteCarloConfig,
+    PortfolioParametricVarConfig,
+)
+from core.models.portfolio_stress import PortfolioStressScenario, StressScenarioSet
+from core.models.portfolio_valuation import PortfolioMarketSnapshot
 from core.models.risk import RiskHorizon, StrategyGreeksSummary
 from core.models.scenario import ScenarioGridResult
 from core.models.strategy import Strategy
@@ -84,19 +100,29 @@ from core.validators import (
     validate_strict_date,
     validate_utc_timestamp,
 )
+from market_data.historical.calendars import HistoricalExchangeCalendar
+from market_data.historical.contracts import HistoricalOptionContract
 from market_data.historical.enums import DataOrigin, HistoricalDataGrade
-from market_data.historical.quotes import HistoricalOptionQuote
-from market_data.instruments import CanonicalInstrumentRecord, InstrumentKind
+from market_data.historical.quotes import (
+    HistoricalOptionChainSnapshot,
+    HistoricalOptionQuote,
+    HistoricalPriceBar,
+    HistoricalUnderlyingObservation,
+)
+from market_data.historical.storage import HistoricalRepository
+from market_data.instruments import CanonicalInstrumentRecord, InstrumentKind, InstrumentRegistry
 from market_data.policies import StalenessPolicy
 from ml.calibration.models import CalibratedForecastOutput
 from ml.forecasting.enums import ForecastStatus
 from ml.monitoring.enums import MonitoringAlertSeverity
+from ml.monitoring.models import MonitoringReport
 from ml.regimes.enums import CanonicalRegimeLabel
 from ml.regimes.models import RegimeInferenceResult
 from ml.registry.enums import ModelLifecycleState
+from ml.registry.models import ModelVersionRecord
 from ml.targets.enums import TargetUnit
 from ml.validation.enums import EmpiricalValidationStatus, ValidationVerdict
-from ml.validation.models import RobustnessSweepSummary
+from ml.validation.models import ComprehensiveWalkForwardReport, RobustnessSweepSummary
 from strategy.enums import (
     CalibrationAvailabilityStatus,
     DecisionRootCauseCategory,
@@ -112,6 +138,9 @@ from strategy.enums import (
     OperatingMode,
     PayoffRiskProfile,
     PhysicalDistributionSource,
+    PipelineOutcomeStatus,
+    PipelineStageName,
+    PipelineStageStatus,
     PortfolioBreachTransition,
     PortfolioCompatibilityStatus,
     PortfolioConstraintStatus,
@@ -191,6 +220,7 @@ __all__ = [
     "StrategyArchetypeSpec",
     "StrategyCandidateExplanation",
     "StrategyCandidateSpec",
+    "StrategyEngineConfig",
     "StrategyEvaluationBatchResult",
     "StrategyEvaluationConfig",
     "StrategyEvaluationMetrics",
@@ -200,6 +230,9 @@ __all__ = [
     "StrategyGenerationConfig",
     "StrategyLegSpec",
     "StrategyLegTemplate",
+    "StrategyPipelineRequest",
+    "StrategyPipelineResult",
+    "StrategyPipelineStageRecord",
     "StrategyRankingAndSelectionResult",
     "StrategyRankingConfig",
     "StrategyRejectionExplanation",
@@ -212,6 +245,7 @@ __all__ = [
     "ValidationDimensionRecord",
     "VolatilitySurfaceSummary",
     "canonical_strategy_json_dumps",
+    "compute_strategy_pipeline_result_checksum",
     "compute_strategy_sha256",
     "compute_strategy_validation_report_checksum",
 ]
@@ -8700,4 +8734,1077 @@ def compute_strategy_validation_report_checksum(report: StrategyValidationReport
     """Compute canonical SHA-256 checksum over all non-checksum fields of a validation report."""
     payload = report.model_dump(mode="json")
     payload.pop("report_checksum_sha256", None)
+    return compute_strategy_sha256(payload)
+
+
+def _empty_stage_records_map() -> Mapping[PipelineStageName, StrategyPipelineStageRecord]:
+    return MappingProxyType({})
+
+
+class StrategyEngineConfig(BaseModel):
+    """Composite immutable configuration for the unified Phase 12 strategy pipeline."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    operating_mode: OperatingMode
+    freshness_config: StrategyFreshnessConfig
+    generation_config: StrategyGenerationConfig
+    evaluation_config: StrategyEvaluationConfig = Field(default_factory=StrategyEvaluationConfig)
+    portfolio_config: PortfolioOverlayConfig = Field(default_factory=PortfolioOverlayConfig)
+    ranking_config: StrategyRankingConfig = Field(default_factory=StrategyRankingConfig)
+    explanation_config: StrategyExplanationConfig = Field(default_factory=StrategyExplanationConfig)
+    validation_config: StrategyValidationConfig = Field(default_factory=StrategyValidationConfig)
+    allow_partial_results: bool = True
+    fail_on_ineligible_context: bool = False
+    require_empirical_validation: bool = False
+
+    @field_validator("operating_mode", mode="before")
+    @classmethod
+    def _v_mode(cls, value: object) -> OperatingMode:
+        return _s_enum(value, OperatingMode, "operating_mode")
+
+    @field_validator(
+        "allow_partial_results",
+        "fail_on_ineligible_context",
+        "require_empirical_validation",
+        mode="before",
+    )
+    @classmethod
+    def _v_bools(cls, value: object, info: Any) -> bool:
+        return _s_bool(value, str(info.field_name))
+
+    @model_validator(mode="after")
+    def _v_engine_cfg(self) -> StrategyEngineConfig:
+        if (
+            self.operating_mode == OperatingMode.LIVE_ANALYTICAL
+            and not self.ranking_config.require_non_synthetic_in_live
+        ):
+            raise StrategyDataProvenanceError(
+                "LIVE_ANALYTICAL mode forbids disabling "
+                "ranking_config.require_non_synthetic_in_live."
+            )
+        return self
+
+
+class StrategyPipelineStageRecord(BaseModel):
+    """Explicit execution status and provenance record for a single pipeline stage."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    stage: PipelineStageName
+    status: PipelineStageStatus
+    artifact_id: str | None = None
+    artifact_checksum_sha256: str | None = None
+    summary: str
+    warnings: tuple[str, ...] = ()
+
+    @field_validator("stage", mode="before")
+    @classmethod
+    def _v_stage(cls, value: object) -> PipelineStageName:
+        return _s_enum(value, PipelineStageName, "stage")
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _v_status(cls, value: object) -> PipelineStageStatus:
+        return _s_enum(value, PipelineStageStatus, "status")
+
+    @field_validator("artifact_id", mode="before")
+    @classmethod
+    def _v_aid(cls, value: object) -> str | None:
+        return _s_opt_text(value, "artifact_id", max_len=256)
+
+    @field_validator("artifact_checksum_sha256", mode="before")
+    @classmethod
+    def _v_achk(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        return _s_sha256(value, "artifact_checksum_sha256")
+
+    @field_validator("summary", mode="before")
+    @classmethod
+    def _v_summary(cls, value: object) -> str:
+        return _s_text(value, "summary", max_len=512)
+
+    @field_validator("warnings", mode="before")
+    @classmethod
+    def _v_warnings(cls, value: object) -> tuple[str, ...]:
+        raw = _s_seq(value, "warnings", max_items=64)
+        return tuple(_s_text(x, "warnings", max_len=512) for x in raw)
+
+
+class StrategyPipelineRequest(BaseModel):
+    """Typed, immutable request contract for unified Phase 12 pipeline execution."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", arbitrary_types_allowed=True)
+
+    request_id: str | None = None
+    as_of_utc: datetime
+    risk_free_rate: Decimal
+    engine_config: StrategyEngineConfig
+    fee_registry: VersionedFeeScheduleRegistry
+    margin_registry: VersionedMarginScheduleRegistry
+    underlying_quote: UnderlyingQuote | HistoricalUnderlyingObservation
+    option_chain: OptionChainSnapshot | HistoricalOptionChainSnapshot | None = None
+    underlying_asset: UnderlyingAsset | None = None
+    market_data_origin: DataOrigin | None = None
+    historical_bars: HistoricalOHLCVSeries | Sequence[HistoricalPriceBar] | None = None
+    option_contracts: Mapping[str, OptionContract] | None = None
+    historical_contracts: Mapping[str, HistoricalOptionContract] | None = None
+    settlement_types_by_contract: Mapping[str, SettlementType] | None = None
+    regime_result: RegimeInferenceResult | None = None
+    forecast_outputs: Sequence[CalibratedForecastOutput] | None = None
+    model_versions: Mapping[str, ModelVersionRecord] | None = None
+    validation_reports: Mapping[str, ComprehensiveWalkForwardReport] | None = None
+    monitoring_reports: Mapping[str, MonitoringReport] | None = None
+    instrument_registry: InstrumentRegistry | None = None
+    calendar: HistoricalExchangeCalendar | None = None
+    context_id: str | None = None
+    portfolio: Portfolio | None = None
+    portfolio_market_snapshot: PortfolioMarketSnapshot | None = None
+    aligned_returns: AlignedFactorReturns | None = None
+    covariance_spec: CovarianceMatrixSpec | None = None
+    historical_var_config: PortfolioHistoricalVarConfig | None = None
+    parametric_var_config: PortfolioParametricVarConfig | None = None
+    monte_carlo_config: PortfolioMonteCarloConfig | None = None
+    stress_scenarios: StressScenarioSet | Sequence[PortfolioStressScenario] | None = None
+    portfolio_margin_schedule: MarginScheduleConfig | VersionedMarginScheduleRegistry | None = None
+    contract_tenor_buckets: Mapping[str, str] | None = None
+    candidate_assets: Mapping[str, UnderlyingAsset] | None = None
+    validation_request: StrategyValidationRequest | None = None
+    historical_repository: HistoricalRepository | None = None
+    raw_risk_series: AlignedRiskSeries | None = None
+    causal_view: CausalDataView | None = None
+
+    @field_validator("request_id", "context_id", mode="before")
+    @classmethod
+    def _v_opt_ids(cls, value: object, info: Any) -> str | None:
+        return _s_opt_text(value, str(info.field_name), max_len=128)
+
+    @field_validator("as_of_utc", mode="before")
+    @classmethod
+    def _v_as_of(cls, value: object) -> datetime:
+        return _s_utc(value, "as_of_utc")
+
+    @field_validator("risk_free_rate", mode="before")
+    @classmethod
+    def _v_rfr(cls, value: object) -> Decimal:
+        return _s_dec(value, "risk_free_rate")
+
+    @field_validator("market_data_origin", mode="before")
+    @classmethod
+    def _v_md_orig(cls, value: object) -> DataOrigin | None:
+        if value is None:
+            return None
+        return _s_enum(value, DataOrigin, "market_data_origin")
+
+    @field_validator("underlying_quote", mode="before")
+    @classmethod
+    def _v_uquote(cls, value: object) -> UnderlyingQuote | HistoricalUnderlyingObservation:
+        if not isinstance(value, (UnderlyingQuote, HistoricalUnderlyingObservation)):
+            raise StrategyValidationError(
+                "underlying_quote must be UnderlyingQuote or HistoricalUnderlyingObservation."
+            )
+        return value
+
+    @field_validator("option_chain", mode="before")
+    @classmethod
+    def _v_ochain(cls, value: object) -> OptionChainSnapshot | HistoricalOptionChainSnapshot | None:
+        if value is None:
+            return None
+        if not isinstance(value, (OptionChainSnapshot, HistoricalOptionChainSnapshot)):
+            raise StrategyValidationError(
+                "option_chain must be OptionChainSnapshot, HistoricalOptionChainSnapshot, or None."
+            )
+        return value
+
+    @field_validator("historical_bars", mode="before")
+    @classmethod
+    def _v_hbars(
+        cls, value: object
+    ) -> HistoricalOHLCVSeries | tuple[HistoricalPriceBar, ...] | None:
+        if value is None:
+            return None
+        if isinstance(value, HistoricalOHLCVSeries):
+            return value
+        raw = _s_seq(value, "historical_bars", max_items=50_000)
+        bars: list[HistoricalPriceBar] = []
+        for idx, item in enumerate(raw):
+            if not isinstance(item, HistoricalPriceBar):
+                raise StrategyValidationError(f"historical_bars[{idx}] must be HistoricalPriceBar.")
+            bars.append(item)
+        return tuple(bars)
+
+    @field_validator("forecast_outputs", mode="before")
+    @classmethod
+    def _v_fcs(cls, value: object) -> tuple[CalibratedForecastOutput, ...] | None:
+        if value is None:
+            return None
+        raw = _s_seq(value, "forecast_outputs", max_items=32)
+        out: list[CalibratedForecastOutput] = []
+        for idx, item in enumerate(raw):
+            if not isinstance(item, CalibratedForecastOutput):
+                raise StrategyValidationError(
+                    f"forecast_outputs[{idx}] must be CalibratedForecastOutput."
+                )
+            out.append(item)
+        return tuple(out)
+
+    @field_validator("stress_scenarios", mode="before")
+    @classmethod
+    def _v_stress(
+        cls, value: object
+    ) -> StressScenarioSet | tuple[PortfolioStressScenario, ...] | None:
+        if value is None or isinstance(value, StressScenarioSet):
+            return value
+        raw = _s_seq(value, "stress_scenarios", max_items=256)
+        out: list[PortfolioStressScenario] = []
+        for idx, item in enumerate(raw):
+            if not isinstance(item, PortfolioStressScenario):
+                raise StrategyValidationError(
+                    f"stress_scenarios[{idx}] must be PortfolioStressScenario."
+                )
+            out.append(item)
+        return tuple(out)
+
+    @field_validator("fee_registry", mode="before")
+    @classmethod
+    def _v_freg(cls, value: object) -> VersionedFeeScheduleRegistry:
+        if not isinstance(value, VersionedFeeScheduleRegistry):
+            raise StrategyValidationError("fee_registry must be VersionedFeeScheduleRegistry.")
+        return value
+
+    @field_validator("margin_registry", mode="before")
+    @classmethod
+    def _v_mreg(cls, value: object) -> VersionedMarginScheduleRegistry:
+        if not isinstance(value, VersionedMarginScheduleRegistry):
+            raise StrategyValidationError(
+                "margin_registry must be VersionedMarginScheduleRegistry."
+            )
+        return value
+
+    @field_validator("historical_repository", mode="before")
+    @classmethod
+    def _v_hrepo(cls, value: object) -> HistoricalRepository | None:
+        if value is not None and not isinstance(value, HistoricalRepository):
+            raise StrategyValidationError(
+                "historical_repository must implement HistoricalRepository protocol."
+            )
+        return value
+
+    @field_validator("causal_view", mode="before")
+    @classmethod
+    def _v_cview(cls, value: object) -> CausalDataView | None:
+        if value is not None and not isinstance(value, CausalDataView):
+            raise StrategyValidationError("causal_view must be CausalDataView or None.")
+        return value
+
+    @field_validator("underlying_asset", mode="before")
+    @classmethod
+    def _v_uasset(cls, value: object) -> UnderlyingAsset | None:
+        if value is not None and not isinstance(value, UnderlyingAsset):
+            raise StrategyValidationError("underlying_asset must be UnderlyingAsset or None.")
+        return value
+
+    @field_validator("regime_result", mode="before")
+    @classmethod
+    def _v_reg_res(cls, value: object) -> RegimeInferenceResult | None:
+        if value is not None and not isinstance(value, RegimeInferenceResult):
+            raise StrategyValidationError("regime_result must be RegimeInferenceResult or None.")
+        return value
+
+    @field_validator("instrument_registry", mode="before")
+    @classmethod
+    def _v_inst_reg(cls, value: object) -> InstrumentRegistry | None:
+        if value is not None and not isinstance(value, InstrumentRegistry):
+            raise StrategyValidationError("instrument_registry must be InstrumentRegistry or None.")
+        return value
+
+    @field_validator("calendar", mode="before")
+    @classmethod
+    def _v_cal(cls, value: object) -> HistoricalExchangeCalendar | None:
+        if value is not None and not isinstance(value, HistoricalExchangeCalendar):
+            raise StrategyValidationError("calendar must be HistoricalExchangeCalendar or None.")
+        return value
+
+    @field_validator("portfolio", mode="before")
+    @classmethod
+    def _v_pf(cls, value: object) -> Portfolio | None:
+        if value is not None and not isinstance(value, Portfolio):
+            raise StrategyValidationError("portfolio must be Portfolio or None.")
+        return value
+
+    @field_validator("portfolio_market_snapshot", mode="before")
+    @classmethod
+    def _v_pms(cls, value: object) -> PortfolioMarketSnapshot | None:
+        if value is not None and not isinstance(value, PortfolioMarketSnapshot):
+            raise StrategyValidationError(
+                "portfolio_market_snapshot must be PortfolioMarketSnapshot or None."
+            )
+        return value
+
+    @field_validator("aligned_returns", mode="before")
+    @classmethod
+    def _v_aret(cls, value: object) -> AlignedFactorReturns | None:
+        if value is not None and not isinstance(value, AlignedFactorReturns):
+            raise StrategyValidationError("aligned_returns must be AlignedFactorReturns or None.")
+        return value
+
+    @field_validator("covariance_spec", mode="before")
+    @classmethod
+    def _v_cov(cls, value: object) -> CovarianceMatrixSpec | None:
+        if value is not None and not isinstance(value, CovarianceMatrixSpec):
+            raise StrategyValidationError("covariance_spec must be CovarianceMatrixSpec or None.")
+        return value
+
+    @field_validator("historical_var_config", mode="before")
+    @classmethod
+    def _v_hvar(cls, value: object) -> PortfolioHistoricalVarConfig | None:
+        if value is not None and not isinstance(value, PortfolioHistoricalVarConfig):
+            raise StrategyValidationError(
+                "historical_var_config must be PortfolioHistoricalVarConfig or None."
+            )
+        return value
+
+    @field_validator("parametric_var_config", mode="before")
+    @classmethod
+    def _v_pvar(cls, value: object) -> PortfolioParametricVarConfig | None:
+        if value is not None and not isinstance(value, PortfolioParametricVarConfig):
+            raise StrategyValidationError(
+                "parametric_var_config must be PortfolioParametricVarConfig or None."
+            )
+        return value
+
+    @field_validator("monte_carlo_config", mode="before")
+    @classmethod
+    def _v_mc_cfg(cls, value: object) -> PortfolioMonteCarloConfig | None:
+        if value is not None and not isinstance(value, PortfolioMonteCarloConfig):
+            raise StrategyValidationError(
+                "monte_carlo_config must be PortfolioMonteCarloConfig or None."
+            )
+        return value
+
+    @field_validator("portfolio_margin_schedule", mode="before")
+    @classmethod
+    def _v_p_msched(
+        cls, value: object
+    ) -> MarginScheduleConfig | VersionedMarginScheduleRegistry | None:
+        if value is not None and not isinstance(
+            value, (MarginScheduleConfig, VersionedMarginScheduleRegistry)
+        ):
+            raise StrategyValidationError(
+                "portfolio_margin_schedule must be MarginScheduleConfig, "
+                "VersionedMarginScheduleRegistry, or None."
+            )
+        return value
+
+    @field_validator("raw_risk_series", mode="before")
+    @classmethod
+    def _v_raw_risk(cls, value: object) -> AlignedRiskSeries | None:
+        if value is not None and not isinstance(value, AlignedRiskSeries):
+            raise StrategyValidationError("raw_risk_series must be AlignedRiskSeries or None.")
+        return value
+
+    @field_validator(
+        "option_contracts",
+        "historical_contracts",
+        "settlement_types_by_contract",
+        "model_versions",
+        "validation_reports",
+        "monitoring_reports",
+        "contract_tenor_buckets",
+        "candidate_assets",
+        mode="before",
+    )
+    @classmethod
+    def _v_opt_maps(cls, value: object, info: Any) -> Mapping[str, Any] | None:
+        if value is None:
+            return None
+        fname = str(info.field_name)
+        if not isinstance(value, Mapping):
+            raise StrategyValidationError(f"{fname} must be a mapping or None.")
+        type_map: dict[str, type[Any]] = {
+            "option_contracts": OptionContract,
+            "historical_contracts": HistoricalOptionContract,
+            "settlement_types_by_contract": SettlementType,
+            "model_versions": ModelVersionRecord,
+            "validation_reports": ComprehensiveWalkForwardReport,
+            "monitoring_reports": MonitoringReport,
+            "contract_tenor_buckets": str,
+            "candidate_assets": UnderlyingAsset,
+        }
+        expected_t = type_map[fname]
+        cleaned: dict[str, Any] = {}
+        for k, v in value.items():
+            ck = _s_text(k, f"{fname}.key", max_len=256)
+            if fname == "settlement_types_by_contract":
+                cleaned[ck] = _s_enum(v, SettlementType, f"{fname}[{ck}]")
+            elif fname == "contract_tenor_buckets":
+                cleaned[ck] = _s_text(v, f"{fname}[{ck}]", max_len=64)
+            elif not isinstance(v, expected_t):
+                raise StrategyValidationError(
+                    f"{fname}[{ck}] must be {expected_t.__name__}, got {type(v).__name__}."
+                )
+            else:
+                cleaned[ck] = v
+        return MappingProxyType(dict(sorted(cleaned.items())))
+
+    @model_validator(mode="after")
+    def _v_req_invariants(self) -> StrategyPipelineRequest:
+        for attr in (
+            "option_contracts",
+            "historical_contracts",
+            "settlement_types_by_contract",
+            "model_versions",
+            "validation_reports",
+            "monitoring_reports",
+            "contract_tenor_buckets",
+            "candidate_assets",
+        ):
+            val = getattr(self, attr)
+            if val is not None:
+                object.__setattr__(self, attr, MappingProxyType(dict(val)))
+        if self.portfolio is not None and self.portfolio_market_snapshot is None:
+            raise StrategyPortfolioError(
+                "portfolio_market_snapshot is required when portfolio is supplied."
+            )
+        if self.portfolio is None and self.portfolio_market_snapshot is not None:
+            raise StrategyPortfolioError(
+                "portfolio_market_snapshot cannot be supplied when portfolio is None."
+            )
+        if self.portfolio is not None and self.portfolio.as_of > self.as_of_utc:
+            raise StrategyContextError("portfolio.as_of cannot exceed pipeline request as_of_utc.")
+        if (
+            self.portfolio_market_snapshot is not None
+            and self.portfolio_market_snapshot.valuation_timestamp > self.as_of_utc
+        ):
+            raise StrategyContextError(
+                "portfolio_market_snapshot.valuation_timestamp cannot exceed "
+                "pipeline request as_of_utc."
+            )
+        if (
+            self.aligned_returns is not None
+            and self.aligned_returns.period_end_timestamps[-1] > self.as_of_utc
+        ):
+            raise StrategyContextError(
+                "aligned_returns.period_end_timestamps[-1] cannot exceed "
+                "pipeline request as_of_utc."
+            )
+        if self.validation_request is not None:
+            if self.validation_request.operating_mode != self.engine_config.operating_mode:
+                raise StrategyDataProvenanceError(
+                    "validation_request.operating_mode mismatches engine_config.operating_mode."
+                )
+            if self.validation_request.as_of_utc > self.as_of_utc:
+                raise StrategyContextError(
+                    "validation_request.as_of_utc cannot exceed pipeline request as_of_utc."
+                )
+            if self.validation_request.validation_config != self.engine_config.validation_config:
+                raise StrategyValidationError(
+                    "validation_request.validation_config mismatches "
+                    "engine_config.validation_config."
+                )
+            if (
+                self.validation_request.strategy_family
+                not in self.engine_config.generation_config.allowed_families
+            ):
+                raise StrategyValidationError(
+                    f"validation_request.strategy_family "
+                    f"'{self.validation_request.strategy_family.value}' is not in "
+                    "engine_config.generation_config.allowed_families."
+                )
+        return self
+
+
+class StrategyPipelineResult(BaseModel):
+    """Immutable, auditable, research-only output of the unified Phase 12 pipeline."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    pipeline_id: str
+    request_id: str | None = None
+    schema_version: str = STRATEGY_SCHEMA_VERSION
+    as_of_utc: datetime
+    operating_mode: OperatingMode
+    outcome_status: PipelineOutcomeStatus
+    is_partial: bool
+    market_context: MarketContextSnapshot
+    chain_universe_checksum_sha256: str | None = None
+    generation_id: str | None = None
+    generation_result_checksum_sha256: str | None = None
+    evaluation_batch_id: str | None = None
+    evaluation_batch_checksum_sha256: str | None = None
+    portfolio_batch_id: str | None = None
+    portfolio_batch_checksum_sha256: str | None = None
+    portfolio_assessed: bool = False
+    ranking_id: str | None = None
+    ranking_result_checksum_sha256: str | None = None
+    calibration_availability: CalibrationAvailabilityStatus | None = None
+    is_empirically_calibrated_ranking: bool = False
+    is_provisional_ranking: bool = True
+    recommendations: tuple[RankedStrategyEntry, ...] = ()
+    alternatives: tuple[RankedStrategyEntry, ...] = ()
+    rejections: tuple[StrategyRejectionRecord, ...] = ()
+    explanation_report: StrategyExplanationReport | None = None
+    data_availability: RepositoryDataAvailabilityReport | None = None
+    validation_report: StrategyValidationReport | None = None
+    stage_records: Mapping[PipelineStageName, StrategyPipelineStageRecord] = Field(
+        default_factory=_empty_stage_records_map
+    )
+    data_origins: tuple[EpistemicOriginTag, ...]
+    is_synthetic: bool
+    empirical_validation_status: EmpiricalValidationStatus
+    is_empirically_validated: bool = False
+    assumptions_and_disclosures: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+    research_only: bool = True
+    live_trading_authorized: bool = False
+    pipeline_checksum_sha256: str
+
+    @field_validator(
+        "pipeline_id",
+        "schema_version",
+        mode="before",
+    )
+    @classmethod
+    def _v_req_txts(cls, value: object, info: Any) -> str:
+        return _s_text(value, str(info.field_name), max_len=256)
+
+    @field_validator(
+        "request_id",
+        "generation_id",
+        "evaluation_batch_id",
+        "portfolio_batch_id",
+        "ranking_id",
+        mode="before",
+    )
+    @classmethod
+    def _v_opt_txts(cls, value: object, info: Any) -> str | None:
+        return _s_opt_text(value, str(info.field_name), max_len=256)
+
+    @field_validator("as_of_utc", mode="before")
+    @classmethod
+    def _v_ts(cls, value: object) -> datetime:
+        return _s_utc(value, "as_of_utc")
+
+    @field_validator("operating_mode", mode="before")
+    @classmethod
+    def _v_mode(cls, value: object) -> OperatingMode:
+        return _s_enum(value, OperatingMode, "operating_mode")
+
+    @field_validator("outcome_status", mode="before")
+    @classmethod
+    def _v_out_stat(cls, value: object) -> PipelineOutcomeStatus:
+        return _s_enum(value, PipelineOutcomeStatus, "outcome_status")
+
+    @field_validator("empirical_validation_status", mode="before")
+    @classmethod
+    def _v_emp_stat(cls, value: object) -> EmpiricalValidationStatus:
+        return _s_enum(value, EmpiricalValidationStatus, "empirical_validation_status")
+
+    @field_validator("calibration_availability", mode="before")
+    @classmethod
+    def _v_cal_av(cls, value: object) -> CalibrationAvailabilityStatus | None:
+        if value is None:
+            return None
+        return _s_enum(value, CalibrationAvailabilityStatus, "calibration_availability")
+
+    @field_validator(
+        "chain_universe_checksum_sha256",
+        "generation_result_checksum_sha256",
+        "evaluation_batch_checksum_sha256",
+        "portfolio_batch_checksum_sha256",
+        "ranking_result_checksum_sha256",
+        mode="before",
+    )
+    @classmethod
+    def _v_opt_shas(cls, value: object, info: Any) -> str | None:
+        if value is None:
+            return None
+        return _s_sha256(value, str(info.field_name))
+
+    @field_validator("pipeline_checksum_sha256", mode="before")
+    @classmethod
+    def _v_pchk(cls, value: object) -> str:
+        return _s_sha256(value, "pipeline_checksum_sha256")
+
+    @field_validator(
+        "is_partial",
+        "portfolio_assessed",
+        "is_empirically_calibrated_ranking",
+        "is_provisional_ranking",
+        "is_synthetic",
+        "is_empirically_validated",
+        "research_only",
+        "live_trading_authorized",
+        mode="before",
+    )
+    @classmethod
+    def _v_bools(cls, value: object, info: Any) -> bool:
+        return _s_bool(value, str(info.field_name))
+
+    @field_validator("recommendations", "alternatives", mode="before")
+    @classmethod
+    def _v_entries(cls, value: object, info: Any) -> tuple[RankedStrategyEntry, ...]:
+        raw = _s_seq(value, str(info.field_name), max_items=10_000)
+        out: list[RankedStrategyEntry] = []
+        for idx, item in enumerate(raw):
+            if isinstance(item, RankedStrategyEntry):
+                out.append(item)
+            elif isinstance(item, Mapping):
+                out.append(RankedStrategyEntry.model_validate(item))
+            else:
+                raise StrategyValidationError(
+                    f"{info.field_name}[{idx}] must be RankedStrategyEntry."
+                )
+        return tuple(out)
+
+    @field_validator("rejections", mode="before")
+    @classmethod
+    def _v_rejs(cls, value: object) -> tuple[StrategyRejectionRecord, ...]:
+        raw = _s_seq(value, "rejections", max_items=50_000)
+        out: list[StrategyRejectionRecord] = []
+        for idx, item in enumerate(raw):
+            if isinstance(item, StrategyRejectionRecord):
+                out.append(item)
+            elif isinstance(item, Mapping):
+                out.append(StrategyRejectionRecord.model_validate(item))
+            else:
+                raise StrategyValidationError(f"rejections[{idx}] must be StrategyRejectionRecord.")
+        return tuple(out)
+
+    @field_validator("stage_records", mode="before")
+    @classmethod
+    def _v_stages(cls, value: object) -> Mapping[PipelineStageName, StrategyPipelineStageRecord]:
+        if not isinstance(value, Mapping):
+            raise StrategyValidationError("stage_records must be a mapping.")
+        cleaned: dict[PipelineStageName, StrategyPipelineStageRecord] = {}
+        for k, v in value.items():
+            st = _s_enum(k, PipelineStageName, "stage_records.key")
+            rec = (
+                v
+                if isinstance(v, StrategyPipelineStageRecord)
+                else StrategyPipelineStageRecord.model_validate(v)
+            )
+            if rec.stage != st:
+                raise StrategyValidationError(
+                    f"stage_records key '{st.value}' mismatches '{rec.stage.value}'."
+                )
+            cleaned[st] = rec
+        return MappingProxyType({st: cleaned[st] for st in PipelineStageName if st in cleaned})
+
+    @field_validator("data_origins", mode="before")
+    @classmethod
+    def _v_origins(cls, value: object) -> tuple[EpistemicOriginTag, ...]:
+        raw = _s_seq(value, "data_origins", max_items=16)
+        if not raw:
+            raise StrategyDataProvenanceError("data_origins cannot be empty.")
+        return tuple(
+            sorted(
+                {_s_enum(x, EpistemicOriginTag, "data_origins") for x in raw},
+                key=lambda o: o.value,
+            )
+        )
+
+    @field_validator("assumptions_and_disclosures", "warnings", mode="before")
+    @classmethod
+    def _v_strs(cls, value: object, info: Any) -> tuple[str, ...]:
+        raw = _s_seq(value, str(info.field_name), max_items=128)
+        return tuple(_s_text(x, str(info.field_name), max_len=512) for x in raw)
+
+    @field_serializer("stage_records")
+    def _ser_stages(
+        self,
+        value: Mapping[PipelineStageName, StrategyPipelineStageRecord],
+        info: SerializationInfo,
+    ) -> dict[Any, Any]:
+        mode = "json" if info.mode == "json" else "python"
+        return {
+            (k.value if info.mode == "json" else k): v.model_dump(mode=mode)
+            for k, v in value.items()
+        }
+
+    @model_validator(mode="after")
+    def _v_pipeline_invariants(self) -> StrategyPipelineResult:
+        if self.live_trading_authorized:
+            raise StrategyDataProvenanceError(
+                "StrategyPipelineResult never authorizes live trading."
+            )
+        if not self.research_only:
+            raise StrategyDataProvenanceError(
+                "StrategyPipelineResult must keep research_only=True."
+            )
+        object.__setattr__(
+            self,
+            "stage_records",
+            MappingProxyType(
+                {st: self.stage_records[st] for st in PipelineStageName if st in self.stage_records}
+            ),
+        )
+        missing_stages = set(PipelineStageName) - set(self.stage_records.keys())
+        if missing_stages:
+            raise StrategyValidationError(
+                f"StrategyPipelineResult missing stage_records for "
+                f"{sorted(s.value for s in missing_stages)}."
+            )
+
+        if (
+            self.market_context.as_of_utc != self.as_of_utc
+            or self.market_context.operating_mode != self.operating_mode
+        ):
+            raise StrategyContextError(
+                "StrategyPipelineResult as_of_utc/operating_mode mismatches market_context."
+            )
+        if self.chain_universe_checksum_sha256 != self.market_context.option_chain_digest_sha256:
+            raise StrategyDataProvenanceError(
+                "chain_universe_checksum_sha256 mismatches "
+                "market_context.option_chain_digest_sha256."
+            )
+
+        result_origins = set(self.data_origins)
+        if not set(self.market_context.provenance.data_origins).issubset(result_origins):
+            raise StrategyDataProvenanceError(
+                "market_context data_origins missing from pipeline data_origins."
+            )
+
+        has_synth = (
+            EpistemicOriginTag.SYNTHETIC_TEST in result_origins
+            or self.market_context.provenance.is_synthetic
+            or (self.explanation_report is not None and self.explanation_report.is_synthetic)
+            or (self.validation_report is not None and self.validation_report.is_synthetic)
+        )
+        seen_cids: set[str] = set()
+        for idx, rec in enumerate(self.recommendations, start=1):
+            if rec.recommendation_status != RecommendationStatus.RECOMMENDED_ANALYTICAL:
+                raise StrategyRankingError(
+                    "recommendations entries must carry RECOMMENDED_ANALYTICAL status."
+                )
+            if rec.selection_rank != idx:
+                raise StrategyRankingError(
+                    f"recommendations[{idx - 1}].selection_rank expected {idx}, "
+                    f"got {rec.selection_rank}."
+                )
+            if rec.candidate.candidate_id in seen_cids:
+                raise StrategyRankingError(
+                    f"Duplicate candidate_id '{rec.candidate.candidate_id}' in pipeline result."
+                )
+            seen_cids.add(rec.candidate.candidate_id)
+            if (
+                rec.evaluation.as_of_utc != self.as_of_utc
+                or rec.evaluation.market_context_id != self.market_context.context_id
+                or rec.evaluation.market_context_checksum_sha256
+                != self.market_context.context_checksum_sha256
+            ):
+                raise StrategyContextError(
+                    f"Recommendation '{rec.candidate.candidate_id}' context mismatches pipeline."
+                )
+            if not set(rec.candidate.data_origins).issubset(result_origins) or not set(
+                rec.evaluation.data_origins
+            ).issubset(result_origins):
+                raise StrategyDataProvenanceError(
+                    f"Recommendation '{rec.candidate.candidate_id}' origins missing from pipeline."
+                )
+            if rec.portfolio_impact is not None:
+                if rec.portfolio_impact.is_blocking:
+                    raise StrategyPortfolioError(
+                        f"Recommendation '{rec.candidate.candidate_id}' carries a blocking "
+                        "portfolio_impact."
+                    )
+                if not set(rec.portfolio_impact.data_origins).issubset(result_origins):
+                    raise StrategyDataProvenanceError(
+                        f"Recommendation '{rec.candidate.candidate_id}' portfolio origins "
+                        "missing from pipeline."
+                    )
+                if rec.portfolio_impact.is_synthetic:
+                    has_synth = True
+            if rec.candidate.is_synthetic or rec.evaluation.is_synthetic:
+                has_synth = True
+
+        for alt in self.alternatives:
+            if alt.recommendation_status != RecommendationStatus.ALTERNATIVE_ELIGIBLE:
+                raise StrategyRankingError(
+                    "alternatives entries must carry ALTERNATIVE_ELIGIBLE status."
+                )
+            if alt.candidate.candidate_id in seen_cids:
+                raise StrategyRankingError(
+                    f"Duplicate candidate_id '{alt.candidate.candidate_id}' in pipeline result."
+                )
+            seen_cids.add(alt.candidate.candidate_id)
+            if (
+                alt.evaluation.as_of_utc != self.as_of_utc
+                or alt.evaluation.market_context_id != self.market_context.context_id
+                or alt.evaluation.market_context_checksum_sha256
+                != self.market_context.context_checksum_sha256
+            ):
+                raise StrategyContextError(
+                    f"Alternative '{alt.candidate.candidate_id}' context mismatches pipeline."
+                )
+            if not set(alt.candidate.data_origins).issubset(result_origins) or not set(
+                alt.evaluation.data_origins
+            ).issubset(result_origins):
+                raise StrategyDataProvenanceError(
+                    f"Alternative '{alt.candidate.candidate_id}' origins missing from pipeline."
+                )
+            if alt.portfolio_impact is not None:
+                if not set(alt.portfolio_impact.data_origins).issubset(result_origins):
+                    raise StrategyDataProvenanceError(
+                        f"Alternative '{alt.candidate.candidate_id}' portfolio origins "
+                        "missing from pipeline."
+                    )
+                if alt.portfolio_impact.is_synthetic:
+                    has_synth = True
+            if alt.candidate.is_synthetic or alt.evaluation.is_synthetic:
+                has_synth = True
+
+        if self.explanation_report is not None:
+            expl = self.explanation_report
+            if (
+                expl.as_of_utc != self.as_of_utc
+                or expl.operating_mode != self.operating_mode
+                or expl.market_context_id != self.market_context.context_id
+                or expl.market_context_checksum_sha256
+                != self.market_context.context_checksum_sha256
+            ):
+                raise StrategyContextError(
+                    "explanation_report context/timestamp/mode mismatches pipeline result."
+                )
+            if self.ranking_id is not None and (
+                expl.ranking_id != self.ranking_id
+                or expl.ranking_checksum_sha256 != self.ranking_result_checksum_sha256
+            ):
+                raise StrategyRankingError(
+                    "explanation_report ranking_id/checksum mismatches pipeline result."
+                )
+            if not set(expl.data_origins).issubset(result_origins):
+                raise StrategyDataProvenanceError(
+                    "explanation_report data_origins missing from pipeline data_origins."
+                )
+            if self.calibration_availability is not None and (
+                expl.calibration_availability != self.calibration_availability
+                or expl.is_empirically_calibrated != self.is_empirically_calibrated_ranking
+                or expl.is_provisional != self.is_provisional_ranking
+            ):
+                raise StrategyRankingError(
+                    "explanation_report calibration flags mismatch pipeline result."
+                )
+
+        if self.validation_report is not None:
+            val_rep = self.validation_report
+            if val_rep.operating_mode != self.operating_mode:
+                raise StrategyDataProvenanceError(
+                    "validation_report.operating_mode mismatches pipeline operating_mode."
+                )
+            if val_rep.as_of_utc > self.as_of_utc:
+                raise StrategyContextError(
+                    "validation_report.as_of_utc cannot exceed pipeline as_of_utc."
+                )
+            if not set(val_rep.epistemic_origins).issubset(result_origins):
+                raise StrategyDataProvenanceError(
+                    "validation_report.epistemic_origins missing from pipeline data_origins."
+                )
+            if (
+                self.data_availability is not None
+                and val_rep.data_availability != self.data_availability
+            ):
+                raise StrategyDataProvenanceError(
+                    "validation_report.data_availability mismatches pipeline data_availability."
+                )
+
+        # Stage record artifact cross-checks
+        ctx_stage = self.stage_records[PipelineStageName.MARKET_CONTEXT]
+        if (
+            ctx_stage.artifact_id != self.market_context.context_id
+            or ctx_stage.artifact_checksum_sha256 != self.market_context.context_checksum_sha256
+        ):
+            raise StrategyContextError(
+                "MARKET_CONTEXT stage_record artifact identity mismatches market_context."
+            )
+        stage_pairs: tuple[tuple[PipelineStageName, str | None, str | None, str], ...] = (
+            (
+                PipelineStageName.CANDIDATE_GENERATION,
+                self.generation_id,
+                self.generation_result_checksum_sha256,
+                "generation",
+            ),
+            (
+                PipelineStageName.QUANTITATIVE_EVALUATION,
+                self.evaluation_batch_id,
+                self.evaluation_batch_checksum_sha256,
+                "evaluation_batch",
+            ),
+            (
+                PipelineStageName.PORTFOLIO_OVERLAY,
+                self.portfolio_batch_id,
+                self.portfolio_batch_checksum_sha256,
+                "portfolio_batch",
+            ),
+            (
+                PipelineStageName.RANKING_AND_SELECTION,
+                self.ranking_id,
+                self.ranking_result_checksum_sha256,
+                "ranking",
+            ),
+            (
+                PipelineStageName.EXPLANATION,
+                self.explanation_report.report_id if self.explanation_report is not None else None,
+                (
+                    self.explanation_report.report_checksum_sha256
+                    if self.explanation_report is not None
+                    else None
+                ),
+                "explanation_report",
+            ),
+            (
+                PipelineStageName.EMPIRICAL_VALIDATION,
+                self.validation_report.validation_id
+                if self.validation_report is not None
+                else None,
+                (
+                    self.validation_report.report_checksum_sha256
+                    if self.validation_report is not None
+                    else None
+                ),
+                "validation_report",
+            ),
+        )
+        for st_name, exp_id, exp_chk, label in stage_pairs:
+            st_rec = self.stage_records[st_name]
+            if exp_id is not None and (
+                st_rec.artifact_id != exp_id or st_rec.artifact_checksum_sha256 != exp_chk
+            ):
+                raise StrategyValidationError(
+                    f"{st_name.value} stage_record artifact identity mismatches {label}."
+                )
+
+        if self.portfolio_assessed and self.portfolio_batch_id is None:
+            raise StrategyPortfolioError(
+                "portfolio_assessed=True requires non-None portfolio_batch_id."
+            )
+
+        if has_synth and not self.is_synthetic:
+            raise StrategyDataProvenanceError(
+                "Synthetic upstream artifact requires StrategyPipelineResult.is_synthetic=True."
+            )
+        if self.operating_mode == OperatingMode.LIVE_ANALYTICAL and self.is_synthetic:
+            raise StrategyDataProvenanceError(
+                "LIVE_ANALYTICAL StrategyPipelineResult cannot contain synthetic data."
+            )
+
+        if self.is_empirically_calibrated_ranking and self.is_provisional_ranking:
+            raise StrategyRankingError(
+                "Pipeline result cannot mark ranking both calibrated and provisional."
+            )
+        if (
+            self.calibration_availability == CalibrationAvailabilityStatus.EMPIRICALLY_CALIBRATED
+            and (not self.is_empirically_calibrated_ranking or self.is_provisional_ranking)
+        ):
+            raise StrategyRankingError(
+                "EMPIRICALLY_CALIBRATED calibration_availability mismatches ranking flags."
+            )
+        if (
+            self.calibration_availability is not None
+            and self.calibration_availability
+            != CalibrationAvailabilityStatus.EMPIRICALLY_CALIBRATED
+            and (self.is_empirically_calibrated_ranking or not self.is_provisional_ranking)
+        ):
+            raise StrategyRankingError(
+                f"Non-calibrated availability '{self.calibration_availability.value}' "
+                "requires is_empirically_calibrated_ranking=False and is_provisional_ranking=True."
+            )
+
+        if self.is_empirically_validated and (
+            self.is_synthetic
+            or self.validation_report is None
+            or self.validation_report.verdict != StrategyValidationVerdict.EMPIRICALLY_VALIDATED
+            or self.empirical_validation_status
+            != EmpiricalValidationStatus.HISTORICAL_MARKET_DATA_EVALUATED
+            or not self.recommendations
+            or any(
+                r.candidate.family != self.validation_report.strategy_family
+                for r in self.recommendations
+            )
+        ):
+            raise StrategyDataProvenanceError(
+                "is_empirically_validated=True requires a non-synthetic "
+                "EMPIRICALLY_VALIDATED StrategyValidationReport matching all recommendations."
+            )
+        if (
+            not self.is_synthetic
+            and self.validation_report is not None
+            and self.empirical_validation_status != self.validation_report.empirical_status
+        ):
+            raise StrategyDataProvenanceError(
+                "Pipeline empirical_validation_status mismatches "
+                "validation_report.empirical_status."
+            )
+        if self.is_synthetic and (
+            self.empirical_validation_status != EmpiricalValidationStatus.SYNTHETIC_FIXTURE_ONLY
+        ):
+            raise StrategyDataProvenanceError(
+                "Synthetic StrategyPipelineResult must carry "
+                "EmpiricalValidationStatus.SYNTHETIC_FIXTURE_ONLY."
+            )
+        if (
+            self.validation_report is None
+            and self.empirical_validation_status
+            == EmpiricalValidationStatus.HISTORICAL_MARKET_DATA_EVALUATED
+        ):
+            raise StrategyDataProvenanceError(
+                "Cannot claim HISTORICAL_MARKET_DATA_EVALUATED on StrategyPipelineResult "
+                "without an executed StrategyValidationReport."
+            )
+
+        if self.outcome_status in (
+            PipelineOutcomeStatus.BLOCKED_INVALID_CONTEXT,
+            PipelineOutcomeStatus.NO_ELIGIBLE_CANDIDATES,
+            PipelineOutcomeStatus.FAILED_UPSTREAM_UNAVAILABLE,
+        ) and (self.recommendations or self.alternatives):
+            raise StrategyValidationError(
+                f"Outcome '{self.outcome_status.value}' cannot carry recommendations or "
+                "alternatives."
+            )
+        if self.outcome_status == PipelineOutcomeStatus.BLOCKED_INVALID_CONTEXT and (
+            self.stage_records[PipelineStageName.MARKET_CONTEXT].status
+            != PipelineStageStatus.BLOCKED
+        ):
+            raise StrategyContextError(
+                "BLOCKED_INVALID_CONTEXT outcome requires MARKET_CONTEXT stage status == BLOCKED."
+            )
+        if (
+            self.outcome_status
+            in (
+                PipelineOutcomeStatus.RECOMMENDATIONS_PRODUCED,
+                PipelineOutcomeStatus.PARTIAL_RECOMMENDATIONS_PRODUCED,
+            )
+            and not self.recommendations
+        ):
+            raise StrategyValidationError(
+                f"Outcome '{self.outcome_status.value}' requires >= 1 recommendation."
+            )
+        if (
+            self.outcome_status == PipelineOutcomeStatus.RECOMMENDATIONS_PRODUCED
+            and self.is_partial
+        ):
+            raise StrategyValidationError(
+                "RECOMMENDATIONS_PRODUCED outcome cannot have is_partial=True."
+            )
+        if (
+            self.outcome_status == PipelineOutcomeStatus.PARTIAL_RECOMMENDATIONS_PRODUCED
+            and not self.is_partial
+        ):
+            raise StrategyValidationError(
+                "PARTIAL_RECOMMENDATIONS_PRODUCED outcome requires is_partial=True."
+            )
+
+        expected_chk = compute_strategy_pipeline_result_checksum(self)
+        if self.pipeline_checksum_sha256 != expected_chk:
+            raise StrategyValidationError(
+                "StrategyPipelineResult pipeline_checksum_sha256 mismatches canonical payload."
+            )
+        return self
+
+
+def compute_strategy_pipeline_result_checksum(result: StrategyPipelineResult) -> str:
+    """Compute canonical SHA-256 checksum over all non-checksum fields of a pipeline result."""
+    payload = result.model_dump(mode="json")
+    payload.pop("pipeline_checksum_sha256", None)
     return compute_strategy_sha256(payload)

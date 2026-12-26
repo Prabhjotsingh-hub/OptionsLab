@@ -30,7 +30,7 @@ ml = [
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["core*", "config*", "app*"]
+include = ["core*", "config*", "app*", "strategy*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -38,7 +38,7 @@ pythonpath = ["."]
 addopts = "-ra --strict-markers"
 
 [tool.coverage.run]
-source = ["core", "config", "app"]
+source = ["core", "config", "app", "strategy"]
 branch = true
 
 [tool.coverage.report]
@@ -73,7 +73,16 @@ select = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["core", "config", "app", "market_data", "backtesting", "ml", "tests"]
+known-first-party = [
+    "core",
+    "config",
+    "app",
+    "market_data",
+    "backtesting",
+    "ml",
+    "strategy",
+    "tests",
+]
 
 [tool.ruff.format]
 quote-style = "double"
@@ -85,7 +94,7 @@ python_version = "3.12"
 strict = true
 plugins = ["pydantic.mypy"]
 mypy_path = "."
-files = ["core", "config", "app", "tests"]
+files = ["core", "config", "app", "strategy", "tests"]
 exclude = ["\\.venv"]
 explicit_package_bases = true
 warn_return_any = true
