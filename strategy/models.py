@@ -5,9 +5,19 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import UTC, date, datetime
-from decimal import Decimal
+from decimal import (
+    ROUND_HALF_EVEN,
+    Context,
+    Decimal,
+    DivisionByZero,
+    FloatOperation,
+    InvalidOperation,
+    Overflow,
+    localcontext,
+)
 from enum import Enum, StrEnum
 from types import MappingProxyType
 from typing import Any
@@ -22,7 +32,7 @@ from pydantic import (
     model_validator,
 )
 
-from backtesting.accounting.models import MarginRequirementSnapshot
+from backtesting.accounting.models import MarginRequirementSnapshot, MarginScheduleConfig
 from backtesting.execution.enums import FreezeQuantityPolicy, OrderSide
 from backtesting.execution.fees import TransactionCostBreakdown
 from backtesting.execution.models import (
@@ -38,13 +48,14 @@ from core.enums import (
     OptionType,
     PositionDirection,
     ProbabilityMeasure,
+    RiskMethodology,
     SettlementType,
     TradingSessionStatus,
 )
 from core.exceptions import DomainValidationError
 from core.models.asset import UnderlyingAsset
 from core.models.option import OptionContract
-from core.models.risk import StrategyGreeksSummary
+from core.models.risk import RiskHorizon, StrategyGreeksSummary
 from core.models.scenario import ScenarioGridResult
 from core.models.strategy import Strategy
 from core.models.strategy_payoff import StrategyPayoffReport
@@ -83,6 +94,9 @@ from strategy.enums import (
     OperatingMode,
     PayoffRiskProfile,
     PhysicalDistributionSource,
+    PortfolioBreachTransition,
+    PortfolioCompatibilityStatus,
+    PortfolioConstraintStatus,
     RejectionReasonCode,
     StrategyFamily,
     StrategySupportLevel,
@@ -95,6 +109,7 @@ from strategy.exceptions import (
     StrategyContextError,
     StrategyDataProvenanceError,
     StrategyEvaluationError,
+    StrategyPortfolioError,
     StrategyRankingError,
     StrategyResourceLimitError,
     StrategyValidationError,
@@ -120,10 +135,19 @@ __all__ = [
     "CostAndFrictionSummary",
     "ExpirySelectionConfig",
     "ForecastDistributionInput",
+    "IncrementalExposureDelta",
     "InvalidationTrigger",
     "MarketContextSnapshot",
     "MeasuredMetricValue",
     "ModelProvenanceSummary",
+    "PortfolioCapitalMarginImpact",
+    "PortfolioExposureSummary",
+    "PortfolioImpactAssessment",
+    "PortfolioImpactBatchResult",
+    "PortfolioLimitCheckRecord",
+    "PortfolioOverlayConfig",
+    "PortfolioStressImpactSummary",
+    "PortfolioTailRiskMethodImpact",
     "ProbabilityMeasureMetadata",
     "ProvenanceAttestation",
     "RankingWeightSpec",
@@ -3796,5 +3820,1427 @@ class StrategyEvaluationBatchResult(BaseModel):
             if not set(ev.data_origins).issubset(batch_origins):
                 raise StrategyDataProvenanceError(
                     f"Evaluated item '{ev.candidate_id}' origins missing from batch data_origins."
+                )
+        return self
+
+
+@contextmanager
+def _isolated_stage125_decimal_context() -> Iterator[None]:
+    ctx = Context(
+        prec=50,
+        rounding=ROUND_HALF_EVEN,
+        traps=[DivisionByZero, FloatOperation, InvalidOperation, Overflow],
+    )
+    with localcontext(ctx):
+        yield
+
+
+def _empty_dec_map() -> Mapping[str, Decimal]:
+    return MappingProxyType({})
+
+
+def _empty_str_map() -> Mapping[str, str]:
+    return MappingProxyType({})
+
+
+def _empty_tail_method_map() -> Mapping[RiskMethodology, PortfolioTailRiskMethodImpact]:
+    return MappingProxyType({})
+
+
+def _empty_margin_sched_map() -> Mapping[str, MarginScheduleConfig]:
+    return MappingProxyType({})
+
+
+def _v_str_dec_mapping(
+    value: object,
+    field_name: str,
+    *,
+    non_negative: bool = False,
+    currency_keys: bool = False,
+    max_items: int = 256,
+) -> Mapping[str, Decimal]:
+    if not isinstance(value, Mapping):
+        raise StrategyValidationError(f"{field_name} must be a mapping.")
+    if len(value) > max_items:
+        raise StrategyResourceLimitError(
+            f"{field_name} entries ({len(value)}) exceed limit ({max_items})."
+        )
+    out: dict[str, Decimal] = {}
+    for k, v in value.items():
+        clean_k = (
+            _s_currency(k, f"{field_name}.key")
+            if currency_keys
+            else _s_text(k, f"{field_name}.key", max_len=128)
+        )
+        clean_v = (
+            _s_non_neg_dec(v, f"{field_name}[{clean_k}]")
+            if non_negative
+            else _s_dec(v, f"{field_name}[{clean_k}]")
+        )
+        out[clean_k] = clean_v
+    return MappingProxyType({k: out[k] for k in sorted(out.keys())})
+
+
+class PortfolioOverlayConfig(BaseModel):
+    """Explicit institutional risk limits and overlay policies for Stage 12.5 assessment."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    warning_utilization_ratio: Decimal = Decimal("0.85")
+    preferred_risk_methodology: RiskMethodology | None = None
+    use_conservative_max_tail_risk: bool = False
+    require_portfolio_assessment: bool = False
+    require_tail_risk_when_limits_configured: bool = True
+    allow_stale_portfolio_inputs: bool = False
+    allow_cross_currency_cash_pooling: bool = False
+    exempt_single_asset_hhi_when_hedging: bool = True
+    block_on_concentration_breach: bool = True
+    block_on_unchanged_existing_breach: bool = False
+
+    # Cash, collateral, and margin limits
+    min_free_cash_base: Decimal = Decimal("0")
+    min_free_cash_ratio_to_equity: Decimal | None = None
+    max_margin_to_equity_ratio: Decimal | None = None
+    max_incremental_margin_to_equity_ratio: Decimal | None = None
+    existing_reserved_cash_by_currency: Mapping[str, Decimal] = Field(
+        default_factory=_empty_dec_map
+    )
+    margin_schedules_by_currency: Mapping[str, MarginScheduleConfig] = Field(
+        default_factory=_empty_margin_sched_map
+    )
+    existing_spread_groups: tuple[tuple[tuple[str, ...], Decimal], ...] = ()
+    existing_csp_contract_ids: tuple[str, ...] = ()
+
+    # Exposure & concentration limits
+    max_single_underlying_notional_share: Decimal | None = None
+    max_portfolio_hhi_concentration: Decimal | None = None
+    max_single_underlying_es_share: Decimal | None = None
+    max_sector_notional_share: Decimal | None = None
+    max_currency_exposure_share: Decimal | None = None
+    max_expiry_bucket_notional_share: Decimal | None = None
+    max_gross_notional_to_equity_ratio: Decimal | None = None
+    asset_sectors: Mapping[str, str] = Field(default_factory=_empty_str_map)
+
+    # Base-currency portfolio Greek limits
+    max_abs_dollar_delta_base: Decimal | None = None
+    max_abs_vega_base: Decimal | None = None
+    max_abs_theta_base: Decimal | None = None
+    max_abs_rho_base: Decimal | None = None
+    max_negative_net_delta_base: Decimal | None = None
+    max_positive_net_delta_base: Decimal | None = None
+    max_abs_dollar_delta_to_equity_ratio: Decimal | None = None
+    max_abs_vega_to_equity_ratio: Decimal | None = None
+
+    # Portfolio VaR / Expected Shortfall limits (base currency positive loss magnitudes)
+    max_portfolio_var_base: Decimal | None = None
+    max_portfolio_es_base: Decimal | None = None
+    max_incremental_var_base: Decimal | None = None
+    max_incremental_es_base: Decimal | None = None
+    max_var_to_equity_ratio: Decimal | None = None
+    max_es_to_equity_ratio: Decimal | None = None
+
+    # Stress loss limits (base currency positive loss magnitudes)
+    max_portfolio_stress_loss_base: Decimal | None = None
+    max_incremental_stress_loss_base: Decimal | None = None
+    max_stress_loss_to_equity_ratio: Decimal | None = None
+
+    # Resource cap for batch evaluation
+    max_batch_candidates: int = 500
+
+    @field_validator("warning_utilization_ratio", mode="before")
+    @classmethod
+    def _v_warn_ratio(cls, value: object) -> Decimal:
+        val = _s_pos_dec(value, "warning_utilization_ratio")
+        if val >= _ONE:
+            raise StrategyValidationError(
+                "warning_utilization_ratio must be strictly inside (0, 1)."
+            )
+        return val
+
+    @field_validator("preferred_risk_methodology", mode="before")
+    @classmethod
+    def _v_pref_meth(cls, value: object) -> RiskMethodology | None:
+        if value is None:
+            return None
+        return _s_enum(value, RiskMethodology, "preferred_risk_methodology")
+
+    @field_validator(
+        "use_conservative_max_tail_risk",
+        "require_portfolio_assessment",
+        "require_tail_risk_when_limits_configured",
+        "allow_stale_portfolio_inputs",
+        "allow_cross_currency_cash_pooling",
+        "exempt_single_asset_hhi_when_hedging",
+        "block_on_concentration_breach",
+        "block_on_unchanged_existing_breach",
+        mode="before",
+    )
+    @classmethod
+    def _v_bool_flags(cls, value: object, info: Any) -> bool:
+        return _s_bool(value, str(info.field_name))
+
+    @field_validator("min_free_cash_base", mode="before")
+    @classmethod
+    def _v_min_free(cls, value: object) -> Decimal:
+        return _s_non_neg_dec(value, "min_free_cash_base")
+
+    @field_validator(
+        "min_free_cash_ratio_to_equity",
+        "max_single_underlying_notional_share",
+        "max_portfolio_hhi_concentration",
+        "max_single_underlying_es_share",
+        "max_sector_notional_share",
+        "max_currency_exposure_share",
+        "max_expiry_bucket_notional_share",
+        mode="before",
+    )
+    @classmethod
+    def _v_unit_shares(cls, value: object, info: Any) -> Decimal | None:
+        if value is None:
+            return None
+        fname = str(info.field_name)
+        val = (
+            _s_non_neg_dec(value, fname)
+            if fname == "min_free_cash_ratio_to_equity"
+            else _s_pos_dec(value, fname)
+        )
+        if val > _ONE:
+            raise StrategyValidationError(f"{fname} cannot exceed 1 (received {val}).")
+        return val
+
+    @field_validator(
+        "max_margin_to_equity_ratio",
+        "max_incremental_margin_to_equity_ratio",
+        "max_gross_notional_to_equity_ratio",
+        "max_abs_dollar_delta_to_equity_ratio",
+        "max_abs_vega_to_equity_ratio",
+        "max_var_to_equity_ratio",
+        "max_es_to_equity_ratio",
+        "max_stress_loss_to_equity_ratio",
+        mode="before",
+    )
+    @classmethod
+    def _v_pos_ratios(cls, value: object, info: Any) -> Decimal | None:
+        if value is None:
+            return None
+        return _s_pos_dec(value, str(info.field_name))
+
+    @field_validator(
+        "max_abs_dollar_delta_base",
+        "max_abs_vega_base",
+        "max_abs_theta_base",
+        "max_abs_rho_base",
+        "max_negative_net_delta_base",
+        "max_positive_net_delta_base",
+        "max_portfolio_var_base",
+        "max_portfolio_es_base",
+        "max_incremental_var_base",
+        "max_incremental_es_base",
+        "max_portfolio_stress_loss_base",
+        "max_incremental_stress_loss_base",
+        mode="before",
+    )
+    @classmethod
+    def _v_nonneg_caps(cls, value: object, info: Any) -> Decimal | None:
+        return _s_opt_non_neg_dec(value, str(info.field_name))
+
+    @field_validator("existing_reserved_cash_by_currency", mode="before")
+    @classmethod
+    def _v_reserved_cash(cls, value: object) -> Mapping[str, Decimal]:
+        return _v_str_dec_mapping(
+            value,
+            "existing_reserved_cash_by_currency",
+            non_negative=True,
+            currency_keys=True,
+            max_items=64,
+        )
+
+    @field_validator("margin_schedules_by_currency", mode="before")
+    @classmethod
+    def _v_margin_scheds(cls, value: object) -> Mapping[str, MarginScheduleConfig]:
+        if not isinstance(value, Mapping):
+            raise StrategyValidationError("margin_schedules_by_currency must be a mapping.")
+        if len(value) > 64:
+            raise StrategyResourceLimitError("margin_schedules_by_currency exceeds 64 entries.")
+        out: dict[str, MarginScheduleConfig] = {}
+        for k, v in value.items():
+            ccy = _s_currency(k, "margin_schedules_by_currency.key")
+            sched = (
+                v
+                if isinstance(v, MarginScheduleConfig)
+                else MarginScheduleConfig.model_validate(v)
+                if isinstance(v, Mapping)
+                else None
+            )
+            if sched is None:
+                raise StrategyValidationError(
+                    f"margin_schedules_by_currency[{ccy}] must be MarginScheduleConfig."
+                )
+            if sched.currency != ccy:
+                raise StrategyPortfolioError(
+                    f"margin_schedules_by_currency[{ccy}] schedule currency '{sched.currency}' "
+                    f"mismatches key '{ccy}'."
+                )
+            out[ccy] = sched
+        return MappingProxyType({k: out[k] for k in sorted(out.keys())})
+
+    @field_validator("existing_spread_groups", mode="before")
+    @classmethod
+    def _v_ex_spreads(cls, value: object) -> tuple[tuple[tuple[str, ...], Decimal], ...]:
+        raw = _s_seq(value, "existing_spread_groups", max_items=128)
+        out: list[tuple[tuple[str, ...], Decimal]] = []
+        seen_cids: set[str] = set()
+        for idx, entry in enumerate(raw):
+            if (
+                isinstance(entry, (str, bytes))
+                or not isinstance(entry, Sequence)
+                or len(entry) != 2
+            ):
+                raise StrategyValidationError(
+                    f"existing_spread_groups[{idx}] must be a 2-tuple (contract_ids, max_loss)."
+                )
+            raw_cids = _s_seq(entry[0], f"existing_spread_groups[{idx}][0]", max_items=16)
+            cids = tuple(
+                _s_text(c, f"existing_spread_groups[{idx}][0][]", max_len=128) for c in raw_cids
+            )
+            if len(cids) < 2 or len(set(cids)) != len(cids):
+                raise StrategyValidationError(
+                    f"existing_spread_groups[{idx}] requires at least 2 unique contract IDs."
+                )
+            if seen_cids & set(cids):
+                raise StrategyPortfolioError(
+                    "existing_spread_groups cannot assign a contract ID to multiple groups."
+                )
+            seen_cids.update(cids)
+            cap_val = _s_non_neg_dec(entry[1], f"existing_spread_groups[{idx}][1]")
+            out.append((cids, cap_val))
+        return tuple(out)
+
+    @field_validator("existing_csp_contract_ids", mode="before")
+    @classmethod
+    def _v_ex_csps(cls, value: object) -> tuple[str, ...]:
+        raw = _s_seq(value, "existing_csp_contract_ids", max_items=256)
+        cleaned = {_s_text(x, "existing_csp_contract_ids[]", max_len=128) for x in raw}
+        return tuple(sorted(cleaned))
+
+    @field_validator("asset_sectors", mode="before")
+    @classmethod
+    def _v_sectors(cls, value: object) -> Mapping[str, str]:
+        if not isinstance(value, Mapping):
+            raise StrategyValidationError("asset_sectors must be a mapping.")
+        if len(value) > 256:
+            raise StrategyResourceLimitError("asset_sectors exceeds 256 entries.")
+        out: dict[str, str] = {}
+        for k, v in value.items():
+            aid = _s_text(k, "asset_sectors.key", max_len=128)
+            sec = _s_text(v, f"asset_sectors[{aid}]", max_len=64)
+            out[aid] = sec
+        return MappingProxyType({k: out[k] for k in sorted(out.keys())})
+
+    @field_validator("max_batch_candidates", mode="before")
+    @classmethod
+    def _v_max_batch(cls, value: object) -> int:
+        return _s_int(value, "max_batch_candidates", minimum=1, maximum=5_000)
+
+    @field_serializer(
+        "existing_reserved_cash_by_currency", "asset_sectors", "margin_schedules_by_currency"
+    )
+    def _ser_maps(self, value: Mapping[str, Any], info: SerializationInfo) -> dict[str, Any]:
+        mode = "json" if info.mode == "json" else "python"
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            if isinstance(v, Decimal):
+                out[k] = str(v)
+            elif isinstance(v, MarginScheduleConfig):
+                out[k] = v.model_dump(mode=mode)
+            else:
+                out[k] = v
+        return out
+
+    @model_validator(mode="after")
+    def _v_overlay_cfg(self) -> PortfolioOverlayConfig:
+        object.__setattr__(
+            self,
+            "existing_reserved_cash_by_currency",
+            MappingProxyType(dict(self.existing_reserved_cash_by_currency)),
+        )
+        object.__setattr__(
+            self,
+            "margin_schedules_by_currency",
+            MappingProxyType(dict(self.margin_schedules_by_currency)),
+        )
+        object.__setattr__(self, "asset_sectors", MappingProxyType(dict(self.asset_sectors)))
+        if (
+            self.max_portfolio_var_base is not None
+            and self.max_portfolio_es_base is not None
+            and self.max_portfolio_es_base < self.max_portfolio_var_base
+        ):
+            raise StrategyValidationError(
+                "max_portfolio_es_base cannot be smaller than max_portfolio_var_base."
+            )
+        if (
+            self.max_var_to_equity_ratio is not None
+            and self.max_es_to_equity_ratio is not None
+            and self.max_es_to_equity_ratio < self.max_var_to_equity_ratio
+        ):
+            raise StrategyValidationError(
+                "max_es_to_equity_ratio cannot be smaller than max_var_to_equity_ratio."
+            )
+        return self
+
+
+class PortfolioExposureSummary(BaseModel):
+    """Snapshot of base-currency portfolio valuation, Greeks, and concentration metrics."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    base_currency: str
+    portfolio_equity_base: Decimal
+    option_market_value_base: Decimal
+    cash_balance_base: Decimal
+    total_gross_notional_base: Decimal
+    dollar_delta_base: Decimal
+    vega_base: Decimal
+    theta_base: Decimal
+    rho_base: Decimal
+    active_asset_count: int
+    active_strategy_count: int
+    active_position_count: int
+    hhi_notional_concentration: Decimal
+    max_single_underlying_notional_share: Decimal
+    max_single_underlying_asset_id: str | None = None
+    asset_notional_shares: Mapping[str, Decimal] = Field(default_factory=_empty_dec_map)
+    asset_dollar_deltas_base: Mapping[str, Decimal] = Field(default_factory=_empty_dec_map)
+    currency_exposure_shares: Mapping[str, Decimal] = Field(default_factory=_empty_dec_map)
+    foreign_currency_exposure_shares: Mapping[str, Decimal] = Field(default_factory=_empty_dec_map)
+    expiry_bucket_shares: Mapping[str, Decimal] = Field(default_factory=_empty_dec_map)
+    sector_notional_shares: Mapping[str, Decimal] | None = None
+
+    @field_validator("base_currency", mode="before")
+    @classmethod
+    def _v_ccy(cls, value: object) -> str:
+        return _s_currency(value, "base_currency")
+
+    @field_validator(
+        "portfolio_equity_base",
+        "option_market_value_base",
+        "cash_balance_base",
+        "dollar_delta_base",
+        "vega_base",
+        "theta_base",
+        "rho_base",
+        mode="before",
+    )
+    @classmethod
+    def _v_signed(cls, value: object, info: Any) -> Decimal:
+        return _s_dec(value, str(info.field_name))
+
+    @field_validator(
+        "total_gross_notional_base",
+        "hhi_notional_concentration",
+        "max_single_underlying_notional_share",
+        mode="before",
+    )
+    @classmethod
+    def _v_nonneg(cls, value: object, info: Any) -> Decimal:
+        return _s_non_neg_dec(value, str(info.field_name))
+
+    @field_validator(
+        "active_asset_count",
+        "active_strategy_count",
+        "active_position_count",
+        mode="before",
+    )
+    @classmethod
+    def _v_counts(cls, value: object, info: Any) -> int:
+        return _s_int(value, str(info.field_name), minimum=0, maximum=100_000)
+
+    @field_validator("max_single_underlying_asset_id", mode="before")
+    @classmethod
+    def _v_max_aid(cls, value: object) -> str | None:
+        return _s_opt_text(value, "max_single_underlying_asset_id", max_len=128)
+
+    @field_validator(
+        "asset_notional_shares",
+        "asset_dollar_deltas_base",
+        "currency_exposure_shares",
+        "foreign_currency_exposure_shares",
+        "expiry_bucket_shares",
+        mode="before",
+    )
+    @classmethod
+    def _v_maps(cls, value: object, info: Any) -> Mapping[str, Decimal]:
+        fname = str(info.field_name)
+        return _v_str_dec_mapping(
+            value,
+            fname,
+            non_negative=(fname != "asset_dollar_deltas_base"),
+            currency_keys=fname.endswith("currency_exposure_shares"),
+            max_items=512,
+        )
+
+    @field_validator("sector_notional_shares", mode="before")
+    @classmethod
+    def _v_sec_map(cls, value: object) -> Mapping[str, Decimal] | None:
+        if value is None:
+            return None
+        return _v_str_dec_mapping(
+            value,
+            "sector_notional_shares",
+            non_negative=True,
+            currency_keys=False,
+            max_items=256,
+        )
+
+    @field_serializer(
+        "asset_notional_shares",
+        "asset_dollar_deltas_base",
+        "currency_exposure_shares",
+        "foreign_currency_exposure_shares",
+        "expiry_bucket_shares",
+        "sector_notional_shares",
+    )
+    def _ser_dec_maps(self, value: Mapping[str, Decimal] | None) -> dict[str, str] | None:
+        if value is None:
+            return None
+        return {k: str(v) for k, v in value.items()}
+
+    @model_validator(mode="after")
+    def _v_summary(self) -> PortfolioExposureSummary:
+        upper_bound = Decimal("1.000000000000000001")
+        if (
+            self.hhi_notional_concentration > upper_bound
+            or self.max_single_underlying_notional_share > upper_bound
+        ):
+            raise StrategyPortfolioError("Concentration metrics cannot exceed 1.")
+        for fname in (
+            "asset_notional_shares",
+            "asset_dollar_deltas_base",
+            "currency_exposure_shares",
+            "foreign_currency_exposure_shares",
+            "expiry_bucket_shares",
+        ):
+            object.__setattr__(self, fname, MappingProxyType(dict(getattr(self, fname))))
+        if self.sector_notional_shares is not None:
+            object.__setattr__(
+                self, "sector_notional_shares", MappingProxyType(dict(self.sector_notional_shares))
+            )
+        return self
+
+
+class IncrementalExposureDelta(BaseModel):
+    """Exact difference `pro_forma - baseline` across base-currency valuation and Greeks."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    delta_option_market_value_base: Decimal
+    delta_cash_balance_base: Decimal
+    delta_equity_base: Decimal
+    delta_gross_notional_base: Decimal
+    delta_dollar_delta_base: Decimal
+    delta_vega_base: Decimal
+    delta_theta_base: Decimal
+    delta_rho_base: Decimal
+    delta_hhi_notional: Decimal
+    delta_max_single_underlying_share: Decimal
+    candidate_inception_mtm_pnl_base: Decimal
+    candidate_asset_before_notional_share: Decimal
+    candidate_asset_after_notional_share: Decimal
+
+    @field_validator(
+        "delta_option_market_value_base",
+        "delta_cash_balance_base",
+        "delta_equity_base",
+        "delta_gross_notional_base",
+        "delta_dollar_delta_base",
+        "delta_vega_base",
+        "delta_theta_base",
+        "delta_rho_base",
+        "delta_hhi_notional",
+        "delta_max_single_underlying_share",
+        "candidate_inception_mtm_pnl_base",
+        mode="before",
+    )
+    @classmethod
+    def _v_signed(cls, value: object, info: Any) -> Decimal:
+        return _s_dec(value, str(info.field_name))
+
+    @field_validator(
+        "candidate_asset_before_notional_share",
+        "candidate_asset_after_notional_share",
+        mode="before",
+    )
+    @classmethod
+    def _v_shares(cls, value: object, info: Any) -> Decimal:
+        val = _s_non_neg_dec(value, str(info.field_name))
+        if val > Decimal("1.000000000000000001"):
+            raise StrategyPortfolioError(f"{info.field_name} cannot exceed 1.")
+        return val
+
+
+class PortfolioCapitalMarginImpact(BaseModel):
+    """Cash, locked CSP collateral, and portfolio-recomputed margin impact (no double count)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    base_currency: str
+    candidate_currency: str
+    fx_rate_to_base: Decimal
+    margin_basis: str
+    baseline_cash_cand_ccy: Decimal
+    pro_forma_cash_cand_ccy: Decimal
+    candidate_cf0_local: Decimal
+    baseline_locked_cash_cand_ccy: Decimal
+    incremental_locked_cash_cand_ccy: Decimal
+    pro_forma_locked_cash_cand_ccy: Decimal
+    baseline_free_cash_cand_ccy: Decimal
+    pro_forma_free_cash_cand_ccy: Decimal
+    baseline_cash_base: Decimal
+    pro_forma_cash_base: Decimal
+    baseline_locked_cash_base: Decimal
+    incremental_locked_cash_base: Decimal
+    pro_forma_locked_cash_base: Decimal
+    baseline_free_cash_base: Decimal
+    pro_forma_free_cash_base: Decimal
+    baseline_margin_cand_ccy: Decimal | None = None
+    pro_forma_margin_cand_ccy: Decimal | None = None
+    incremental_margin_cand_ccy: Decimal
+    portfolio_margin_offset_cand_ccy: Decimal
+    csp_gross_collateral_cand_ccy: Decimal | None = None
+    pro_forma_equity_base: Decimal
+    margin_to_equity_ratio: Decimal | None = None
+    free_cash_to_equity_ratio: Decimal | None = None
+    cash_sufficient: bool
+    sufficient_local_cash: bool
+    sufficient_base_cash: bool
+    margin_status: PortfolioConstraintStatus
+
+    @field_validator("base_currency", "candidate_currency", mode="before")
+    @classmethod
+    def _v_ccys(cls, value: object, info: Any) -> str:
+        return _s_currency(value, str(info.field_name))
+
+    @field_validator("fx_rate_to_base", mode="before")
+    @classmethod
+    def _v_fx(cls, value: object) -> Decimal:
+        return _s_pos_dec(value, "fx_rate_to_base")
+
+    @field_validator("margin_basis", mode="before")
+    @classmethod
+    def _v_basis(cls, value: object) -> str:
+        return _s_text(value, "margin_basis", max_len=64)
+
+    @field_validator(
+        "baseline_cash_cand_ccy",
+        "pro_forma_cash_cand_ccy",
+        "candidate_cf0_local",
+        "incremental_locked_cash_cand_ccy",
+        "baseline_free_cash_cand_ccy",
+        "pro_forma_free_cash_cand_ccy",
+        "baseline_cash_base",
+        "pro_forma_cash_base",
+        "incremental_locked_cash_base",
+        "baseline_free_cash_base",
+        "pro_forma_free_cash_base",
+        "incremental_margin_cand_ccy",
+        "portfolio_margin_offset_cand_ccy",
+        "pro_forma_equity_base",
+        mode="before",
+    )
+    @classmethod
+    def _v_req_signed(cls, value: object, info: Any) -> Decimal:
+        return _s_dec(value, str(info.field_name))
+
+    @field_validator("free_cash_to_equity_ratio", mode="before")
+    @classmethod
+    def _v_opt_signed_ratio(cls, value: object) -> Decimal | None:
+        if value is None:
+            return None
+        return _s_dec(value, "free_cash_to_equity_ratio")
+
+    @field_validator(
+        "baseline_locked_cash_cand_ccy",
+        "pro_forma_locked_cash_cand_ccy",
+        "baseline_locked_cash_base",
+        "pro_forma_locked_cash_base",
+        "baseline_margin_cand_ccy",
+        "pro_forma_margin_cand_ccy",
+        "csp_gross_collateral_cand_ccy",
+        "margin_to_equity_ratio",
+        mode="before",
+    )
+    @classmethod
+    def _v_opt_nonneg(cls, value: object, info: Any) -> Decimal | None:
+        return _s_opt_non_neg_dec(value, str(info.field_name))
+
+    @field_validator(
+        "cash_sufficient", "sufficient_local_cash", "sufficient_base_cash", mode="before"
+    )
+    @classmethod
+    def _v_bools(cls, value: object, info: Any) -> bool:
+        return _s_bool(value, str(info.field_name))
+
+    @field_validator("margin_status", mode="before")
+    @classmethod
+    def _v_status(cls, value: object) -> PortfolioConstraintStatus:
+        return _s_enum(value, PortfolioConstraintStatus, "margin_status")
+
+    @model_validator(mode="after")
+    def _v_cap_margin(self) -> PortfolioCapitalMarginImpact:
+        if self.cash_sufficient != (self.sufficient_local_cash and self.sufficient_base_cash):
+            raise StrategyPortfolioError(
+                "cash_sufficient must equal sufficient_local_cash and sufficient_base_cash."
+            )
+        if not self.cash_sufficient and self.margin_status != PortfolioConstraintStatus.BREACH:
+            raise StrategyPortfolioError(
+                "Insufficient cash requires margin_status=PortfolioConstraintStatus.BREACH."
+            )
+        if self.pro_forma_equity_base <= _ZERO and (
+            self.margin_to_equity_ratio is not None or self.free_cash_to_equity_ratio is not None
+        ):
+            raise StrategyPortfolioError(
+                "Non-positive pro_forma_equity_base cannot report equity ratios."
+            )
+        with _isolated_stage125_decimal_context():
+            scale = max(
+                Decimal("1"),
+                abs(self.baseline_cash_cand_ccy),
+                abs(self.baseline_locked_cash_cand_ccy),
+                abs(self.pro_forma_cash_cand_ccy),
+                abs(self.pro_forma_locked_cash_cand_ccy),
+                abs(self.baseline_cash_base),
+                abs(self.baseline_locked_cash_base),
+                abs(self.pro_forma_cash_base),
+                abs(self.pro_forma_locked_cash_base),
+            )
+            tol = max(Decimal("1e-18"), Decimal("1e-24") * scale)
+            exp_base_free_loc = self.baseline_cash_cand_ccy - self.baseline_locked_cash_cand_ccy
+            exp_pro_free_loc = self.pro_forma_cash_cand_ccy - self.pro_forma_locked_cash_cand_ccy
+            exp_base_free_b = self.baseline_cash_base - self.baseline_locked_cash_base
+            exp_pro_free_b = self.pro_forma_cash_base - self.pro_forma_locked_cash_base
+            bad_math = (
+                abs(self.baseline_free_cash_cand_ccy - exp_base_free_loc) > tol
+                or abs(self.pro_forma_free_cash_cand_ccy - exp_pro_free_loc) > tol
+                or abs(self.baseline_free_cash_base - exp_base_free_b) > tol
+                or abs(self.pro_forma_free_cash_base - exp_pro_free_b) > tol
+            )
+        if bad_math:
+            raise StrategyPortfolioError(
+                "Capital margin free-cash fields mismatch cash minus locked collateral."
+            )
+        return self
+
+
+class PortfolioTailRiskMethodImpact(BaseModel):
+    """Tail risk comparison (baseline vs pro-forma) for a single Phase 9 methodology."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    methodology: RiskMethodology
+    confidence_level: Decimal
+    horizon: RiskHorizon
+    baseline_var_base: Decimal
+    pro_forma_var_base: Decimal
+    incremental_var_base: Decimal
+    baseline_es_base: Decimal
+    pro_forma_es_base: Decimal
+    incremental_es_base: Decimal
+    baseline_diversification_ratio: Decimal | None = None
+    pro_forma_diversification_ratio: Decimal | None = None
+    baseline_diversification_benefit_es: Decimal | None = None
+    pro_forma_diversification_benefit_es: Decimal | None = None
+    candidate_asset_baseline_component_es: Decimal | None = None
+    candidate_asset_pro_forma_component_es: Decimal | None = None
+    candidate_asset_es_share: Decimal | None = None
+    is_risk_reducing_on_es: bool
+    warnings: tuple[str, ...] = ()
+
+    @field_validator("methodology", mode="before")
+    @classmethod
+    def _v_meth(cls, value: object) -> RiskMethodology:
+        return _s_enum(value, RiskMethodology, "methodology")
+
+    @field_validator("horizon", mode="before")
+    @classmethod
+    def _v_hor(cls, value: object) -> RiskHorizon:
+        if isinstance(value, RiskHorizon):
+            return value
+        if isinstance(value, Mapping):
+            try:
+                return RiskHorizon.model_validate(value)
+            except DomainValidationError as exc:
+                raise StrategyValidationError(str(exc)) from exc
+        raise StrategyValidationError("horizon must be a RiskHorizon instance or mapping.")
+
+    @field_validator("confidence_level", mode="before")
+    @classmethod
+    def _v_conf(cls, value: object) -> Decimal:
+        val = _s_pos_dec(value, "confidence_level")
+        if val >= _ONE:
+            raise StrategyValidationError("confidence_level must lie in (0, 1).")
+        return val
+
+    @field_validator(
+        "baseline_var_base",
+        "pro_forma_var_base",
+        "baseline_es_base",
+        "pro_forma_es_base",
+        mode="before",
+    )
+    @classmethod
+    def _v_req_nonneg(cls, value: object, info: Any) -> Decimal:
+        return _s_non_neg_dec(value, str(info.field_name))
+
+    @field_validator(
+        "incremental_var_base",
+        "incremental_es_base",
+        "baseline_diversification_ratio",
+        "pro_forma_diversification_ratio",
+        "baseline_diversification_benefit_es",
+        "pro_forma_diversification_benefit_es",
+        "candidate_asset_baseline_component_es",
+        "candidate_asset_pro_forma_component_es",
+        "candidate_asset_es_share",
+        mode="before",
+    )
+    @classmethod
+    def _v_opt_signed(cls, value: object, info: Any) -> Decimal | None:
+        if value is None:
+            return None
+        return _s_dec(value, str(info.field_name))
+
+    @field_validator("is_risk_reducing_on_es", mode="before")
+    @classmethod
+    def _v_rr(cls, value: object) -> bool:
+        return _s_bool(value, "is_risk_reducing_on_es")
+
+    @field_validator("warnings", mode="before")
+    @classmethod
+    def _v_warns(cls, value: object) -> tuple[str, ...]:
+        raw = _s_seq(value, "warnings", max_items=64)
+        return tuple(_s_text(x, "warnings[]", max_len=512) for x in raw)
+
+    @model_validator(mode="after")
+    def _v_tail(self) -> PortfolioTailRiskMethodImpact:
+        with _isolated_stage125_decimal_context():
+            scale = max(
+                Decimal("1"),
+                abs(self.baseline_var_base),
+                abs(self.baseline_es_base),
+                abs(self.pro_forma_var_base),
+                abs(self.pro_forma_es_base),
+            )
+            tol = max(Decimal("1e-18"), Decimal("1e-24") * scale)
+            b_bad = self.baseline_es_base < (self.baseline_var_base - tol)
+            p_bad = self.pro_forma_es_base < (self.pro_forma_var_base - tol)
+        if b_bad:
+            raise StrategyPortfolioError("baseline_es_base cannot be less than baseline_var_base.")
+        if p_bad:
+            raise StrategyPortfolioError(
+                "pro_forma_es_base cannot be less than pro_forma_var_base."
+            )
+        return self
+
+
+class PortfolioStressImpactSummary(BaseModel):
+    """Portfolio stress scenario comparison between baseline and pro-forma holdings."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    scenario_count: int
+    baseline_worst_stress_loss_base: Decimal
+    pro_forma_worst_stress_loss_base: Decimal
+    incremental_worst_stress_loss_base: Decimal
+    baseline_worst_scenario_id: str
+    pro_forma_worst_scenario_id: str
+    per_scenario_loss_deltas_base: Mapping[str, Decimal] = Field(default_factory=_empty_dec_map)
+    stress_loss_to_equity_ratio: Decimal | None = None
+
+    @field_validator("scenario_count", mode="before")
+    @classmethod
+    def _v_cnt(cls, value: object) -> int:
+        return _s_int(value, "scenario_count", minimum=1, maximum=1_000)
+
+    @field_validator(
+        "baseline_worst_stress_loss_base", "pro_forma_worst_stress_loss_base", mode="before"
+    )
+    @classmethod
+    def _v_req_nonneg(cls, value: object, info: Any) -> Decimal:
+        return _s_non_neg_dec(value, str(info.field_name))
+
+    @field_validator("stress_loss_to_equity_ratio", mode="before")
+    @classmethod
+    def _v_opt_nonneg_stress(cls, value: object) -> Decimal | None:
+        return _s_opt_non_neg_dec(value, "stress_loss_to_equity_ratio")
+
+    @field_validator("incremental_worst_stress_loss_base", mode="before")
+    @classmethod
+    def _v_inc(cls, value: object) -> Decimal:
+        return _s_dec(value, "incremental_worst_stress_loss_base")
+
+    @field_validator("baseline_worst_scenario_id", "pro_forma_worst_scenario_id", mode="before")
+    @classmethod
+    def _v_sids(cls, value: object, info: Any) -> str:
+        return _s_text(value, str(info.field_name), max_len=128)
+
+    @field_validator("per_scenario_loss_deltas_base", mode="before")
+    @classmethod
+    def _v_pdl(cls, value: object) -> Mapping[str, Decimal]:
+        return _v_str_dec_mapping(
+            value,
+            "per_scenario_loss_deltas_base",
+            non_negative=False,
+            currency_keys=False,
+            max_items=1_000,
+        )
+
+    @field_serializer("per_scenario_loss_deltas_base")
+    def _ser_pdl(self, value: Mapping[str, Decimal]) -> dict[str, str]:
+        return {k: str(v) for k, v in value.items()}
+
+    @model_validator(mode="after")
+    def _v_stress(self) -> PortfolioStressImpactSummary:
+        if len(self.per_scenario_loss_deltas_base) != self.scenario_count:
+            raise StrategyPortfolioError(
+                "per_scenario_loss_deltas_base length must match scenario_count."
+            )
+        object.__setattr__(
+            self,
+            "per_scenario_loss_deltas_base",
+            MappingProxyType(dict(self.per_scenario_loss_deltas_base)),
+        )
+        return self
+
+
+class PortfolioLimitCheckRecord(BaseModel):
+    """Explicit single constraint evaluation separating pre-existing vs incremental impact."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    limit_name: str
+    category: str
+    status: PortfolioConstraintStatus
+    transition: PortfolioBreachTransition
+    limit_value: Decimal | None = None
+    baseline_value: Decimal | None = None
+    pro_forma_value: Decimal | None = None
+    incremental_delta: Decimal | None = None
+    utilization_ratio: Decimal | None = None
+    baseline_breached: bool = False
+    pro_forma_breached: bool = False
+    blocks_candidate: bool = False
+    hedging_exemption_applied: bool = False
+    rejection_code: RejectionReasonCode | None = None
+    detail: str
+
+    @field_validator("limit_name", "category", "detail", mode="before")
+    @classmethod
+    def _v_txt(cls, value: object, info: Any) -> str:
+        return _s_text(value, str(info.field_name), max_len=512)
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _v_st(cls, value: object) -> PortfolioConstraintStatus:
+        return _s_enum(value, PortfolioConstraintStatus, "status")
+
+    @field_validator("transition", mode="before")
+    @classmethod
+    def _v_tr(cls, value: object) -> PortfolioBreachTransition:
+        return _s_enum(value, PortfolioBreachTransition, "transition")
+
+    @field_validator("rejection_code", mode="before")
+    @classmethod
+    def _v_rc(cls, value: object) -> RejectionReasonCode | None:
+        if value is None:
+            return None
+        return _s_enum(value, RejectionReasonCode, "rejection_code")
+
+    @field_validator(
+        "limit_value",
+        "baseline_value",
+        "pro_forma_value",
+        "incremental_delta",
+        "utilization_ratio",
+        mode="before",
+    )
+    @classmethod
+    def _v_opt_decs(cls, value: object, info: Any) -> Decimal | None:
+        if value is None:
+            return None
+        return _s_dec(value, str(info.field_name))
+
+    @field_validator(
+        "baseline_breached",
+        "pro_forma_breached",
+        "blocks_candidate",
+        "hedging_exemption_applied",
+        mode="before",
+    )
+    @classmethod
+    def _v_bools(cls, value: object, info: Any) -> bool:
+        return _s_bool(value, str(info.field_name))
+
+    @model_validator(mode="after")
+    def _v_rec(self) -> PortfolioLimitCheckRecord:
+        allowed_cats = {"CASH_MARGIN", "CONCENTRATION", "GREEK", "TAIL_RISK", "STRESS"}
+        if self.category not in allowed_cats:
+            raise StrategyValidationError(
+                f"Unsupported limit category '{self.category}'; "
+                f"expected one of {sorted(allowed_cats)}."
+            )
+        if self.blocks_candidate and self.rejection_code is None:
+            raise StrategyValidationError(
+                "Blocking PortfolioLimitCheckRecord requires a RejectionReasonCode."
+            )
+        if self.hedging_exemption_applied and self.blocks_candidate:
+            raise StrategyPortfolioError(
+                "Hedging-exempted constraint check cannot block candidate."
+            )
+        if self.transition == PortfolioBreachTransition.WITHIN_LIMIT:
+            if (
+                self.baseline_breached
+                or self.pro_forma_breached
+                or self.blocks_candidate
+                or self.status
+                not in (PortfolioConstraintStatus.PASS, PortfolioConstraintStatus.WARNING)
+            ):
+                raise StrategyPortfolioError("WITHIN_LIMIT transition inconsistent with flags.")
+        elif self.transition == PortfolioBreachTransition.NEW_BREACH:
+            if (
+                self.baseline_breached
+                or not self.pro_forma_breached
+                or self.status
+                not in (PortfolioConstraintStatus.BREACH, PortfolioConstraintStatus.WARNING)
+            ):
+                raise StrategyPortfolioError("NEW_BREACH transition inconsistent with flags.")
+        elif self.transition in (
+            PortfolioBreachTransition.WORSENS_EXISTING_BREACH,
+            PortfolioBreachTransition.UNCHANGED_EXISTING_BREACH,
+            PortfolioBreachTransition.REDUCES_EXISTING_BREACH,
+        ):
+            if not self.baseline_breached or not self.pro_forma_breached:
+                raise StrategyPortfolioError(
+                    f"{self.transition.value} requires both baseline_breached "
+                    "and pro_forma_breached."
+                )
+            if (
+                self.transition == PortfolioBreachTransition.REDUCES_EXISTING_BREACH
+                and self.blocks_candidate
+            ):
+                raise StrategyPortfolioError("REDUCES_EXISTING_BREACH cannot block candidate.")
+        elif self.transition == PortfolioBreachTransition.RESOLVED_EXISTING_BREACH:
+            if (
+                not self.baseline_breached
+                or self.pro_forma_breached
+                or self.blocks_candidate
+                or self.status
+                not in (PortfolioConstraintStatus.PASS, PortfolioConstraintStatus.WARNING)
+            ):
+                raise StrategyPortfolioError("RESOLVED_EXISTING_BREACH inconsistent with flags.")
+        elif self.status not in (
+            PortfolioConstraintStatus.UNAVAILABLE,
+            PortfolioConstraintStatus.NOT_APPLICABLE,
+        ):
+            raise StrategyPortfolioError(
+                "NOT_APPLICABLE transition requires UNAVAILABLE or NOT_APPLICABLE status."
+            )
+        return self
+
+
+class PortfolioImpactAssessment(BaseModel):
+    """Authoritative Stage 12.5 portfolio-level risk overlay output (research-only)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    assessment_id: str
+    candidate_id: str
+    family: StrategyFamily
+    portfolio_id: str | None = None
+    as_of_utc: datetime
+    portfolio_valuation_timestamp: datetime | None = None
+    market_context_id: str
+    market_context_checksum_sha256: str
+    overlay_config_checksum_sha256: str
+    assessment_checksum_sha256: str
+    portfolio_assessed: bool
+    compatibility_status: PortfolioCompatibilityStatus
+    overall_limit_status: PortfolioConstraintStatus
+    is_blocking: bool
+    rejection_reasons: tuple[RejectionReasonCode, ...] = ()
+    baseline_exposure: PortfolioExposureSummary | None = None
+    pro_forma_exposure: PortfolioExposureSummary | None = None
+    exposure_delta: IncrementalExposureDelta | None = None
+    capital_margin_impact: PortfolioCapitalMarginImpact | None = None
+    primary_tail_risk_methodology: RiskMethodology | None = None
+    tail_risk_by_method: Mapping[RiskMethodology, PortfolioTailRiskMethodImpact] = Field(
+        default_factory=_empty_tail_method_map
+    )
+    stress_impact: PortfolioStressImpactSummary | None = None
+    limit_checks: tuple[PortfolioLimitCheckRecord, ...] = ()
+    has_preexisting_breaches: bool = False
+    has_new_breaches: bool = False
+    has_worsened_breaches: bool = False
+    has_mitigated_breaches: bool = False
+    unavailable_checks: tuple[str, ...] = ()
+    unsupported_checks: tuple[str, ...] = ()
+    data_origins: tuple[EpistemicOriginTag, ...]
+    is_synthetic: bool
+    warnings: tuple[str, ...] = ()
+    assumptions_notes: tuple[str, ...] = ()
+    research_only: bool = True
+    live_trading_authorized: bool = False
+
+    @field_validator(
+        "assessment_id",
+        "candidate_id",
+        "market_context_id",
+        mode="before",
+    )
+    @classmethod
+    def _v_req_ids(cls, value: object, info: Any) -> str:
+        return _s_text(value, str(info.field_name), max_len=256)
+
+    @field_validator("portfolio_id", mode="before")
+    @classmethod
+    def _v_pid(cls, value: object) -> str | None:
+        return _s_opt_text(value, "portfolio_id", max_len=128)
+
+    @field_validator("family", mode="before")
+    @classmethod
+    def _v_fam(cls, value: object) -> StrategyFamily:
+        return _s_enum(value, StrategyFamily, "family")
+
+    @field_validator("as_of_utc", mode="before")
+    @classmethod
+    def _v_as_of(cls, value: object) -> datetime:
+        return _s_utc(value, "as_of_utc")
+
+    @field_validator("portfolio_valuation_timestamp", mode="before")
+    @classmethod
+    def _v_pv_ts(cls, value: object) -> datetime | None:
+        if value is None:
+            return None
+        return _s_utc(value, "portfolio_valuation_timestamp")
+
+    @field_validator(
+        "market_context_checksum_sha256",
+        "overlay_config_checksum_sha256",
+        "assessment_checksum_sha256",
+        mode="before",
+    )
+    @classmethod
+    def _v_shas(cls, value: object, info: Any) -> str:
+        return _s_sha256(value, str(info.field_name))
+
+    @field_validator(
+        "portfolio_assessed",
+        "is_blocking",
+        "has_preexisting_breaches",
+        "has_new_breaches",
+        "has_worsened_breaches",
+        "has_mitigated_breaches",
+        "is_synthetic",
+        "research_only",
+        "live_trading_authorized",
+        mode="before",
+    )
+    @classmethod
+    def _v_bools(cls, value: object, info: Any) -> bool:
+        return _s_bool(value, str(info.field_name))
+
+    @field_validator("compatibility_status", mode="before")
+    @classmethod
+    def _v_comp(cls, value: object) -> PortfolioCompatibilityStatus:
+        return _s_enum(value, PortfolioCompatibilityStatus, "compatibility_status")
+
+    @field_validator("overall_limit_status", mode="before")
+    @classmethod
+    def _v_ols(cls, value: object) -> PortfolioConstraintStatus:
+        return _s_enum(value, PortfolioConstraintStatus, "overall_limit_status")
+
+    @field_validator("primary_tail_risk_methodology", mode="before")
+    @classmethod
+    def _v_prim_meth(cls, value: object) -> RiskMethodology | None:
+        if value is None:
+            return None
+        return _s_enum(value, RiskMethodology, "primary_tail_risk_methodology")
+
+    @field_validator("rejection_reasons", mode="before")
+    @classmethod
+    def _v_rejs(cls, value: object) -> tuple[RejectionReasonCode, ...]:
+        raw = _s_seq(value, "rejection_reasons", max_items=32)
+        seen: set[RejectionReasonCode] = set()
+        out: list[RejectionReasonCode] = []
+        for x in raw:
+            rc = _s_enum(x, RejectionReasonCode, "rejection_reasons")
+            if rc not in seen:
+                seen.add(rc)
+                out.append(rc)
+        return tuple(out)
+
+    @field_validator("limit_checks", mode="before")
+    @classmethod
+    def _v_limit_checks(cls, value: object) -> tuple[PortfolioLimitCheckRecord, ...]:
+        raw = _s_seq(value, "limit_checks", max_items=256)
+        out: list[PortfolioLimitCheckRecord] = []
+        for idx, item in enumerate(raw):
+            if isinstance(item, PortfolioLimitCheckRecord):
+                out.append(item)
+            elif isinstance(item, Mapping):
+                out.append(PortfolioLimitCheckRecord.model_validate(item))
+            else:
+                raise StrategyValidationError(
+                    f"limit_checks[{idx}] must be PortfolioLimitCheckRecord."
+                )
+        return tuple(out)
+
+    @field_validator("tail_risk_by_method", mode="before")
+    @classmethod
+    def _v_trm(cls, value: object) -> Mapping[RiskMethodology, PortfolioTailRiskMethodImpact]:
+        if not isinstance(value, Mapping):
+            raise StrategyValidationError("tail_risk_by_method must be a mapping.")
+        out: dict[RiskMethodology, PortfolioTailRiskMethodImpact] = {}
+        for k, v in value.items():
+            meth = _s_enum(k, RiskMethodology, "tail_risk_by_method.key")
+            if isinstance(v, PortfolioTailRiskMethodImpact):
+                item = v
+            elif isinstance(v, Mapping):
+                item = PortfolioTailRiskMethodImpact.model_validate(v)
+            else:
+                raise StrategyValidationError(
+                    "tail_risk_by_method values must be PortfolioTailRiskMethodImpact instances."
+                )
+            if item.methodology != meth:
+                raise StrategyPortfolioError(
+                    f"tail_risk_by_method key '{meth.value}' mismatches '{item.methodology.value}'."
+                )
+            out[meth] = item
+        return MappingProxyType({m: out[m] for m in sorted(out.keys(), key=lambda x: x.value)})
+
+    @field_validator(
+        "unavailable_checks",
+        "unsupported_checks",
+        "warnings",
+        "assumptions_notes",
+        mode="before",
+    )
+    @classmethod
+    def _v_strs(cls, value: object, info: Any) -> tuple[str, ...]:
+        raw = _s_seq(value, str(info.field_name), max_items=64)
+        return tuple(_s_text(x, str(info.field_name), max_len=512) for x in raw)
+
+    @field_validator("data_origins", mode="before")
+    @classmethod
+    def _v_origins(cls, value: object) -> tuple[EpistemicOriginTag, ...]:
+        raw = _s_seq(value, "data_origins", max_items=16)
+        if not raw:
+            raise StrategyDataProvenanceError("data_origins cannot be empty.")
+        return tuple(
+            sorted(
+                {_s_enum(x, EpistemicOriginTag, "data_origins") for x in raw},
+                key=lambda o: o.value,
+            )
+        )
+
+    @field_serializer("tail_risk_by_method")
+    def _ser_trm(
+        self,
+        value: Mapping[RiskMethodology, PortfolioTailRiskMethodImpact],
+        info: SerializationInfo,
+    ) -> dict[str, Any]:
+        mode = "json" if info.mode == "json" else "python"
+        return {k.value: v.model_dump(mode=mode) for k, v in value.items()}
+
+    @model_validator(mode="after")
+    def _v_assessment(self) -> PortfolioImpactAssessment:
+        if self.live_trading_authorized:
+            raise StrategyDataProvenanceError(
+                "PortfolioImpactAssessment never authorizes live trading."
+            )
+        if not self.research_only:
+            raise StrategyDataProvenanceError(
+                "PortfolioImpactAssessment must keep research_only=True."
+            )
+        object.__setattr__(
+            self,
+            "tail_risk_by_method",
+            MappingProxyType(dict(self.tail_risk_by_method)),
+        )
+        if not self.portfolio_assessed:
+            if self.compatibility_status != PortfolioCompatibilityStatus.NOT_ASSESSED_NO_PORTFOLIO:
+                raise StrategyPortfolioError(
+                    "Unassessed assessment must have NOT_ASSESSED_NO_PORTFOLIO."
+                )
+            if self.is_blocking:
+                raise StrategyPortfolioError(
+                    "NOT_ASSESSED_NO_PORTFOLIO cannot set is_blocking=True."
+                )
+        else:
+            if self.portfolio_id is None or self.portfolio_valuation_timestamp is None:
+                raise StrategyPortfolioError(
+                    "Assessed portfolio impact requires portfolio_id and "
+                    "portfolio_valuation_timestamp."
+                )
+            if (
+                self.baseline_exposure is None
+                or self.pro_forma_exposure is None
+                or self.exposure_delta is None
+                or self.capital_margin_impact is None
+            ):
+                raise StrategyPortfolioError(
+                    "Assessed portfolio impact requires baseline, pro_forma, delta, "
+                    "and capital summaries."
+                )
+            if self.compatibility_status == PortfolioCompatibilityStatus.NOT_ASSESSED_NO_PORTFOLIO:
+                raise StrategyPortfolioError(
+                    "Assessed portfolio impact cannot report NOT_ASSESSED_NO_PORTFOLIO."
+                )
+        if (
+            self.primary_tail_risk_methodology is not None
+            and self.primary_tail_risk_methodology not in self.tail_risk_by_method
+        ):
+            raise StrategyPortfolioError(
+                "primary_tail_risk_methodology missing from tail_risk_by_method."
+            )
+        if self.is_blocking != any(c.blocks_candidate for c in self.limit_checks):
+            raise StrategyPortfolioError(
+                "is_blocking must match whether any limit_checks item has blocks_candidate=True."
+            )
+        return self
+
+
+class PortfolioImpactBatchResult(BaseModel):
+    """Deterministic batch result for Stage 12.5 portfolio overlay across candidates."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    batch_id: str
+    portfolio_id: str | None = None
+    as_of_utc: datetime
+    market_context_id: str
+    market_context_checksum_sha256: str
+    overlay_config_checksum_sha256: str
+    batch_checksum_sha256: str
+    assessments: tuple[PortfolioImpactAssessment, ...] = ()
+    assessed_count: int = 0
+    blocked_count: int = 0
+    data_origins: tuple[EpistemicOriginTag, ...]
+    is_synthetic: bool
+    research_only: bool = True
+    live_trading_authorized: bool = False
+
+    @field_validator("batch_id", "market_context_id", mode="before")
+    @classmethod
+    def _v_txt(cls, value: object, info: Any) -> str:
+        return _s_text(value, str(info.field_name), max_len=256)
+
+    @field_validator("portfolio_id", mode="before")
+    @classmethod
+    def _v_pid(cls, value: object) -> str | None:
+        return _s_opt_text(value, "portfolio_id", max_len=128)
+
+    @field_validator("as_of_utc", mode="before")
+    @classmethod
+    def _v_ts(cls, value: object) -> datetime:
+        return _s_utc(value, "as_of_utc")
+
+    @field_validator(
+        "market_context_checksum_sha256",
+        "overlay_config_checksum_sha256",
+        "batch_checksum_sha256",
+        mode="before",
+    )
+    @classmethod
+    def _v_shas(cls, value: object, info: Any) -> str:
+        return _s_sha256(value, str(info.field_name))
+
+    @field_validator("assessments", mode="before")
+    @classmethod
+    def _v_assessments_seq(cls, value: object) -> tuple[PortfolioImpactAssessment, ...]:
+        raw = _s_seq(value, "assessments", max_items=5_000)
+        out: list[PortfolioImpactAssessment] = []
+        for idx, item in enumerate(raw):
+            if isinstance(item, PortfolioImpactAssessment):
+                out.append(item)
+            elif isinstance(item, Mapping):
+                out.append(PortfolioImpactAssessment.model_validate(item))
+            else:
+                raise StrategyValidationError(
+                    f"assessments[{idx}] must be PortfolioImpactAssessment."
+                )
+        return tuple(out)
+
+    @field_validator("assessed_count", "blocked_count", mode="before")
+    @classmethod
+    def _v_cnts(cls, value: object, info: Any) -> int:
+        return _s_int(value, str(info.field_name), minimum=0, maximum=1_000_000)
+
+    @field_validator("data_origins", mode="before")
+    @classmethod
+    def _v_origins(cls, value: object) -> tuple[EpistemicOriginTag, ...]:
+        raw = _s_seq(value, "data_origins", max_items=16)
+        if not raw:
+            raise StrategyDataProvenanceError("data_origins cannot be empty.")
+        return tuple(
+            sorted(
+                {_s_enum(x, EpistemicOriginTag, "data_origins") for x in raw},
+                key=lambda o: o.value,
+            )
+        )
+
+    @field_validator("is_synthetic", "research_only", "live_trading_authorized", mode="before")
+    @classmethod
+    def _v_bools(cls, value: object, info: Any) -> bool:
+        return _s_bool(value, str(info.field_name))
+
+    @model_validator(mode="after")
+    def _v_batch(self) -> PortfolioImpactBatchResult:
+        if self.live_trading_authorized:
+            raise StrategyDataProvenanceError(
+                "PortfolioImpactBatchResult never authorizes live trading."
+            )
+        if not self.research_only:
+            raise StrategyDataProvenanceError(
+                "PortfolioImpactBatchResult must keep research_only=True."
+            )
+        if self.assessed_count != len(self.assessments):
+            raise StrategyValidationError("assessed_count must match len(assessments).")
+        if self.blocked_count != sum(1 for a in self.assessments if a.is_blocking):
+            raise StrategyValidationError("blocked_count mismatches blocking assessments.")
+        if len({a.candidate_id for a in self.assessments}) != len(self.assessments):
+            raise StrategyValidationError(
+                "PortfolioImpactBatchResult cannot contain duplicate candidate_ids."
+            )
+        batch_origins = set(self.data_origins)
+        has_synth = EpistemicOriginTag.SYNTHETIC_TEST in self.data_origins or any(
+            a.is_synthetic for a in self.assessments
+        )
+        if has_synth and not self.is_synthetic:
+            raise StrategyDataProvenanceError(
+                "Synthetic origin/assessment requires batch is_synthetic=True."
+            )
+        for a in self.assessments:
+            if a.portfolio_id != self.portfolio_id:
+                raise StrategyPortfolioError(
+                    f"Assessment '{a.candidate_id}' portfolio_id mismatches batch."
+                )
+            if a.as_of_utc != self.as_of_utc:
+                raise StrategyContextError(
+                    f"Assessment '{a.candidate_id}' as_of_utc mismatches batch."
+                )
+            if (
+                a.market_context_id != self.market_context_id
+                or a.market_context_checksum_sha256 != self.market_context_checksum_sha256
+            ):
+                raise StrategyDataProvenanceError(
+                    f"Assessment '{a.candidate_id}' mismatches batch context identity."
+                )
+            if a.overlay_config_checksum_sha256 != self.overlay_config_checksum_sha256:
+                raise StrategyDataProvenanceError(
+                    f"Assessment '{a.candidate_id}' mismatches batch overlay config checksum."
+                )
+            if not set(a.data_origins).issubset(batch_origins):
+                raise StrategyDataProvenanceError(
+                    f"Assessment '{a.candidate_id}' data_origins missing from batch data_origins."
                 )
         return self

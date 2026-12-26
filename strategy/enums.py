@@ -15,7 +15,9 @@ __all__ = [
     "OperatingMode",
     "PayoffRiskProfile",
     "PhysicalDistributionSource",
+    "PortfolioBreachTransition",
     "PortfolioCompatibilityStatus",
+    "PortfolioConstraintStatus",
     "RecommendationStatus",
     "RejectionReasonCode",
     "StrategyFamily",
@@ -135,6 +137,7 @@ class PortfolioCompatibilityStatus(StrEnum):
     NEUTRAL_WITHIN_LIMITS = "NEUTRAL_WITHIN_LIMITS"
     CONCENTRATION_WARNING = "CONCENTRATION_WARNING"
     BLOCKED_VAR_ES_LIMIT = "BLOCKED_VAR_ES_LIMIT"
+    BLOCKED_CONCENTRATION_LIMIT = "BLOCKED_CONCENTRATION_LIMIT"
     BLOCKED_GREEK_LIMIT = "BLOCKED_GREEK_LIMIT"
     BLOCKED_STRESS_LOSS = "BLOCKED_STRESS_LOSS"
     BLOCKED_CASH_SHORTFALL = "BLOCKED_CASH_SHORTFALL"
@@ -254,3 +257,25 @@ class EvaluationStatus(StrEnum):
     EVALUATED_WITH_WARNINGS = "EVALUATED_WITH_WARNINGS"
     REJECTED = "REJECTED"
     FAILED = "FAILED"
+
+
+class PortfolioConstraintStatus(StrEnum):
+    """Evaluation status of a single portfolio overlay risk or capital constraint."""
+
+    PASS = "PASS"
+    WARNING = "WARNING"
+    BREACH = "BREACH"
+    UNAVAILABLE = "UNAVAILABLE"
+    NOT_APPLICABLE = "NOT_APPLICABLE"
+
+
+class PortfolioBreachTransition(StrEnum):
+    """Explicit transition from baseline portfolio constraint state to pro-forma state."""
+
+    WITHIN_LIMIT = "WITHIN_LIMIT"
+    NEW_BREACH = "NEW_BREACH"
+    WORSENS_EXISTING_BREACH = "WORSENS_EXISTING_BREACH"
+    UNCHANGED_EXISTING_BREACH = "UNCHANGED_EXISTING_BREACH"
+    REDUCES_EXISTING_BREACH = "REDUCES_EXISTING_BREACH"
+    RESOLVED_EXISTING_BREACH = "RESOLVED_EXISTING_BREACH"
+    NOT_APPLICABLE = "NOT_APPLICABLE"

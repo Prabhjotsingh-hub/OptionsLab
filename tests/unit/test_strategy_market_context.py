@@ -1102,6 +1102,7 @@ def test_stage_12_2_ast_architecture_and_dependency_boundaries() -> None:
         "universe.py",
         "generator.py",
         "evaluator.py",
+        "portfolio_overlay.py",
     }
     assert {p.name for p in py_files} == allowed_names
 
@@ -1118,7 +1119,6 @@ def test_stage_12_2_ast_architecture_and_dependency_boundaries() -> None:
     }
     forbidden_prefixes = (
         "app.",
-        "strategy.portfolio_overlay",
         "strategy.ranking",
         "strategy.explainer",
         "strategy.pipeline",
