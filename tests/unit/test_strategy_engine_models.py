@@ -39,9 +39,11 @@ from strategy.enums import (
     CalibrationAvailabilityStatus as StrategyCalibrationAvailabilityStatus,
 )
 from strategy.enums import (
+    DecisionRootCauseCategory,
     EpistemicOriginTag,
     EvaluationMetricStatus,
     EvaluationStatus,
+    ExplanationCompletenessStatus,
     LiquidityAssessmentStatus,
     MarginAssessmentStatus,
     MarketContextStatus,
@@ -52,10 +54,13 @@ from strategy.enums import (
     PortfolioCompatibilityStatus,
     RecommendationStatus,
     RejectionReasonCode,
+    StrategyBenchmarkRole,
     StrategyFamily,
     StrategySupportLevel,
     StrategyValidationVerdict,
     TriggerComparisonOperator,
+    ValidationDimension,
+    ValidationEvidenceStatus,
     WeightCalibrationStatus,
 )
 from strategy.exceptions import (
@@ -270,7 +275,10 @@ def test_package_root_exports_deferred_until_stage_12_8() -> None:
 def test_enums_serialization_and_completeness() -> None:
     enum_classes = [
         StrategyCalibrationAvailabilityStatus,
+        DecisionRootCauseCategory,
+        ExplanationCompletenessStatus,
         OperatingMode,
+        StrategyBenchmarkRole,
         StrategyFamily,
         StrategySupportLevel,
         PayoffRiskProfile,
@@ -285,6 +293,8 @@ def test_enums_serialization_and_completeness() -> None:
         RecommendationStatus,
         RejectionReasonCode,
         TriggerComparisonOperator,
+        ValidationDimension,
+        ValidationEvidenceStatus,
         WeightCalibrationStatus,
         StrategyValidationVerdict,
     ]

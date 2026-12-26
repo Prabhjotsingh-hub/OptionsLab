@@ -6,10 +6,12 @@ from enum import StrEnum
 
 __all__ = [
     "CalibrationAvailabilityStatus",
+    "DecisionRootCauseCategory",
     "EpistemicOriginTag",
     "EvaluationMetricStatus",
     "EvaluationStatus",
     "ExpirySelectionMode",
+    "ExplanationCompletenessStatus",
     "LiquidityAssessmentStatus",
     "MarginAssessmentStatus",
     "MarketContextStatus",
@@ -22,11 +24,14 @@ __all__ = [
     "PortfolioConstraintStatus",
     "RecommendationStatus",
     "RejectionReasonCode",
+    "StrategyBenchmarkRole",
     "StrategyFamily",
     "StrategySupportLevel",
     "StrategyValidationVerdict",
     "StrikeSelectionMode",
     "TriggerComparisonOperator",
+    "ValidationDimension",
+    "ValidationEvidenceStatus",
     "WeightCalibrationStatus",
 ]
 
@@ -302,3 +307,57 @@ class ObjectiveOptimizationDirection(StrEnum):
 
     MAXIMIZE = "MAXIMIZE"
     MINIMIZE = "MINIMIZE"
+
+
+class ExplanationCompletenessStatus(StrEnum):
+    """Completeness classification indicating whether all decision evidence is present."""
+
+    COMPLETE = "COMPLETE"
+    PARTIAL_UNAVAILABLE_UPSTREAM = "PARTIAL_UNAVAILABLE_UPSTREAM"
+    INCOMPLETE_UNEXPLAINABLE = "INCOMPLETE_UNEXPLAINABLE"
+
+
+class DecisionRootCauseCategory(StrEnum):
+    """Structured primary category classifying a strategy eligibility or rejection decision."""
+
+    MARKET_CONTEXT = "MARKET_CONTEXT"
+    STRATEGY_CAPABILITY = "STRATEGY_CAPABILITY"
+    LIQUIDITY_AND_EXECUTION = "LIQUIDITY_AND_EXECUTION"
+    CAPITAL_AND_MARGIN = "CAPITAL_AND_MARGIN"
+    QUANTITATIVE_EVALUATION = "QUANTITATIVE_EVALUATION"
+    PORTFOLIO_RISK = "PORTFOLIO_RISK"
+    PARETO_RANKING_AND_SELECTION = "PARETO_RANKING_AND_SELECTION"
+    PROVENANCE_AND_OPERATING_MODE = "PROVENANCE_AND_OPERATING_MODE"
+    UPSTREAM_PIPELINE_REJECTION = "UPSTREAM_PIPELINE_REJECTION"
+
+
+class ValidationDimension(StrEnum):
+    """Seven distinct, non-conflatable validation assurance categories."""
+
+    MATHEMATICAL_CORRECTNESS = "MATHEMATICAL_CORRECTNESS"
+    SOFTWARE_IMPLEMENTATION = "SOFTWARE_IMPLEMENTATION"
+    HISTORICAL_EMPIRICAL_PERFORMANCE = "HISTORICAL_EMPIRICAL_PERFORMANCE"
+    OUT_OF_SAMPLE_PREDICTIVE_VALIDITY = "OUT_OF_SAMPLE_PREDICTIVE_VALIDITY"
+    STATISTICAL_RELIABILITY = "STATISTICAL_RELIABILITY"
+    OPERATIONAL_READINESS = "OPERATIONAL_READINESS"
+    REAL_WORLD_PROFITABILITY = "REAL_WORLD_PROFITABILITY"
+
+
+class ValidationEvidenceStatus(StrEnum):
+    """Explicit validation evidence state preventing unavailable checks from claiming pass."""
+
+    VERIFIED_PASSED = "VERIFIED_PASSED"
+    FAILED_CRITERION = "FAILED_CRITERION"
+    INSUFFICIENT_SAMPLE = "INSUFFICIENT_SAMPLE"
+    UNAVAILABLE_EVIDENCE = "UNAVAILABLE_EVIDENCE"
+    SYNTHETIC_ONLY = "SYNTHETIC_ONLY"
+    NOT_EVALUATED = "NOT_EVALUATED"
+
+
+class StrategyBenchmarkRole(StrEnum):
+    """Standardized benchmark roles required for strategy out-of-sample comparison."""
+
+    B0_CASH_RISK_FREE = "B0_CASH_RISK_FREE"
+    B1_UNCONDITIONAL_RULE = "B1_UNCONDITIONAL_RULE"
+    B2_REGIME_HYSTERESIS_RULE = "B2_REGIME_HYSTERESIS_RULE"
+    B3_EQUAL_WEIGHT_PARETO = "B3_EQUAL_WEIGHT_PARETO"

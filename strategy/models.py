@@ -33,6 +33,7 @@ from pydantic import (
 )
 
 from backtesting.accounting.models import MarginRequirementSnapshot, MarginScheduleConfig
+from backtesting.analytics.models import FrictionSweepComparisonResult, PerformanceAnalyticsReport
 from backtesting.execution.enums import FreezeQuantityPolicy, OrderSide
 from backtesting.execution.fees import TransactionCostBreakdown
 from backtesting.execution.models import (
@@ -40,8 +41,18 @@ from backtesting.execution.models import (
     FillPricingBreakdown,
     LiquidityEvaluation,
 )
+from backtesting.risk_validation.models import ESCalibrationResult, VaRBacktestResult
 from backtesting.validation.enums import FoldPartitionRole
-from backtesting.validation.models import ParameterSelectionHistory
+from backtesting.validation.models import (
+    BlockBootstrapSummary,
+    DeflatedSharpeResult,
+    LeakageDiagnosticReport,
+    LockedHoldoutReceipt,
+    MultipleTestingSummary,
+    ParameterSelectionHistory,
+    TemporalObservation,
+    WalkForwardSchedule,
+)
 from core.enums import (
     AssetCategory,
     BoundStatus,
@@ -85,12 +96,15 @@ from ml.regimes.models import RegimeInferenceResult
 from ml.registry.enums import ModelLifecycleState
 from ml.targets.enums import TargetUnit
 from ml.validation.enums import EmpiricalValidationStatus, ValidationVerdict
+from ml.validation.models import RobustnessSweepSummary
 from strategy.enums import (
     CalibrationAvailabilityStatus,
+    DecisionRootCauseCategory,
     EpistemicOriginTag,
     EvaluationMetricStatus,
     EvaluationStatus,
     ExpirySelectionMode,
+    ExplanationCompletenessStatus,
     LiquidityAssessmentStatus,
     MarginAssessmentStatus,
     MarketContextStatus,
@@ -103,10 +117,14 @@ from strategy.enums import (
     PortfolioConstraintStatus,
     RecommendationStatus,
     RejectionReasonCode,
+    StrategyBenchmarkRole,
     StrategyFamily,
     StrategySupportLevel,
+    StrategyValidationVerdict,
     StrikeSelectionMode,
     TriggerComparisonOperator,
+    ValidationDimension,
+    ValidationEvidenceStatus,
     WeightCalibrationStatus,
 )
 from strategy.exceptions import (
@@ -132,6 +150,7 @@ __all__ = [
     "MAX_MODEL_PROVENANCE_ENTRIES",
     "MAX_STRATEGY_TEXT_LENGTH",
     "STRATEGY_SCHEMA_VERSION",
+    "BenchmarkDifferentialResult",
     "CalibrationEvidenceSpec",
     "CandidateEligibilityDecision",
     "CandidateGenerationResult",
@@ -140,6 +159,8 @@ __all__ = [
     "ChainContractQuote",
     "ChainQuoteUniverse",
     "CostAndFrictionSummary",
+    "EligibilityExplanationSection",
+    "EvaluationExplanationSection",
     "ExpirySelectionConfig",
     "ForecastDistributionInput",
     "IncrementalExposureDelta",
@@ -149,12 +170,14 @@ __all__ = [
     "ModelProvenanceSummary",
     "ObjectiveValueRecord",
     "ParetoObjectiveVector",
+    "ParetoRankingExplanationSection",
     "PortfolioCapitalMarginImpact",
     "PortfolioExposureSummary",
     "PortfolioImpactAssessment",
     "PortfolioImpactBatchResult",
     "PortfolioLimitCheckRecord",
     "PortfolioOverlayConfig",
+    "PortfolioOverlayExplanationSection",
     "PortfolioStressImpactSummary",
     "PortfolioTailRiskMethodImpact",
     "ProbabilityMeasureMetadata",
@@ -162,24 +185,35 @@ __all__ = [
     "RankedStrategyEntry",
     "RankingWeightSpec",
     "RecommendationEligibilityResult",
+    "RepositoryDataAvailabilityReport",
     "RiskNeutralBenchmarkProxy",
+    "SpreadStressScenarioRecord",
     "StrategyArchetypeSpec",
+    "StrategyCandidateExplanation",
     "StrategyCandidateSpec",
     "StrategyEvaluationBatchResult",
     "StrategyEvaluationConfig",
     "StrategyEvaluationMetrics",
+    "StrategyExplanationConfig",
+    "StrategyExplanationReport",
     "StrategyFreshnessConfig",
     "StrategyGenerationConfig",
     "StrategyLegSpec",
     "StrategyLegTemplate",
     "StrategyRankingAndSelectionResult",
     "StrategyRankingConfig",
+    "StrategyRejectionExplanation",
     "StrategyRejectionRecord",
     "StrategyScoreBreakdown",
+    "StrategyValidationConfig",
+    "StrategyValidationReport",
+    "StrategyValidationRequest",
     "StrikeSelectionConfig",
+    "ValidationDimensionRecord",
     "VolatilitySurfaceSummary",
     "canonical_strategy_json_dumps",
     "compute_strategy_sha256",
+    "compute_strategy_validation_report_checksum",
 ]
 
 STRATEGY_SCHEMA_VERSION: str = "1.0.0"
@@ -6404,3 +6438,2266 @@ class StrategyRankingAndSelectionResult(BaseModel):
                 "LIVE_ANALYTICAL ranking result cannot contain synthetic data."
             )
         return self
+
+
+# ---------------------------------------------------------------------------
+# Phase 12.7 — Explanation Engine & Validation Foundation Contracts
+# ---------------------------------------------------------------------------
+
+
+def _s_opt_signed_dec(value: object, field_name: str) -> Decimal | None:
+    if value is None:
+        return None
+    return _s_dec(value, field_name)
+
+
+def _s_opt_prob_dec(value: object, field_name: str) -> Decimal | None:
+    if value is None:
+        return None
+    val = _s_dec(value, field_name)
+    if val < _ZERO or val > _ONE:
+        raise StrategyValidationError(f"{field_name} must lie in [0, 1]; received {val}.")
+    return val
+
+
+@contextmanager
+def _isolated_stage127_decimal_context() -> Iterator[None]:
+    with localcontext(Context(prec=50, rounding=ROUND_HALF_EVEN)) as ctx:
+        ctx.traps[FloatOperation] = True
+        ctx.traps[InvalidOperation] = False
+        ctx.traps[DivisionByZero] = False
+        ctx.traps[Overflow] = False
+        yield
+
+
+class StrategyExplanationConfig(BaseModel):
+    """Configuration governing Stage 12.7 structured explanation generation."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    include_alternative_entries: bool = True
+    include_prior_rejections: bool = True
+    max_supporting_facts: int = 32
+    max_assumptions: int = 32
+    max_risk_factors: int = 32
+    max_triggers: int = 16
+
+    @field_validator("include_alternative_entries", "include_prior_rejections", mode="before")
+    @classmethod
+    def _v_bools(cls, value: object, info: Any) -> bool:
+        return _s_bool(value, str(info.field_name))
+
+    @field_validator(
+        "max_supporting_facts",
+        "max_assumptions",
+        "max_risk_factors",
+        "max_triggers",
+        mode="before",
+    )
+    @classmethod
+    def _v_caps(cls, value: object, info: Any) -> int:
+        return _s_int(value, str(info.field_name), minimum=1, maximum=128)
+
+
+class EligibilityExplanationSection(BaseModel):
+    """Structured trace of hard gates, root cause, and missing prerequisites."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    hard_eligible: bool
+    portfolio_compatible: bool
+    overall_eligible: bool
+    decision_root_cause: DecisionRootCauseCategory
+    gates_evaluated: tuple[str, ...] = ()
+    triggered_rejection_codes: tuple[RejectionReasonCode, ...] = ()
+    missing_or_unavailable_inputs: tuple[str, ...] = ()
+    summary: str
+
+    @field_validator("hard_eligible", "portfolio_compatible", "overall_eligible", mode="before")
+    @classmethod
+    def _v_bools(cls, value: object, info: Any) -> bool:
+        return _s_bool(value, str(info.field_name))
+
+    @field_validator("decision_root_cause", mode="before")
+    @classmethod
+    def _v_rc_cat(cls, value: object) -> DecisionRootCauseCategory:
+        return _s_enum(value, DecisionRootCauseCategory, "decision_root_cause")
+
+    @field_validator("triggered_rejection_codes", mode="before")
+    @classmethod
+    def _v_codes(cls, value: object) -> tuple[RejectionReasonCode, ...]:
+        raw = _s_seq(value, "triggered_rejection_codes", max_items=64)
+        seen: set[RejectionReasonCode] = set()
+        out: list[RejectionReasonCode] = []
+        for x in raw:
+            rc = _s_enum(x, RejectionReasonCode, "triggered_rejection_codes")
+            if rc not in seen:
+                seen.add(rc)
+                out.append(rc)
+        return tuple(out)
+
+    @field_validator("gates_evaluated", "missing_or_unavailable_inputs", mode="before")
+    @classmethod
+    def _v_strs(cls, value: object, info: Any) -> tuple[str, ...]:
+        raw = _s_seq(value, str(info.field_name), max_items=64)
+        return tuple(_s_text(x, str(info.field_name), max_len=256) for x in raw)
+
+    @field_validator("summary", mode="before")
+    @classmethod
+    def _v_sum(cls, value: object) -> str:
+        return _s_text(value, "summary", max_len=512)
+
+    @model_validator(mode="after")
+    def _v_elig_sec(self) -> EligibilityExplanationSection:
+        if self.overall_eligible != (self.hard_eligible and self.portfolio_compatible):
+            raise StrategyValidationError(
+                "EligibilityExplanationSection.overall_eligible must equal "
+                "(hard_eligible and portfolio_compatible)."
+            )
+        if not self.overall_eligible and (
+            not self.triggered_rejection_codes and not self.missing_or_unavailable_inputs
+        ):
+            raise StrategyValidationError(
+                "Ineligible explanation requires triggered_rejection_codes or "
+                "missing_or_unavailable_inputs."
+            )
+        if self.overall_eligible and self.triggered_rejection_codes:
+            raise StrategyValidationError(
+                "Eligible explanation cannot carry triggered_rejection_codes."
+            )
+        return self
+
+
+class EvaluationExplanationSection(BaseModel):
+    """Structured explanation of quantitative evaluation separating P and Q measures."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    status: ExplanationCompletenessStatus
+    physical_status: EvaluationMetricStatus | None = None
+    physical_source: PhysicalDistributionSource | None = None
+    evaluation_horizon_days: int | None = None
+    is_terminal_expiry_evaluation: bool | None = None
+    currency: str | None = None
+    expected_net_pnl: Decimal | None = None
+    expected_return_on_capital: Decimal | None = None
+    probability_of_profit_p: Decimal | None = None
+    risk_neutral_itm_proxy: Decimal | None = None
+    measure_distinction_statement: str
+    max_profit_description: str | None = None
+    max_loss_description: str | None = None
+    var_95: Decimal | None = None
+    es_95: Decimal | None = None
+    var_99: Decimal | None = None
+    es_99: Decimal | None = None
+    model_uncertainty_band: Decimal | None = None
+    expected_round_trip_cost: Decimal | None = None
+    stress_15x_friction_cost: Decimal | None = None
+    capital_required: Decimal | None = None
+    initial_margin_required: Decimal | None = None
+    practical_gap_loss_magnitude: Decimal | None = None
+    greeks_summary_note: str | None = None
+    stress_scenario_note: str | None = None
+    unavailable_fields: tuple[str, ...] = ()
+    limitations: tuple[str, ...] = ()
+    summary: str
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _v_st(cls, value: object) -> ExplanationCompletenessStatus:
+        return _s_enum(value, ExplanationCompletenessStatus, "status")
+
+    @field_validator("physical_status", mode="before")
+    @classmethod
+    def _v_ps(cls, value: object) -> EvaluationMetricStatus | None:
+        if value is None:
+            return None
+        return _s_enum(value, EvaluationMetricStatus, "physical_status")
+
+    @field_validator("physical_source", mode="before")
+    @classmethod
+    def _v_psrc(cls, value: object) -> PhysicalDistributionSource | None:
+        if value is None:
+            return None
+        return _s_enum(value, PhysicalDistributionSource, "physical_source")
+
+    @field_validator("evaluation_horizon_days", mode="before")
+    @classmethod
+    def _v_ehd(cls, value: object) -> int | None:
+        if value is None:
+            return None
+        return _s_int(value, "evaluation_horizon_days", minimum=1, maximum=3650)
+
+    @field_validator("is_terminal_expiry_evaluation", mode="before")
+    @classmethod
+    def _v_term(cls, value: object) -> bool | None:
+        if value is None:
+            return None
+        return _s_bool(value, "is_terminal_expiry_evaluation")
+
+    @field_validator("currency", mode="before")
+    @classmethod
+    def _v_ccy(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        return _s_currency(value, "currency")
+
+    @field_validator("expected_net_pnl", "expected_return_on_capital", mode="before")
+    @classmethod
+    def _v_signed(cls, value: object, info: Any) -> Decimal | None:
+        return _s_opt_signed_dec(value, str(info.field_name))
+
+    @field_validator("probability_of_profit_p", "risk_neutral_itm_proxy", mode="before")
+    @classmethod
+    def _v_probs(cls, value: object, info: Any) -> Decimal | None:
+        return _s_opt_prob_dec(value, str(info.field_name))
+
+    @field_validator(
+        "var_95",
+        "es_95",
+        "var_99",
+        "es_99",
+        "model_uncertainty_band",
+        "expected_round_trip_cost",
+        "stress_15x_friction_cost",
+        "capital_required",
+        "initial_margin_required",
+        "practical_gap_loss_magnitude",
+        mode="before",
+    )
+    @classmethod
+    def _v_nonneg(cls, value: object, info: Any) -> Decimal | None:
+        return _s_opt_non_neg_dec(value, str(info.field_name))
+
+    @field_validator("measure_distinction_statement", "summary", mode="before")
+    @classmethod
+    def _v_req_txt(cls, value: object, info: Any) -> str:
+        return _s_text(value, str(info.field_name), max_len=512)
+
+    @field_validator(
+        "max_profit_description",
+        "max_loss_description",
+        "greeks_summary_note",
+        "stress_scenario_note",
+        mode="before",
+    )
+    @classmethod
+    def _v_opt_txt(cls, value: object, info: Any) -> str | None:
+        return _s_opt_text(value, str(info.field_name), max_len=512)
+
+    @field_validator("unavailable_fields", "limitations", mode="before")
+    @classmethod
+    def _v_lists(cls, value: object, info: Any) -> tuple[str, ...]:
+        raw = _s_seq(value, str(info.field_name), max_items=64)
+        return tuple(_s_text(x, str(info.field_name), max_len=512) for x in raw)
+
+    @model_validator(mode="after")
+    def _v_eval_sec(self) -> EvaluationExplanationSection:
+        if self.es_95 is not None and self.var_95 is not None and self.es_95 < self.var_95:
+            raise StrategyEvaluationError("es_95 cannot be less than var_95.")
+        if self.var_99 is not None and self.var_95 is not None and self.var_99 < self.var_95:
+            raise StrategyEvaluationError("var_99 cannot be less than var_95.")
+        if self.es_99 is not None and self.var_99 is not None and self.es_99 < self.var_99:
+            raise StrategyEvaluationError("es_99 cannot be less than var_99.")
+        if self.es_99 is not None and self.es_95 is not None and self.es_99 < self.es_95:
+            raise StrategyEvaluationError("es_99 cannot be less than es_95.")
+        phys_vals = (
+            self.expected_net_pnl,
+            self.expected_return_on_capital,
+            self.probability_of_profit_p,
+            self.var_95,
+            self.es_95,
+            self.var_99,
+            self.es_99,
+            self.model_uncertainty_band,
+        )
+        if (
+            self.physical_status
+            not in (EvaluationMetricStatus.AVAILABLE, EvaluationMetricStatus.DEGRADED_PROXY)
+            or self.physical_source is None
+            or self.physical_source == PhysicalDistributionSource.DEGRADED_UNAVAILABLE
+        ) and any(v is not None for v in phys_vals):
+            raise StrategyEvaluationError(
+                "Unavailable physical evaluation status/source cannot populate physical P&L, "
+                "POP, VaR/ES, or uncertainty values."
+            )
+        if self.status == ExplanationCompletenessStatus.COMPLETE:
+            if self.physical_status not in (
+                EvaluationMetricStatus.AVAILABLE,
+                EvaluationMetricStatus.DEGRADED_PROXY,
+            ):
+                raise StrategyValidationError(
+                    "COMPLETE evaluation explanation requires AVAILABLE or DEGRADED_PROXY "
+                    "physical_status."
+                )
+            if (
+                self.physical_source is None
+                or self.physical_source == PhysicalDistributionSource.DEGRADED_UNAVAILABLE
+            ):
+                raise StrategyValidationError(
+                    "COMPLETE evaluation explanation cannot have DEGRADED_UNAVAILABLE source."
+                )
+            req = (
+                self.evaluation_horizon_days,
+                self.currency,
+                self.expected_net_pnl,
+                self.expected_return_on_capital,
+                self.probability_of_profit_p,
+                self.var_95,
+                self.es_95,
+                self.expected_round_trip_cost,
+                self.stress_15x_friction_cost,
+                self.capital_required,
+                self.practical_gap_loss_magnitude,
+            )
+            if any(x is None for x in req) or self.unavailable_fields:
+                raise StrategyValidationError(
+                    "COMPLETE evaluation explanation cannot omit core metrics or report "
+                    "unavailable_fields."
+                )
+        return self
+
+
+class PortfolioOverlayExplanationSection(BaseModel):
+    """Structured explanation of Stage 12.5 portfolio exposure, limits & breach deltas."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    status: ExplanationCompletenessStatus
+    portfolio_assessed: bool
+    compatibility_status: PortfolioCompatibilityStatus
+    overall_limit_status: PortfolioConstraintStatus
+    portfolio_id: str | None = None
+    baseline_equity_base: Decimal | None = None
+    pro_forma_equity_base: Decimal | None = None
+    delta_dollar_delta_base: Decimal | None = None
+    delta_vega_base: Decimal | None = None
+    primary_tail_risk_methodology: RiskMethodology | None = None
+    incremental_es_base: Decimal | None = None
+    risk_direction_summary: str
+    breached_limits: tuple[str, ...] = ()
+    mitigated_or_resolved_breaches: tuple[str, ...] = ()
+    unavailable_checks: tuple[str, ...] = ()
+    summary: str
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _v_st(cls, value: object) -> ExplanationCompletenessStatus:
+        return _s_enum(value, ExplanationCompletenessStatus, "status")
+
+    @field_validator("portfolio_assessed", mode="before")
+    @classmethod
+    def _v_pa(cls, value: object) -> bool:
+        return _s_bool(value, "portfolio_assessed")
+
+    @field_validator("compatibility_status", mode="before")
+    @classmethod
+    def _v_comp(cls, value: object) -> PortfolioCompatibilityStatus:
+        return _s_enum(value, PortfolioCompatibilityStatus, "compatibility_status")
+
+    @field_validator("overall_limit_status", mode="before")
+    @classmethod
+    def _v_ols(cls, value: object) -> PortfolioConstraintStatus:
+        return _s_enum(value, PortfolioConstraintStatus, "overall_limit_status")
+
+    @field_validator("portfolio_id", mode="before")
+    @classmethod
+    def _v_pid(cls, value: object) -> str | None:
+        return _s_opt_text(value, "portfolio_id", max_len=128)
+
+    @field_validator("primary_tail_risk_methodology", mode="before")
+    @classmethod
+    def _v_pm(cls, value: object) -> RiskMethodology | None:
+        if value is None:
+            return None
+        return _s_enum(value, RiskMethodology, "primary_tail_risk_methodology")
+
+    @field_validator(
+        "baseline_equity_base",
+        "pro_forma_equity_base",
+        "delta_dollar_delta_base",
+        "delta_vega_base",
+        "incremental_es_base",
+        mode="before",
+    )
+    @classmethod
+    def _v_signed(cls, value: object, info: Any) -> Decimal | None:
+        return _s_opt_signed_dec(value, str(info.field_name))
+
+    @field_validator("risk_direction_summary", "summary", mode="before")
+    @classmethod
+    def _v_req_txt(cls, value: object, info: Any) -> str:
+        return _s_text(value, str(info.field_name), max_len=512)
+
+    @field_validator(
+        "breached_limits",
+        "mitigated_or_resolved_breaches",
+        "unavailable_checks",
+        mode="before",
+    )
+    @classmethod
+    def _v_lists(cls, value: object, info: Any) -> tuple[str, ...]:
+        raw = _s_seq(value, str(info.field_name), max_items=64)
+        return tuple(_s_text(x, str(info.field_name), max_len=512) for x in raw)
+
+    @model_validator(mode="after")
+    def _v_port_sec(self) -> PortfolioOverlayExplanationSection:
+        if not self.portfolio_assessed:
+            if self.status == ExplanationCompletenessStatus.COMPLETE:
+                raise StrategyValidationError(
+                    "Unassessed portfolio overlay cannot claim COMPLETE explanation status."
+                )
+            if self.compatibility_status != PortfolioCompatibilityStatus.NOT_ASSESSED_NO_PORTFOLIO:
+                raise StrategyPortfolioError(
+                    "Unassessed portfolio explanation must keep NOT_ASSESSED_NO_PORTFOLIO."
+                )
+            if self.overall_limit_status != PortfolioConstraintStatus.NOT_APPLICABLE:
+                raise StrategyPortfolioError(
+                    "Unassessed portfolio explanation must keep NOT_APPLICABLE limit status."
+                )
+            if any(
+                x is not None
+                for x in (
+                    self.baseline_equity_base,
+                    self.pro_forma_equity_base,
+                    self.delta_dollar_delta_base,
+                    self.delta_vega_base,
+                    self.primary_tail_risk_methodology,
+                    self.incremental_es_base,
+                )
+            ):
+                raise StrategyPortfolioError(
+                    "Unassessed portfolio explanation cannot report assessed exposure or ES deltas."
+                )
+        else:
+            if self.compatibility_status == PortfolioCompatibilityStatus.NOT_ASSESSED_NO_PORTFOLIO:
+                raise StrategyPortfolioError(
+                    "Assessed portfolio explanation cannot report NOT_ASSESSED_NO_PORTFOLIO."
+                )
+        if self.unavailable_checks and self.status == ExplanationCompletenessStatus.COMPLETE:
+            raise StrategyValidationError(
+                "Portfolio overlay with unavailable_checks cannot claim COMPLETE status."
+            )
+        return self
+
+
+class ParetoRankingExplanationSection(BaseModel):
+    """Structured explanation of 5-objective Pareto placement, calibration & tie-breaking."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    status: ExplanationCompletenessStatus
+    recommendation_status: RecommendationStatus
+    pareto_front_rank: int | None = None
+    is_pareto_efficient: bool | None = None
+    selection_rank: int | None = None
+    overall_eligible_rank: int | None = None
+    composite_utility: Decimal | None = None
+    comparable_domain_key: str | None = None
+    calibration_availability: CalibrationAvailabilityStatus
+    is_empirically_calibrated: bool
+    is_provisional: bool
+    tie_break_applied: bool = False
+    weight_sensitivity_rank_spread: int | None = None
+    low_rank_separation: bool | None = None
+    objective_explanations: tuple[str, ...] = ()
+    dominance_notes: tuple[str, ...] = ()
+    summary: str
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _v_st(cls, value: object) -> ExplanationCompletenessStatus:
+        return _s_enum(value, ExplanationCompletenessStatus, "status")
+
+    @field_validator("recommendation_status", mode="before")
+    @classmethod
+    def _v_rs(cls, value: object) -> RecommendationStatus:
+        return _s_enum(value, RecommendationStatus, "recommendation_status")
+
+    @field_validator("calibration_availability", mode="before")
+    @classmethod
+    def _v_ca(cls, value: object) -> CalibrationAvailabilityStatus:
+        return _s_enum(value, CalibrationAvailabilityStatus, "calibration_availability")
+
+    @field_validator(
+        "is_empirically_calibrated",
+        "is_provisional",
+        "tie_break_applied",
+        mode="before",
+    )
+    @classmethod
+    def _v_req_bools(cls, value: object, info: Any) -> bool:
+        return _s_bool(value, str(info.field_name))
+
+    @field_validator("is_pareto_efficient", "low_rank_separation", mode="before")
+    @classmethod
+    def _v_opt_bools(cls, value: object, info: Any) -> bool | None:
+        if value is None:
+            return None
+        return _s_bool(value, str(info.field_name))
+
+    @field_validator("pareto_front_rank", "selection_rank", "overall_eligible_rank", mode="before")
+    @classmethod
+    def _v_opt_pos_ints(cls, value: object, info: Any) -> int | None:
+        if value is None:
+            return None
+        return _s_int(value, str(info.field_name), minimum=1, maximum=1_000_000)
+
+    @field_validator("weight_sensitivity_rank_spread", mode="before")
+    @classmethod
+    def _v_spread(cls, value: object) -> int | None:
+        if value is None:
+            return None
+        return _s_int(value, "weight_sensitivity_rank_spread", minimum=0, maximum=1_000_000)
+
+    @field_validator("composite_utility", mode="before")
+    @classmethod
+    def _v_util(cls, value: object) -> Decimal | None:
+        return _s_opt_signed_dec(value, "composite_utility")
+
+    @field_validator("comparable_domain_key", mode="before")
+    @classmethod
+    def _v_dk(cls, value: object) -> str | None:
+        return _s_opt_text(value, "comparable_domain_key", max_len=256)
+
+    @field_validator("objective_explanations", "dominance_notes", mode="before")
+    @classmethod
+    def _v_lists(cls, value: object, info: Any) -> tuple[str, ...]:
+        raw = _s_seq(value, str(info.field_name), max_items=64)
+        return tuple(_s_text(x, str(info.field_name), max_len=512) for x in raw)
+
+    @field_validator("summary", mode="before")
+    @classmethod
+    def _v_sum(cls, value: object) -> str:
+        return _s_text(value, "summary", max_len=512)
+
+    @model_validator(mode="after")
+    def _v_rank_sec(self) -> ParetoRankingExplanationSection:
+        if self.is_empirically_calibrated and self.is_provisional:
+            raise StrategyRankingError(
+                "ParetoRankingExplanationSection cannot be both calibrated and provisional."
+            )
+        if self.calibration_availability == CalibrationAvailabilityStatus.EMPIRICALLY_CALIBRATED:
+            if not self.is_empirically_calibrated or self.is_provisional:
+                raise StrategyRankingError(
+                    "EMPIRICALLY_CALIBRATED ranking explanation requires "
+                    "is_empirically_calibrated=True and is_provisional=False."
+                )
+        elif self.is_empirically_calibrated or not self.is_provisional:
+            raise StrategyRankingError(
+                "Non-calibrated ranking explanation must keep is_empirically_calibrated=False "
+                "and is_provisional=True."
+            )
+        if (
+            self.is_pareto_efficient is not None
+            and self.pareto_front_rank is not None
+            and self.is_pareto_efficient != (self.pareto_front_rank == 1)
+        ):
+            raise StrategyRankingError("is_pareto_efficient must match pareto_front_rank == 1.")
+        if self.recommendation_status == RecommendationStatus.RECOMMENDED_ANALYTICAL:
+            if (
+                self.status == ExplanationCompletenessStatus.COMPLETE
+                and self.selection_rank is None
+            ):
+                raise StrategyRankingError(
+                    "RECOMMENDED_ANALYTICAL complete ranking explanation requires selection_rank."
+                )
+        elif self.selection_rank is not None:
+            raise StrategyRankingError(
+                f"Non-selected status '{self.recommendation_status.value}' cannot set "
+                "selection_rank."
+            )
+        if self.status == ExplanationCompletenessStatus.COMPLETE and (
+            self.pareto_front_rank is None
+            or self.is_pareto_efficient is None
+            or self.composite_utility is None
+            or self.overall_eligible_rank is None
+            or len(self.objective_explanations) != 5
+        ):
+            raise StrategyValidationError(
+                "COMPLETE ranking explanation requires frontier rank, utility, overall rank, "
+                "and all 5 objective explanations."
+            )
+        return self
+
+
+class StrategyCandidateExplanation(BaseModel):
+    """Complete deterministic Stage 12.7 explanation of one strategy decision."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    explanation_id: str
+    candidate_id: str
+    family: StrategyFamily
+    as_of_utc: datetime
+    market_context_id: str
+    market_context_checksum_sha256: str
+    completeness_status: ExplanationCompletenessStatus
+    recommendation_status: RecommendationStatus
+    eligibility_section: EligibilityExplanationSection
+    evaluation_section: EvaluationExplanationSection
+    portfolio_section: PortfolioOverlayExplanationSection
+    ranking_section: ParetoRankingExplanationSection
+    selection_summary: str
+    supporting_evidence: tuple[str, ...] = ()
+    key_assumptions: tuple[str, ...] = ()
+    primary_risk_factors: tuple[str, ...] = ()
+    cost_and_liquidity_notes: tuple[str, ...] = ()
+    invalidation_triggers: tuple[InvalidationTrigger, ...] = ()
+    epistemic_warnings: tuple[str, ...] = ()
+    data_origins: tuple[EpistemicOriginTag, ...]
+    is_synthetic: bool
+    is_empirically_calibrated: bool
+    is_provisional: bool
+    research_only: bool = True
+    live_trading_authorized: bool = False
+    explanation_checksum_sha256: str
+
+    @field_validator(
+        "explanation_id",
+        "candidate_id",
+        "market_context_id",
+        mode="before",
+    )
+    @classmethod
+    def _v_ids(cls, value: object, info: Any) -> str:
+        return _s_text(value, str(info.field_name), max_len=256)
+
+    @field_validator("family", mode="before")
+    @classmethod
+    def _v_fam(cls, value: object) -> StrategyFamily:
+        return _s_enum(value, StrategyFamily, "family")
+
+    @field_validator("as_of_utc", mode="before")
+    @classmethod
+    def _v_ts(cls, value: object) -> datetime:
+        return _s_utc(value, "as_of_utc")
+
+    @field_validator(
+        "market_context_checksum_sha256",
+        "explanation_checksum_sha256",
+        mode="before",
+    )
+    @classmethod
+    def _v_shas(cls, value: object, info: Any) -> str:
+        return _s_sha256(value, str(info.field_name))
+
+    @field_validator("completeness_status", mode="before")
+    @classmethod
+    def _v_cs(cls, value: object) -> ExplanationCompletenessStatus:
+        return _s_enum(value, ExplanationCompletenessStatus, "completeness_status")
+
+    @field_validator("recommendation_status", mode="before")
+    @classmethod
+    def _v_rs(cls, value: object) -> RecommendationStatus:
+        return _s_enum(value, RecommendationStatus, "recommendation_status")
+
+    @field_validator("selection_summary", mode="before")
+    @classmethod
+    def _v_sum(cls, value: object) -> str:
+        return _s_text(value, "selection_summary", max_len=512)
+
+    @field_validator(
+        "supporting_evidence",
+        "key_assumptions",
+        "primary_risk_factors",
+        "cost_and_liquidity_notes",
+        "epistemic_warnings",
+        mode="before",
+    )
+    @classmethod
+    def _v_lists(cls, value: object, info: Any) -> tuple[str, ...]:
+        raw = _s_seq(value, str(info.field_name), max_items=128)
+        return tuple(_s_text(x, str(info.field_name), max_len=512) for x in raw)
+
+    @field_validator("invalidation_triggers", mode="before")
+    @classmethod
+    def _v_trigs(cls, value: object) -> tuple[InvalidationTrigger, ...]:
+        raw = _s_seq(value, "invalidation_triggers", max_items=64)
+        out: list[InvalidationTrigger] = []
+        for idx, item in enumerate(raw):
+            if isinstance(item, InvalidationTrigger):
+                out.append(item)
+            elif isinstance(item, Mapping):
+                out.append(InvalidationTrigger.model_validate(item))
+            else:
+                raise StrategyValidationError(
+                    f"invalidation_triggers[{idx}] must be InvalidationTrigger."
+                )
+        return tuple(out)
+
+    @field_validator("data_origins", mode="before")
+    @classmethod
+    def _v_origins(cls, value: object) -> tuple[EpistemicOriginTag, ...]:
+        raw = _s_seq(value, "data_origins", max_items=16)
+        if not raw:
+            raise StrategyDataProvenanceError("data_origins cannot be empty.")
+        return tuple(
+            sorted(
+                {_s_enum(x, EpistemicOriginTag, "data_origins") for x in raw},
+                key=lambda o: o.value,
+            )
+        )
+
+    @field_validator(
+        "is_synthetic",
+        "is_empirically_calibrated",
+        "is_provisional",
+        "research_only",
+        "live_trading_authorized",
+        mode="before",
+    )
+    @classmethod
+    def _v_bools(cls, value: object, info: Any) -> bool:
+        return _s_bool(value, str(info.field_name))
+
+    @model_validator(mode="after")
+    def _v_cand_expl(self) -> StrategyCandidateExplanation:
+        if self.live_trading_authorized:
+            raise StrategyDataProvenanceError(
+                "StrategyCandidateExplanation never authorizes live trading."
+            )
+        if not self.research_only:
+            raise StrategyDataProvenanceError(
+                "StrategyCandidateExplanation must keep research_only=True."
+            )
+        if EpistemicOriginTag.SYNTHETIC_TEST in self.data_origins and not self.is_synthetic:
+            raise StrategyDataProvenanceError("SYNTHETIC_TEST origin requires is_synthetic=True.")
+        if self.is_empirically_calibrated != self.ranking_section.is_empirically_calibrated:
+            raise StrategyRankingError(
+                "Explanation is_empirically_calibrated mismatches ranking_section."
+            )
+        if self.is_provisional != self.ranking_section.is_provisional:
+            raise StrategyRankingError("Explanation is_provisional mismatches ranking_section.")
+        if self.recommendation_status != self.ranking_section.recommendation_status:
+            raise StrategyValidationError(
+                "Explanation recommendation_status mismatches ranking_section."
+            )
+        if not self.eligibility_section.overall_eligible and self.recommendation_status in (
+            RecommendationStatus.RECOMMENDED_ANALYTICAL,
+            RecommendationStatus.ALTERNATIVE_ELIGIBLE,
+        ):
+            raise StrategyValidationError(
+                "Ineligible candidate cannot claim RECOMMENDED_ANALYTICAL or ALTERNATIVE_ELIGIBLE."
+            )
+        if self.completeness_status == ExplanationCompletenessStatus.COMPLETE and (
+            self.evaluation_section.status != ExplanationCompletenessStatus.COMPLETE
+            or self.ranking_section.status != ExplanationCompletenessStatus.COMPLETE
+            or (
+                self.portfolio_section.portfolio_assessed
+                and self.portfolio_section.status != ExplanationCompletenessStatus.COMPLETE
+            )
+        ):
+            raise StrategyValidationError(
+                "COMPLETE StrategyCandidateExplanation requires COMPLETE evaluation, "
+                "ranking, and assessed portfolio sections."
+            )
+        return self
+
+
+class StrategyRejectionExplanation(BaseModel):
+    """Structured explanation of an upstream or ranking rejection record."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    rejection_id: str
+    candidate_id: str
+    family: StrategyFamily | None = None
+    as_of_utc: datetime
+    completeness_status: ExplanationCompletenessStatus
+    decision_root_cause: DecisionRootCauseCategory
+    triggered_codes: tuple[RejectionReasonCode, ...]
+    observed_value: str | None = None
+    threshold_value: str | None = None
+    missing_or_unavailable_inputs: tuple[str, ...] = ()
+    summary: str
+    remediation_requirements: tuple[str, ...] = ()
+    data_origins: tuple[EpistemicOriginTag, ...]
+    is_synthetic: bool
+    research_only: bool = True
+    live_trading_authorized: bool = False
+    explanation_checksum_sha256: str
+
+    @field_validator("rejection_id", "candidate_id", mode="before")
+    @classmethod
+    def _v_ids(cls, value: object, info: Any) -> str:
+        return _s_text(value, str(info.field_name), max_len=256)
+
+    @field_validator("family", mode="before")
+    @classmethod
+    def _v_fam(cls, value: object) -> StrategyFamily | None:
+        if value is None:
+            return None
+        return _s_enum(value, StrategyFamily, "family")
+
+    @field_validator("as_of_utc", mode="before")
+    @classmethod
+    def _v_ts(cls, value: object) -> datetime:
+        return _s_utc(value, "as_of_utc")
+
+    @field_validator("completeness_status", mode="before")
+    @classmethod
+    def _v_cs(cls, value: object) -> ExplanationCompletenessStatus:
+        return _s_enum(value, ExplanationCompletenessStatus, "completeness_status")
+
+    @field_validator("decision_root_cause", mode="before")
+    @classmethod
+    def _v_rc_cat(cls, value: object) -> DecisionRootCauseCategory:
+        return _s_enum(value, DecisionRootCauseCategory, "decision_root_cause")
+
+    @field_validator("triggered_codes", mode="before")
+    @classmethod
+    def _v_codes(cls, value: object) -> tuple[RejectionReasonCode, ...]:
+        raw = _s_seq(value, "triggered_codes", max_items=64)
+        if not raw:
+            raise StrategyValidationError(
+                "StrategyRejectionExplanation requires non-empty triggered_codes."
+            )
+        seen: set[RejectionReasonCode] = set()
+        out: list[RejectionReasonCode] = []
+        for x in raw:
+            rc = _s_enum(x, RejectionReasonCode, "triggered_codes")
+            if rc not in seen:
+                seen.add(rc)
+                out.append(rc)
+        return tuple(out)
+
+    @field_validator("observed_value", "threshold_value", mode="before")
+    @classmethod
+    def _v_opt_vals(cls, value: object, info: Any) -> str | None:
+        return _s_opt_text(value, str(info.field_name), max_len=128)
+
+    @field_validator("summary", mode="before")
+    @classmethod
+    def _v_sum(cls, value: object) -> str:
+        return _s_text(value, "summary", max_len=512)
+
+    @field_validator("missing_or_unavailable_inputs", "remediation_requirements", mode="before")
+    @classmethod
+    def _v_lists(cls, value: object, info: Any) -> tuple[str, ...]:
+        raw = _s_seq(value, str(info.field_name), max_items=64)
+        return tuple(_s_text(x, str(info.field_name), max_len=512) for x in raw)
+
+    @field_validator("data_origins", mode="before")
+    @classmethod
+    def _v_origins(cls, value: object) -> tuple[EpistemicOriginTag, ...]:
+        raw = _s_seq(value, "data_origins", max_items=16)
+        if not raw:
+            raise StrategyDataProvenanceError("data_origins cannot be empty.")
+        return tuple(
+            sorted(
+                {_s_enum(x, EpistemicOriginTag, "data_origins") for x in raw},
+                key=lambda o: o.value,
+            )
+        )
+
+    @field_validator("is_synthetic", "research_only", "live_trading_authorized", mode="before")
+    @classmethod
+    def _v_bools(cls, value: object, info: Any) -> bool:
+        return _s_bool(value, str(info.field_name))
+
+    @field_validator("explanation_checksum_sha256", mode="before")
+    @classmethod
+    def _v_sha(cls, value: object) -> str:
+        return _s_sha256(value, "explanation_checksum_sha256")
+
+    @model_validator(mode="after")
+    def _v_rej_expl(self) -> StrategyRejectionExplanation:
+        if self.live_trading_authorized:
+            raise StrategyDataProvenanceError(
+                "StrategyRejectionExplanation never authorizes live trading."
+            )
+        if not self.research_only:
+            raise StrategyDataProvenanceError(
+                "StrategyRejectionExplanation must keep research_only=True."
+            )
+        if EpistemicOriginTag.SYNTHETIC_TEST in self.data_origins and not self.is_synthetic:
+            raise StrategyDataProvenanceError("SYNTHETIC_TEST origin requires is_synthetic=True.")
+        return self
+
+
+class StrategyExplanationReport(BaseModel):
+    """Complete deterministic Stage 12.7 explanation report across ranking and rejections."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    report_id: str
+    ranking_id: str
+    ranking_checksum_sha256: str
+    as_of_utc: datetime
+    operating_mode: OperatingMode
+    market_context_id: str
+    market_context_checksum_sha256: str
+    overall_completeness: ExplanationCompletenessStatus
+    calibration_availability: CalibrationAvailabilityStatus
+    is_empirically_calibrated: bool
+    is_provisional: bool
+    calibration_disclosure: str
+    selected_explanations: tuple[StrategyCandidateExplanation, ...] = ()
+    alternative_explanations: tuple[StrategyCandidateExplanation, ...] = ()
+    rejection_explanations: tuple[StrategyRejectionExplanation, ...] = ()
+    system_assumptions_and_limitations: tuple[str, ...] = ()
+    epistemic_warnings: tuple[str, ...] = ()
+    data_origins: tuple[EpistemicOriginTag, ...]
+    is_synthetic: bool
+    research_only: bool = True
+    live_trading_authorized: bool = False
+    report_checksum_sha256: str
+
+    @field_validator(
+        "report_id",
+        "ranking_id",
+        "market_context_id",
+        "calibration_disclosure",
+        mode="before",
+    )
+    @classmethod
+    def _v_txts(cls, value: object, info: Any) -> str:
+        return _s_text(value, str(info.field_name), max_len=512)
+
+    @field_validator(
+        "ranking_checksum_sha256",
+        "market_context_checksum_sha256",
+        "report_checksum_sha256",
+        mode="before",
+    )
+    @classmethod
+    def _v_shas(cls, value: object, info: Any) -> str:
+        return _s_sha256(value, str(info.field_name))
+
+    @field_validator("as_of_utc", mode="before")
+    @classmethod
+    def _v_ts(cls, value: object) -> datetime:
+        return _s_utc(value, "as_of_utc")
+
+    @field_validator("operating_mode", mode="before")
+    @classmethod
+    def _v_mode(cls, value: object) -> OperatingMode:
+        return _s_enum(value, OperatingMode, "operating_mode")
+
+    @field_validator("overall_completeness", mode="before")
+    @classmethod
+    def _v_oc(cls, value: object) -> ExplanationCompletenessStatus:
+        return _s_enum(value, ExplanationCompletenessStatus, "overall_completeness")
+
+    @field_validator("calibration_availability", mode="before")
+    @classmethod
+    def _v_ca(cls, value: object) -> CalibrationAvailabilityStatus:
+        return _s_enum(value, CalibrationAvailabilityStatus, "calibration_availability")
+
+    @field_validator(
+        "is_empirically_calibrated",
+        "is_provisional",
+        "is_synthetic",
+        "research_only",
+        "live_trading_authorized",
+        mode="before",
+    )
+    @classmethod
+    def _v_bools(cls, value: object, info: Any) -> bool:
+        return _s_bool(value, str(info.field_name))
+
+    @field_validator("selected_explanations", "alternative_explanations", mode="before")
+    @classmethod
+    def _v_cand_list(cls, value: object, info: Any) -> tuple[StrategyCandidateExplanation, ...]:
+        raw = _s_seq(value, str(info.field_name), max_items=10_000)
+        out: list[StrategyCandidateExplanation] = []
+        for idx, item in enumerate(raw):
+            if isinstance(item, StrategyCandidateExplanation):
+                out.append(item)
+            elif isinstance(item, Mapping):
+                out.append(StrategyCandidateExplanation.model_validate(item))
+            else:
+                raise StrategyValidationError(
+                    f"{info.field_name}[{idx}] must be StrategyCandidateExplanation."
+                )
+        return tuple(out)
+
+    @field_validator("rejection_explanations", mode="before")
+    @classmethod
+    def _v_rej_list(cls, value: object) -> tuple[StrategyRejectionExplanation, ...]:
+        raw = _s_seq(value, "rejection_explanations", max_items=50_000)
+        out: list[StrategyRejectionExplanation] = []
+        for idx, item in enumerate(raw):
+            if isinstance(item, StrategyRejectionExplanation):
+                out.append(item)
+            elif isinstance(item, Mapping):
+                out.append(StrategyRejectionExplanation.model_validate(item))
+            else:
+                raise StrategyValidationError(
+                    f"rejection_explanations[{idx}] must be StrategyRejectionExplanation."
+                )
+        return tuple(out)
+
+    @field_validator("system_assumptions_and_limitations", "epistemic_warnings", mode="before")
+    @classmethod
+    def _v_strs(cls, value: object, info: Any) -> tuple[str, ...]:
+        raw = _s_seq(value, str(info.field_name), max_items=128)
+        return tuple(_s_text(x, str(info.field_name), max_len=512) for x in raw)
+
+    @field_validator("data_origins", mode="before")
+    @classmethod
+    def _v_origins(cls, value: object) -> tuple[EpistemicOriginTag, ...]:
+        raw = _s_seq(value, "data_origins", max_items=16)
+        if not raw:
+            raise StrategyDataProvenanceError("data_origins cannot be empty.")
+        return tuple(
+            sorted(
+                {_s_enum(x, EpistemicOriginTag, "data_origins") for x in raw},
+                key=lambda o: o.value,
+            )
+        )
+
+    @model_validator(mode="after")
+    def _v_report_invs(self) -> StrategyExplanationReport:
+        if self.live_trading_authorized:
+            raise StrategyDataProvenanceError(
+                "StrategyExplanationReport never authorizes live trading."
+            )
+        if not self.research_only:
+            raise StrategyDataProvenanceError(
+                "StrategyExplanationReport must keep research_only=True."
+            )
+        if self.is_empirically_calibrated and self.is_provisional:
+            raise StrategyRankingError(
+                "StrategyExplanationReport cannot be both calibrated and provisional."
+            )
+        if (
+            self.calibration_availability == CalibrationAvailabilityStatus.EMPIRICALLY_CALIBRATED
+            and (not self.is_empirically_calibrated or self.is_provisional)
+        ) or (
+            self.calibration_availability != CalibrationAvailabilityStatus.EMPIRICALLY_CALIBRATED
+            and (self.is_empirically_calibrated or not self.is_provisional)
+        ):
+            raise StrategyRankingError(
+                "StrategyExplanationReport calibration_availability mismatches flags."
+            )
+        report_origins = set(self.data_origins)
+        has_synth = EpistemicOriginTag.SYNTHETIC_TEST in report_origins
+        for expl in (*self.selected_explanations, *self.alternative_explanations):
+            if (
+                expl.market_context_id != self.market_context_id
+                or expl.market_context_checksum_sha256 != self.market_context_checksum_sha256
+            ):
+                raise StrategyContextError(
+                    f"Explanation '{expl.candidate_id}' context mismatches report."
+                )
+            if not set(expl.data_origins).issubset(report_origins):
+                raise StrategyDataProvenanceError(
+                    f"Explanation '{expl.candidate_id}' data_origins missing from report."
+                )
+            if expl.is_synthetic:
+                has_synth = True
+        for rex in self.rejection_explanations:
+            if not set(rex.data_origins).issubset(report_origins):
+                raise StrategyDataProvenanceError(
+                    f"Rejection explanation '{rex.candidate_id}' data_origins missing."
+                )
+            if rex.is_synthetic:
+                has_synth = True
+        if has_synth and not self.is_synthetic:
+            raise StrategyDataProvenanceError(
+                "Synthetic origin or child explanation requires report is_synthetic=True."
+            )
+        if self.operating_mode == OperatingMode.LIVE_ANALYTICAL and self.is_synthetic:
+            raise StrategyDataProvenanceError(
+                "LIVE_ANALYTICAL explanation report cannot contain synthetic data."
+            )
+        if self.overall_completeness == ExplanationCompletenessStatus.COMPLETE and not (
+            self.selected_explanations
+            or self.alternative_explanations
+            or self.rejection_explanations
+        ):
+            raise StrategyValidationError(
+                "Empty StrategyExplanationReport cannot claim COMPLETE overall_completeness."
+            )
+        for expl in self.selected_explanations:
+            if expl.recommendation_status != RecommendationStatus.RECOMMENDED_ANALYTICAL:
+                raise StrategyRankingError(
+                    "selected_explanations must carry RECOMMENDED_ANALYTICAL status."
+                )
+        for expl in self.alternative_explanations:
+            if expl.recommendation_status != RecommendationStatus.ALTERNATIVE_ELIGIBLE:
+                raise StrategyRankingError(
+                    "alternative_explanations must carry ALTERNATIVE_ELIGIBLE status."
+                )
+        for expl in (*self.selected_explanations, *self.alternative_explanations):
+            if expl.as_of_utc != self.as_of_utc:
+                raise StrategyContextError(
+                    f"Explanation '{expl.candidate_id}' as_of_utc mismatches report."
+                )
+            if (
+                expl.is_empirically_calibrated != self.is_empirically_calibrated
+                or expl.is_provisional != self.is_provisional
+            ):
+                raise StrategyRankingError(
+                    f"Explanation '{expl.candidate_id}' calibration flags mismatch report."
+                )
+        if self.overall_completeness == ExplanationCompletenessStatus.COMPLETE:
+            for expl in self.selected_explanations:
+                if expl.completeness_status != ExplanationCompletenessStatus.COMPLETE:
+                    raise StrategyValidationError(
+                        "COMPLETE report cannot contain non-COMPLETE selected explanation."
+                    )
+        return self
+
+
+class StrategyValidationConfig(BaseModel):
+    """Thresholds & governance policies for Phase 12.7 strategy empirical validation."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    min_sample_days: int = 500
+    min_non_overlapping_cycles: int = 60
+    min_oos_folds: int = 4
+    min_distinct_regimes: int = 2
+    min_dsr_probability: Decimal = Decimal("0.95")
+    max_by_fdr_q: Decimal = Decimal("0.05")
+    bootstrap_resamples: int = 200
+    bootstrap_block_length: int = 5
+    bootstrap_seed: int = 42
+    min_fold_positive_fraction: Decimal = Decimal("0.65")
+    max_drawdown_ceiling: Decimal = Decimal("0.35")
+    min_spread_stress_multiplier: Decimal = Decimal("1.5")
+    min_friction_sweep_multiplier: Decimal = Decimal("1.5")
+    require_non_synthetic_for_empirical: bool = True
+    require_locked_holdout: bool = True
+    require_var_es_calibration: bool = True
+    require_ml_provenance_pass: bool = True
+    max_validation_window_reuse_count: int = 25
+
+    @field_validator("min_sample_days", "min_non_overlapping_cycles", mode="before")
+    @classmethod
+    def _v_counts(cls, value: object, info: Any) -> int:
+        return _s_int(value, str(info.field_name), minimum=1, maximum=100_000)
+
+    @field_validator(
+        "min_oos_folds",
+        "min_distinct_regimes",
+        "bootstrap_block_length",
+        mode="before",
+    )
+    @classmethod
+    def _v_small_ints(cls, value: object, info: Any) -> int:
+        return _s_int(value, str(info.field_name), minimum=1, maximum=250)
+
+    @field_validator("bootstrap_resamples", mode="before")
+    @classmethod
+    def _v_boot_rep(cls, value: object) -> int:
+        return _s_int(value, "bootstrap_resamples", minimum=10, maximum=2_000)
+
+    @field_validator("bootstrap_seed", mode="before")
+    @classmethod
+    def _v_seed(cls, value: object) -> int:
+        return _s_int(value, "bootstrap_seed", minimum=0, maximum=2_147_483_647)
+
+    @field_validator("max_validation_window_reuse_count", mode="before")
+    @classmethod
+    def _v_reuse(cls, value: object) -> int:
+        return _s_int(value, "max_validation_window_reuse_count", minimum=1, maximum=25)
+
+    @field_validator("min_dsr_probability", "min_fold_positive_fraction", mode="before")
+    @classmethod
+    def _v_high_probs(cls, value: object, info: Any) -> Decimal:
+        val = _s_dec(value, str(info.field_name))
+        if val < Decimal("0.50") or val > _ONE:
+            raise StrategyValidationError(
+                f"{info.field_name} must lie in [0.50, 1]; received {val}."
+            )
+        return val
+
+    @field_validator("max_by_fdr_q", "max_drawdown_ceiling", mode="before")
+    @classmethod
+    def _v_pos_probs(cls, value: object, info: Any) -> Decimal:
+        val = _s_pos_dec(value, str(info.field_name))
+        if val > _ONE:
+            raise StrategyValidationError(f"{info.field_name} must lie in (0, 1]; received {val}.")
+        return val
+
+    @field_validator("min_spread_stress_multiplier", "min_friction_sweep_multiplier", mode="before")
+    @classmethod
+    def _v_mults(cls, value: object, info: Any) -> Decimal:
+        val = _s_pos_dec(value, str(info.field_name))
+        if val < _ONE:
+            raise StrategyValidationError(f"{info.field_name} cannot be < 1; received {val}.")
+        return val
+
+    @field_validator(
+        "require_non_synthetic_for_empirical",
+        "require_locked_holdout",
+        "require_var_es_calibration",
+        "require_ml_provenance_pass",
+        mode="before",
+    )
+    @classmethod
+    def _v_bools(cls, value: object, info: Any) -> bool:
+        return _s_bool(value, str(info.field_name))
+
+
+class SpreadStressScenarioRecord(BaseModel):
+    """Counterfactual L1 spread-widening survival measurement at candidate generation/eval."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    scenario_label: str
+    spread_multiplier: Decimal
+    candidate_count_generated: int
+    eligible_count: int
+    mean_net_ev: Decimal | None = None
+    mean_net_roc: Decimal | None = None
+    is_counterfactual: bool = True
+    note: str = ""
+
+    @field_validator("scenario_label", mode="before")
+    @classmethod
+    def _v_lbl(cls, value: object) -> str:
+        return _s_text(value, "scenario_label", max_len=128)
+
+    @field_validator("spread_multiplier", mode="before")
+    @classmethod
+    def _v_mult(cls, value: object) -> Decimal:
+        val = _s_pos_dec(value, "spread_multiplier")
+        if val < _ONE:
+            raise StrategyValidationError("spread_multiplier cannot be < 1.")
+        return val
+
+    @field_validator("candidate_count_generated", "eligible_count", mode="before")
+    @classmethod
+    def _v_cnts(cls, value: object, info: Any) -> int:
+        return _s_int(value, str(info.field_name), minimum=0, maximum=100_000)
+
+    @field_validator("mean_net_ev", "mean_net_roc", mode="before")
+    @classmethod
+    def _v_signed(cls, value: object, info: Any) -> Decimal | None:
+        return _s_opt_signed_dec(value, str(info.field_name))
+
+    @field_validator("is_counterfactual", mode="before")
+    @classmethod
+    def _v_cf(cls, value: object) -> bool:
+        return _s_bool(value, "is_counterfactual")
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def _v_note(cls, value: object) -> str:
+        if value == "":
+            return ""
+        return _s_text(value, "note", max_len=512)
+
+    @model_validator(mode="after")
+    def _v_spread_rec(self) -> SpreadStressScenarioRecord:
+        if self.eligible_count > self.candidate_count_generated:
+            raise StrategyValidationError("eligible_count cannot exceed candidate_count_generated.")
+        if self.eligible_count == 0 and (
+            self.mean_net_ev is not None or self.mean_net_roc is not None
+        ):
+            raise StrategyValidationError(
+                "Zero eligible candidates cannot report non-None mean_net_ev or mean_net_roc."
+            )
+        return self
+
+
+class BenchmarkDifferentialResult(BaseModel):
+    """Calendar-aligned OOS daily return differential & bootstrap test against a benchmark."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    benchmark_role: StrategyBenchmarkRole
+    aligned_day_count: int
+    abstained_day_count: int = 0
+    mean_excess_daily_return: Decimal | None = None
+    annualized_excess_return: Decimal | None = None
+    block_bootstrap_summary: BlockBootstrapSummary | None = None
+    one_sided_p_value: Decimal | None = None
+    outperforms_point_estimate: bool | None = None
+    insufficient_sample_reason: str | None = None
+
+    @field_validator("benchmark_role", mode="before")
+    @classmethod
+    def _v_role(cls, value: object) -> StrategyBenchmarkRole:
+        return _s_enum(value, StrategyBenchmarkRole, "benchmark_role")
+
+    @field_validator("aligned_day_count", "abstained_day_count", mode="before")
+    @classmethod
+    def _v_cnts(cls, value: object, info: Any) -> int:
+        return _s_int(value, str(info.field_name), minimum=0, maximum=1_000_000)
+
+    @field_validator("mean_excess_daily_return", "annualized_excess_return", mode="before")
+    @classmethod
+    def _v_signed(cls, value: object, info: Any) -> Decimal | None:
+        return _s_opt_signed_dec(value, str(info.field_name))
+
+    @field_validator("one_sided_p_value", mode="before")
+    @classmethod
+    def _v_pv(cls, value: object) -> Decimal | None:
+        return _s_opt_prob_dec(value, "one_sided_p_value")
+
+    @field_validator("outperforms_point_estimate", mode="before")
+    @classmethod
+    def _v_outp(cls, value: object) -> bool | None:
+        if value is None:
+            return None
+        return _s_bool(value, "outperforms_point_estimate")
+
+    @field_validator("insufficient_sample_reason", mode="before")
+    @classmethod
+    def _v_reas(cls, value: object) -> str | None:
+        return _s_opt_text(value, "insufficient_sample_reason", max_len=256)
+
+    @model_validator(mode="after")
+    def _v_diff(self) -> BenchmarkDifferentialResult:
+        if self.abstained_day_count > self.aligned_day_count:
+            raise StrategyValidationError("abstained_day_count cannot exceed aligned_day_count.")
+        if self.aligned_day_count < 20 and self.one_sided_p_value is not None:
+            raise StrategyValidationError(
+                "Cannot assign statistical significance p-value with fewer than 20 aligned days."
+            )
+        return self
+
+
+class ValidationDimensionRecord(BaseModel):
+    """Non-conflatable assessment of one validation dimension."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    dimension: ValidationDimension
+    status: ValidationEvidenceStatus
+    summary: str
+    checks_passed: tuple[str, ...] = ()
+    checks_failed: tuple[str, ...] = ()
+    missing_evidence: tuple[str, ...] = ()
+    disclaimer: str
+
+    @field_validator("dimension", mode="before")
+    @classmethod
+    def _v_dim(cls, value: object) -> ValidationDimension:
+        return _s_enum(value, ValidationDimension, "dimension")
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _v_st(cls, value: object) -> ValidationEvidenceStatus:
+        return _s_enum(value, ValidationEvidenceStatus, "status")
+
+    @field_validator("summary", "disclaimer", mode="before")
+    @classmethod
+    def _v_txts(cls, value: object, info: Any) -> str:
+        return _s_text(value, str(info.field_name), max_len=512)
+
+    @field_validator("checks_passed", "checks_failed", "missing_evidence", mode="before")
+    @classmethod
+    def _v_lists(cls, value: object, info: Any) -> tuple[str, ...]:
+        raw = _s_seq(value, str(info.field_name), max_items=64)
+        return tuple(_s_text(x, str(info.field_name), max_len=256) for x in raw)
+
+    @model_validator(mode="after")
+    def _v_dim_rec(self) -> ValidationDimensionRecord:
+        if (
+            self.dimension == ValidationDimension.REAL_WORLD_PROFITABILITY
+            and self.status == ValidationEvidenceStatus.VERIFIED_PASSED
+        ):
+            raise StrategyValidationError(
+                "Static analytics and historical validation never certify "
+                "REAL_WORLD_PROFITABILITY as VERIFIED_PASSED."
+            )
+        if self.status == ValidationEvidenceStatus.VERIFIED_PASSED and (
+            self.checks_failed or self.missing_evidence
+        ):
+            raise StrategyValidationError(
+                f"Dimension '{self.dimension.value}' cannot be VERIFIED_PASSED while "
+                "checks_failed or missing_evidence exist."
+            )
+        return self
+
+
+class RepositoryDataAvailabilityReport(BaseModel):
+    """Truthful disclosure of observed historical data & calibration evidence availability."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    assessment_timestamp_utc: datetime
+    has_observed_underlying_bars: bool
+    observed_underlying_bar_count: int
+    has_observed_option_chains: bool
+    observed_option_chain_count: int
+    has_fee_schedules: bool
+    has_margin_schedules: bool
+    has_valid_empirical_calibration: bool
+    has_valid_ml_artifacts: bool
+    is_empirical_ready: bool
+    available_sources: tuple[str, ...] = ()
+    missing_datasets: tuple[str, ...] = ()
+    disclosure: str
+
+    @field_validator("assessment_timestamp_utc", mode="before")
+    @classmethod
+    def _v_ts(cls, value: object) -> datetime:
+        return _s_utc(value, "assessment_timestamp_utc")
+
+    @field_validator(
+        "has_observed_underlying_bars",
+        "has_observed_option_chains",
+        "has_fee_schedules",
+        "has_margin_schedules",
+        "has_valid_empirical_calibration",
+        "has_valid_ml_artifacts",
+        "is_empirical_ready",
+        mode="before",
+    )
+    @classmethod
+    def _v_bools(cls, value: object, info: Any) -> bool:
+        return _s_bool(value, str(info.field_name))
+
+    @field_validator(
+        "observed_underlying_bar_count",
+        "observed_option_chain_count",
+        mode="before",
+    )
+    @classmethod
+    def _v_cnts(cls, value: object, info: Any) -> int:
+        return _s_int(value, str(info.field_name), minimum=0, maximum=100_000_000)
+
+    @field_validator("available_sources", "missing_datasets", mode="before")
+    @classmethod
+    def _v_lists(cls, value: object, info: Any) -> tuple[str, ...]:
+        raw = _s_seq(value, str(info.field_name), max_items=64)
+        return tuple(_s_text(x, str(info.field_name), max_len=256) for x in raw)
+
+    @field_validator("disclosure", mode="before")
+    @classmethod
+    def _v_disc(cls, value: object) -> str:
+        return _s_text(value, "disclosure", max_len=512)
+
+    @model_validator(mode="after")
+    def _v_avail(self) -> RepositoryDataAvailabilityReport:
+        if self.has_observed_underlying_bars != (self.observed_underlying_bar_count > 0):
+            raise StrategyValidationError(
+                "has_observed_underlying_bars must match observed_underlying_bar_count > 0."
+            )
+        if self.has_observed_option_chains != (self.observed_option_chain_count > 0):
+            raise StrategyValidationError(
+                "has_observed_option_chains must match observed_option_chain_count > 0."
+            )
+        expected_ready = (
+            self.has_observed_underlying_bars
+            and self.has_observed_option_chains
+            and self.has_fee_schedules
+            and self.has_margin_schedules
+            and not self.missing_datasets
+        )
+        if self.is_empirical_ready != expected_ready:
+            raise StrategyValidationError(
+                "is_empirical_ready must match observed market data, schedule availability, and "
+                "empty missing_datasets."
+            )
+        return self
+
+
+def _empty_bench_series_map() -> Mapping[StrategyBenchmarkRole, tuple[tuple[date, Decimal], ...]]:
+    return MappingProxyType({})
+
+
+def _empty_fold_ret_map() -> Mapping[str, Decimal]:
+    return MappingProxyType({})
+
+
+def _empty_regime_ret_map() -> Mapping[CanonicalRegimeLabel, tuple[Decimal, ...]]:
+    return MappingProxyType({})
+
+
+def _empty_dim_map() -> Mapping[ValidationDimension, ValidationDimensionRecord]:
+    return MappingProxyType({})
+
+
+def _empty_fdr_q_map() -> Mapping[str, Decimal]:
+    return MappingProxyType({})
+
+
+def _empty_bench_diff_map() -> Mapping[StrategyBenchmarkRole, BenchmarkDifferentialResult]:
+    return MappingProxyType({})
+
+
+def _empty_regime_report_map() -> Mapping[CanonicalRegimeLabel, PerformanceAnalyticsReport]:
+    return MappingProxyType({})
+
+
+class StrategyValidationRequest(BaseModel):
+    """Structured chronological evidence bundle submitted for Phase 12.7 validation."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", arbitrary_types_allowed=True)
+
+    validation_id: str
+    strategy_family: StrategyFamily
+    operating_mode: OperatingMode
+    as_of_utc: datetime
+    validation_config: StrategyValidationConfig = Field(default_factory=StrategyValidationConfig)
+    data_availability: RepositoryDataAvailabilityReport
+    walk_forward_schedule: WalkForwardSchedule | None = None
+    observations: tuple[TemporalObservation, ...] = ()
+    oos_daily_returns: tuple[tuple[date, Decimal], ...] = ()
+    benchmark_daily_returns: Mapping[StrategyBenchmarkRole, tuple[tuple[date, Decimal], ...]] = (
+        Field(default_factory=_empty_bench_series_map)
+    )
+    oos_cycle_returns: tuple[Decimal, ...] = ()
+    fold_oos_returns: Mapping[str, Decimal] = Field(default_factory=_empty_fold_ret_map)
+    regime_oos_returns: Mapping[CanonicalRegimeLabel, tuple[Decimal, ...]] = Field(
+        default_factory=_empty_regime_ret_map
+    )
+    regime_reports: Mapping[CanonicalRegimeLabel, PerformanceAnalyticsReport] = Field(
+        default_factory=_empty_regime_report_map
+    )
+    var_backtest_result: VaRBacktestResult | None = None
+    es_calibration_result: ESCalibrationResult | None = None
+    spread_stress_results: tuple[SpreadStressScenarioRecord, ...] = ()
+    friction_sweep_result: FrictionSweepComparisonResult | None = None
+    selection_history: ParameterSelectionHistory | None = None
+    calibration_evidence: CalibrationEvidenceSpec | None = None
+    robustness_summary: RobustnessSweepSummary | None = None
+    holdout_receipt: LockedHoldoutReceipt | None = None
+    holdout_net_return: Decimal | None = None
+    holdout_sharpe: Decimal | None = None
+    ml_provenance: tuple[ModelProvenanceSummary, ...] = ()
+    data_origins: tuple[DataOrigin, ...]
+    epistemic_origins: tuple[EpistemicOriginTag, ...]
+    is_synthetic_data: bool
+    num_trials_tested: int = 1
+    trial_sharpe_variance: Decimal = _ZERO
+    average_trial_correlation: Decimal | None = None
+    extra_hypothesis_p_values: tuple[tuple[str, Decimal], ...] = ()
+    max_drawdown_observed: Decimal | None = None
+    causal_clock_utc: datetime | None = None
+    expected_causal_cutoff_utc: datetime | None = None
+
+    @field_validator("validation_id", mode="before")
+    @classmethod
+    def _v_vid(cls, value: object) -> str:
+        return _s_text(value, "validation_id", max_len=128)
+
+    @field_validator("strategy_family", mode="before")
+    @classmethod
+    def _v_fam(cls, value: object) -> StrategyFamily:
+        return _s_enum(value, StrategyFamily, "strategy_family")
+
+    @field_validator("operating_mode", mode="before")
+    @classmethod
+    def _v_mode(cls, value: object) -> OperatingMode:
+        return _s_enum(value, OperatingMode, "operating_mode")
+
+    @field_validator("as_of_utc", "causal_clock_utc", "expected_causal_cutoff_utc", mode="before")
+    @classmethod
+    def _v_ts(cls, value: object, info: Any) -> datetime | None:
+        if str(info.field_name) == "as_of_utc":
+            return _s_utc(value, "as_of_utc")
+        return _s_opt_utc(value, str(info.field_name))
+
+    @field_validator("oos_daily_returns", mode="before")
+    @classmethod
+    def _v_daily(cls, value: object) -> tuple[tuple[date, Decimal], ...]:
+        raw = _s_seq(value, "oos_daily_returns", max_items=100_000)
+        out: list[tuple[date, Decimal]] = []
+        seen_dates: set[date] = set()
+        for idx, pair in enumerate(raw):
+            if isinstance(pair, (str, bytes, Mapping)) or not isinstance(pair, Sequence):
+                raise StrategyValidationError(f"oos_daily_returns[{idx}] must be (date, Decimal).")
+            if len(pair) != 2:
+                raise StrategyValidationError(f"oos_daily_returns[{idx}] must have 2 elements.")
+            try:
+                d = validate_strict_date(pair[0], f"oos_daily_returns[{idx}].date")
+            except DomainValidationError as exc:
+                raise StrategyValidationError(str(exc)) from exc
+            if d in seen_dates:
+                raise StrategyValidationError(f"Duplicate date {d.isoformat()} in daily returns.")
+            seen_dates.add(d)
+            r = _s_dec(pair[1], f"oos_daily_returns[{idx}].return")
+            out.append((d, r))
+        return tuple(out)
+
+    @field_validator("benchmark_daily_returns", mode="before")
+    @classmethod
+    def _v_bmap(
+        cls, value: object
+    ) -> Mapping[StrategyBenchmarkRole, tuple[tuple[date, Decimal], ...]]:
+        if not isinstance(value, Mapping):
+            raise StrategyValidationError("benchmark_daily_returns must be a mapping.")
+        cleaned: dict[StrategyBenchmarkRole, tuple[tuple[date, Decimal], ...]] = {}
+        for k, seq in value.items():
+            role = _s_enum(k, StrategyBenchmarkRole, "benchmark_daily_returns.key")
+            raw = _s_seq(seq, f"benchmark_daily_returns['{role.value}']", max_items=100_000)
+            out: list[tuple[date, Decimal]] = []
+            seen: set[date] = set()
+            for idx, pair in enumerate(raw):
+                if isinstance(pair, (str, bytes, Mapping)) or not isinstance(pair, Sequence):
+                    raise StrategyValidationError(
+                        f"benchmark_daily_returns[{idx}] must be (date, Decimal)."
+                    )
+                if len(pair) != 2:
+                    raise StrategyValidationError("benchmark pair must have 2 elements.")
+                try:
+                    d = validate_strict_date(pair[0], "benchmark.date")
+                except DomainValidationError as exc:
+                    raise StrategyValidationError(str(exc)) from exc
+                if d in seen:
+                    raise StrategyValidationError(f"Duplicate date {d.isoformat()} in benchmark.")
+                seen.add(d)
+                out.append((d, _s_dec(pair[1], "benchmark.return")))
+            cleaned[role] = tuple(out)
+        return MappingProxyType({r: cleaned[r] for r in sorted(cleaned, key=lambda x: x.value)})
+
+    @field_validator("oos_cycle_returns", mode="before")
+    @classmethod
+    def _v_cycles(cls, value: object) -> tuple[Decimal, ...]:
+        raw = _s_seq(value, "oos_cycle_returns", max_items=100_000)
+        return tuple(_s_dec(x, f"oos_cycle_returns[{i}]") for i, x in enumerate(raw))
+
+    @field_validator("fold_oos_returns", mode="before")
+    @classmethod
+    def _v_folds_map(cls, value: object) -> Mapping[str, Decimal]:
+        if not isinstance(value, Mapping):
+            raise StrategyValidationError("fold_oos_returns must be a mapping.")
+        cleaned = {
+            _s_text(k, "fold_id", max_len=128): _s_dec(v, f"fold_oos_returns['{k}']")
+            for k, v in value.items()
+        }
+        return MappingProxyType(dict(sorted(cleaned.items())))
+
+    @field_validator("regime_oos_returns", mode="before")
+    @classmethod
+    def _v_reg_map(cls, value: object) -> Mapping[CanonicalRegimeLabel, tuple[Decimal, ...]]:
+        if not isinstance(value, Mapping):
+            raise StrategyValidationError("regime_oos_returns must be a mapping.")
+        cleaned: dict[CanonicalRegimeLabel, tuple[Decimal, ...]] = {}
+        for k, v in value.items():
+            lbl = _s_enum(k, CanonicalRegimeLabel, "regime_oos_returns.key")
+            raw = _s_seq(v, f"regime_oos_returns['{lbl.value}']", max_items=100_000)
+            cleaned[lbl] = tuple(_s_dec(x, f"regime_ret[{i}]") for i, x in enumerate(raw))
+        return MappingProxyType({r: cleaned[r] for r in sorted(cleaned, key=lambda x: x.value)})
+
+    @field_validator("regime_reports", mode="before")
+    @classmethod
+    def _v_rreps(cls, value: object) -> Mapping[CanonicalRegimeLabel, PerformanceAnalyticsReport]:
+        if not isinstance(value, Mapping):
+            raise StrategyValidationError("regime_reports must be a mapping.")
+        cleaned: dict[CanonicalRegimeLabel, PerformanceAnalyticsReport] = {}
+        for k, v in value.items():
+            lbl = _s_enum(k, CanonicalRegimeLabel, "regime_reports.key")
+            if not isinstance(v, PerformanceAnalyticsReport):
+                raise StrategyValidationError(
+                    "regime_reports values must be PerformanceAnalyticsReport."
+                )
+            cleaned[lbl] = v
+        return MappingProxyType({r: cleaned[r] for r in sorted(cleaned, key=lambda x: x.value)})
+
+    @field_validator("data_origins", mode="before")
+    @classmethod
+    def _v_dorig(cls, value: object) -> tuple[DataOrigin, ...]:
+        raw = _s_seq(value, "data_origins", max_items=16)
+        if not raw:
+            raise StrategyDataProvenanceError("data_origins cannot be empty.")
+        return tuple(
+            sorted({_s_enum(x, DataOrigin, "data_origins") for x in raw}, key=lambda d: d.value)
+        )
+
+    @field_validator("epistemic_origins", mode="before")
+    @classmethod
+    def _v_eorig(cls, value: object) -> tuple[EpistemicOriginTag, ...]:
+        raw = _s_seq(value, "epistemic_origins", max_items=16)
+        if not raw:
+            raise StrategyDataProvenanceError("epistemic_origins cannot be empty.")
+        return tuple(
+            sorted(
+                {_s_enum(x, EpistemicOriginTag, "epistemic_origins") for x in raw},
+                key=lambda o: o.value,
+            )
+        )
+
+    @field_validator("is_synthetic_data", mode="before")
+    @classmethod
+    def _v_synth(cls, value: object) -> bool:
+        return _s_bool(value, "is_synthetic_data")
+
+    @field_validator("num_trials_tested", mode="before")
+    @classmethod
+    def _v_ntrials(cls, value: object) -> int:
+        return _s_int(value, "num_trials_tested", minimum=1, maximum=100_000)
+
+    @field_validator("trial_sharpe_variance", "max_drawdown_observed", mode="before")
+    @classmethod
+    def _v_nn(cls, value: object, info: Any) -> Decimal | None:
+        if str(info.field_name) == "max_drawdown_observed":
+            return _s_opt_non_neg_dec(value, "max_drawdown_observed")
+        return _s_non_neg_dec(value, "trial_sharpe_variance")
+
+    @field_validator(
+        "holdout_net_return", "holdout_sharpe", "average_trial_correlation", mode="before"
+    )
+    @classmethod
+    def _v_optsigned(cls, value: object, info: Any) -> Decimal | None:
+        val = _s_opt_signed_dec(value, str(info.field_name))
+        if (
+            str(info.field_name) == "average_trial_correlation"
+            and val is not None
+            and (val < Decimal("-1") or val > _ONE)
+        ):
+            raise StrategyValidationError("average_trial_correlation must lie in [-1, 1].")
+        return val
+
+    @field_validator("extra_hypothesis_p_values", mode="before")
+    @classmethod
+    def _v_pvs(cls, value: object) -> tuple[tuple[str, Decimal], ...]:
+        raw = _s_seq(value, "extra_hypothesis_p_values", max_items=10_000)
+        out: list[tuple[str, Decimal]] = []
+        seen: set[str] = set()
+        for idx, pair in enumerate(raw):
+            if isinstance(pair, (str, bytes, Mapping)) or not isinstance(pair, Sequence):
+                raise StrategyValidationError(
+                    f"extra_hypothesis_p_values[{idx}] must be (id, p_value)."
+                )
+            if len(pair) != 2:
+                raise StrategyValidationError("Hypothesis p-value pair must have 2 elements.")
+            hid = _s_text(pair[0], f"extra_hypothesis_p_values[{idx}].id", max_len=128)
+            if hid in ("vs_B1_UNCONDITIONAL_RULE", "vs_B2_REGIME_HYSTERESIS_RULE"):
+                raise StrategyValidationError(
+                    f"extra_hypothesis_p_values cannot use reserved benchmark ID '{hid}'."
+                )
+            if hid in seen:
+                raise StrategyValidationError(f"Duplicate hypothesis_id '{hid}'.")
+            seen.add(hid)
+            pv = _s_non_neg_dec(pair[1], f"extra_hypothesis_p_values[{idx}].p")
+            if pv > _ONE:
+                raise StrategyValidationError(f"Hypothesis '{hid}' p-value exceeds 1: {pv}.")
+            out.append((hid, pv))
+        return tuple(out)
+
+    @field_serializer("benchmark_daily_returns")
+    def _ser_bench_rets(
+        self,
+        value: Mapping[StrategyBenchmarkRole, tuple[tuple[date, Decimal], ...]],
+        info: SerializationInfo,
+    ) -> dict[Any, Any]:
+        if info.mode == "json":
+            return {
+                k.value: [[d.isoformat(), str(r)] for d, r in pairs] for k, pairs in value.items()
+            }
+        return {k: list(pairs) for k, pairs in value.items()}
+
+    @field_serializer("fold_oos_returns")
+    def _ser_fold_rets(
+        self,
+        value: Mapping[str, Decimal],
+        info: SerializationInfo,
+    ) -> dict[str, Any]:
+        return {k: (str(v) if info.mode == "json" else v) for k, v in value.items()}
+
+    @field_serializer("regime_oos_returns")
+    def _ser_reg_rets(
+        self,
+        value: Mapping[CanonicalRegimeLabel, tuple[Decimal, ...]],
+        info: SerializationInfo,
+    ) -> dict[Any, Any]:
+        if info.mode == "json":
+            return {k.value: [str(r) for r in rets] for k, rets in value.items()}
+        return {k: list(rets) for k, rets in value.items()}
+
+    @field_serializer("regime_reports")
+    def _ser_req_rreps(
+        self,
+        value: Mapping[CanonicalRegimeLabel, PerformanceAnalyticsReport],
+        info: SerializationInfo,
+    ) -> dict[Any, Any]:
+        mode = "json" if info.mode == "json" else "python"
+        return {
+            (k.value if info.mode == "json" else k): v.model_dump(mode=mode)
+            for k, v in value.items()
+        }
+
+    @model_validator(mode="after")
+    def _v_req_freeze(self) -> StrategyValidationRequest:
+        object.__setattr__(
+            self, "benchmark_daily_returns", MappingProxyType(dict(self.benchmark_daily_returns))
+        )
+        object.__setattr__(self, "fold_oos_returns", MappingProxyType(dict(self.fold_oos_returns)))
+        object.__setattr__(
+            self, "regime_oos_returns", MappingProxyType(dict(self.regime_oos_returns))
+        )
+        object.__setattr__(self, "regime_reports", MappingProxyType(dict(self.regime_reports)))
+        return self
+
+
+class StrategyValidationReport(BaseModel):
+    """Complete, tamper-resistant Phase 12.7 strategy validation report (research-only)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    validation_id: str
+    strategy_family: StrategyFamily
+    operating_mode: OperatingMode
+    as_of_utc: datetime
+    validation_config_checksum_sha256: str
+    verdict: StrategyValidationVerdict
+    empirical_status: EmpiricalValidationStatus
+    dimension_assessments: Mapping[ValidationDimension, ValidationDimensionRecord] = Field(
+        default_factory=_empty_dim_map
+    )
+    missing_evidence_items: tuple[str, ...] = ()
+    data_availability: RepositoryDataAvailabilityReport
+    leakage_report: LeakageDiagnosticReport | None = None
+    leakage_detected: bool
+    deflated_sharpe_result: DeflatedSharpeResult | None = None
+    deflated_sharpe_probability: Decimal | None = None
+    multiple_testing_summary: MultipleTestingSummary | None = None
+    by_fdr_q_values: Mapping[str, Decimal] = Field(default_factory=_empty_fdr_q_map)
+    benchmark_differentials: Mapping[StrategyBenchmarkRole, BenchmarkDifferentialResult] = Field(
+        default_factory=_empty_bench_diff_map
+    )
+    spread_stress_results: tuple[SpreadStressScenarioRecord, ...] = ()
+    friction_sweep_result: FrictionSweepComparisonResult | None = None
+    var_backtest_result: VaRBacktestResult | None = None
+    es_calibration_result: ESCalibrationResult | None = None
+    regime_oos_reports: Mapping[CanonicalRegimeLabel, PerformanceAnalyticsReport] = Field(
+        default_factory=_empty_regime_report_map
+    )
+    robustness_summary: RobustnessSweepSummary | None = None
+    fold_positive_fraction: Decimal | None = None
+    max_drawdown_observed: Decimal | None = None
+    holdout_touched: bool
+    holdout_evaluation_count: int
+    holdout_degradation_detected: bool
+    data_origins: tuple[DataOrigin, ...]
+    epistemic_origins: tuple[EpistemicOriginTag, ...]
+    is_synthetic: bool
+    assumptions_and_limitations: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+    research_only: bool = True
+    live_trading_authorized: bool = False
+    report_checksum_sha256: str
+
+    @field_validator("validation_id", mode="before")
+    @classmethod
+    def _v_vid(cls, value: object) -> str:
+        return _s_text(value, "validation_id", max_len=128)
+
+    @field_validator("strategy_family", mode="before")
+    @classmethod
+    def _v_fam(cls, value: object) -> StrategyFamily:
+        return _s_enum(value, StrategyFamily, "strategy_family")
+
+    @field_validator("operating_mode", mode="before")
+    @classmethod
+    def _v_mode(cls, value: object) -> OperatingMode:
+        return _s_enum(value, OperatingMode, "operating_mode")
+
+    @field_validator("as_of_utc", mode="before")
+    @classmethod
+    def _v_ts(cls, value: object) -> datetime:
+        return _s_utc(value, "as_of_utc")
+
+    @field_validator("validation_config_checksum_sha256", "report_checksum_sha256", mode="before")
+    @classmethod
+    def _v_shas(cls, value: object, info: Any) -> str:
+        return _s_sha256(value, str(info.field_name))
+
+    @field_validator("verdict", mode="before")
+    @classmethod
+    def _v_ver(cls, value: object) -> StrategyValidationVerdict:
+        return _s_enum(value, StrategyValidationVerdict, "verdict")
+
+    @field_validator("empirical_status", mode="before")
+    @classmethod
+    def _v_emp(cls, value: object) -> EmpiricalValidationStatus:
+        return _s_enum(value, EmpiricalValidationStatus, "empirical_status")
+
+    @field_validator("dimension_assessments", mode="before")
+    @classmethod
+    def _v_dims(cls, value: object) -> Mapping[ValidationDimension, ValidationDimensionRecord]:
+        if not isinstance(value, Mapping):
+            raise StrategyValidationError("dimension_assessments must be a mapping.")
+        cleaned: dict[ValidationDimension, ValidationDimensionRecord] = {}
+        for k, v in value.items():
+            dim = _s_enum(k, ValidationDimension, "dimension_assessments.key")
+            rec = (
+                v
+                if isinstance(v, ValidationDimensionRecord)
+                else ValidationDimensionRecord.model_validate(v)
+            )
+            if rec.dimension != dim:
+                raise StrategyValidationError(
+                    f"dimension_assessments key '{dim.value}' mismatches '{rec.dimension.value}'."
+                )
+            cleaned[dim] = rec
+        return MappingProxyType({d: cleaned[d] for d in sorted(cleaned, key=lambda x: x.value)})
+
+    @field_validator("by_fdr_q_values", mode="before")
+    @classmethod
+    def _v_fdr_q(cls, value: object) -> Mapping[str, Decimal]:
+        if not isinstance(value, Mapping):
+            raise StrategyValidationError("by_fdr_q_values must be a mapping.")
+        cleaned: dict[str, Decimal] = {}
+        for k, v in sorted(value.items(), key=lambda kv: str(kv[0])):
+            hk = _s_text(k, "by_fdr_q_values.key", max_len=128)
+            qv = _s_non_neg_dec(v, f"by_fdr_q_values['{hk}']")
+            if qv > _ONE:
+                raise StrategyValidationError(f"by_fdr_q_values['{hk}'] exceeds 1: {qv}.")
+            cleaned[hk] = qv
+        return MappingProxyType(cleaned)
+
+    @field_validator("benchmark_differentials", mode="before")
+    @classmethod
+    def _v_bdiffs(
+        cls, value: object
+    ) -> Mapping[StrategyBenchmarkRole, BenchmarkDifferentialResult]:
+        if not isinstance(value, Mapping):
+            raise StrategyValidationError("benchmark_differentials must be a mapping.")
+        cleaned: dict[StrategyBenchmarkRole, BenchmarkDifferentialResult] = {}
+        for k, v in value.items():
+            role = _s_enum(k, StrategyBenchmarkRole, "benchmark_differentials.key")
+            item = (
+                v
+                if isinstance(v, BenchmarkDifferentialResult)
+                else BenchmarkDifferentialResult.model_validate(v)
+            )
+            if item.benchmark_role != role:
+                raise StrategyValidationError(
+                    f"benchmark_differentials key '{role.value}' mismatches item."
+                )
+            cleaned[role] = item
+        return MappingProxyType({r: cleaned[r] for r in sorted(cleaned, key=lambda x: x.value)})
+
+    @field_validator("regime_oos_reports", mode="before")
+    @classmethod
+    def _v_rreps(cls, value: object) -> Mapping[CanonicalRegimeLabel, PerformanceAnalyticsReport]:
+        if not isinstance(value, Mapping):
+            raise StrategyValidationError("regime_oos_reports must be a mapping.")
+        cleaned: dict[CanonicalRegimeLabel, PerformanceAnalyticsReport] = {}
+        for k, v in value.items():
+            lbl = _s_enum(k, CanonicalRegimeLabel, "regime_oos_reports.key")
+            if not isinstance(v, PerformanceAnalyticsReport):
+                raise StrategyValidationError(
+                    "regime_oos_reports values must be PerformanceAnalyticsReport."
+                )
+            cleaned[lbl] = v
+        return MappingProxyType({r: cleaned[r] for r in sorted(cleaned, key=lambda x: x.value)})
+
+    @field_validator("deflated_sharpe_probability", "fold_positive_fraction", mode="before")
+    @classmethod
+    def _v_opt_prob(cls, value: object, info: Any) -> Decimal | None:
+        return _s_opt_prob_dec(value, str(info.field_name))
+
+    @field_validator("max_drawdown_observed", mode="before")
+    @classmethod
+    def _v_mdd(cls, value: object) -> Decimal | None:
+        return _s_opt_non_neg_dec(value, "max_drawdown_observed")
+
+    @field_validator("holdout_evaluation_count", mode="before")
+    @classmethod
+    def _v_hcnt(cls, value: object) -> int:
+        return _s_int(value, "holdout_evaluation_count", minimum=0, maximum=100_000)
+
+    @field_validator(
+        "leakage_detected",
+        "holdout_touched",
+        "holdout_degradation_detected",
+        "is_synthetic",
+        "research_only",
+        "live_trading_authorized",
+        mode="before",
+    )
+    @classmethod
+    def _v_bools(cls, value: object, info: Any) -> bool:
+        return _s_bool(value, str(info.field_name))
+
+    @field_validator("data_origins", mode="before")
+    @classmethod
+    def _v_dorig(cls, value: object) -> tuple[DataOrigin, ...]:
+        raw = _s_seq(value, "data_origins", max_items=16)
+        if not raw:
+            raise StrategyDataProvenanceError("data_origins cannot be empty.")
+        return tuple(
+            sorted({_s_enum(x, DataOrigin, "data_origins") for x in raw}, key=lambda d: d.value)
+        )
+
+    @field_validator("epistemic_origins", mode="before")
+    @classmethod
+    def _v_eorig(cls, value: object) -> tuple[EpistemicOriginTag, ...]:
+        raw = _s_seq(value, "epistemic_origins", max_items=16)
+        if not raw:
+            raise StrategyDataProvenanceError("epistemic_origins cannot be empty.")
+        return tuple(
+            sorted(
+                {_s_enum(x, EpistemicOriginTag, "epistemic_origins") for x in raw},
+                key=lambda o: o.value,
+            )
+        )
+
+    @field_validator(
+        "missing_evidence_items",
+        "assumptions_and_limitations",
+        "warnings",
+        mode="before",
+    )
+    @classmethod
+    def _v_strs(cls, value: object, info: Any) -> tuple[str, ...]:
+        raw = _s_seq(value, str(info.field_name), max_items=128)
+        return tuple(_s_text(x, str(info.field_name), max_len=512) for x in raw)
+
+    @field_serializer("dimension_assessments")
+    def _ser_dims(
+        self,
+        value: Mapping[ValidationDimension, ValidationDimensionRecord],
+        info: SerializationInfo,
+    ) -> dict[str, Any]:
+        mode = "json" if info.mode == "json" else "python"
+        return {k.value: v.model_dump(mode=mode) for k, v in value.items()}
+
+    @field_serializer("by_fdr_q_values")
+    def _ser_fdr_q(self, value: Mapping[str, Decimal], info: SerializationInfo) -> dict[str, Any]:
+        return {k: (str(v) if info.mode == "json" else v) for k, v in value.items()}
+
+    @field_serializer("benchmark_differentials")
+    def _ser_bdiffs(
+        self,
+        value: Mapping[StrategyBenchmarkRole, BenchmarkDifferentialResult],
+        info: SerializationInfo,
+    ) -> dict[str, Any]:
+        mode = "json" if info.mode == "json" else "python"
+        return {k.value: v.model_dump(mode=mode) for k, v in value.items()}
+
+    @field_serializer("regime_oos_reports")
+    def _ser_rreps(
+        self,
+        value: Mapping[CanonicalRegimeLabel, PerformanceAnalyticsReport],
+        info: SerializationInfo,
+    ) -> dict[str, Any]:
+        mode = "json" if info.mode == "json" else "python"
+        return {k.value: v.model_dump(mode=mode) for k, v in value.items()}
+
+    @model_validator(mode="after")
+    def _v_validation_report(self) -> StrategyValidationReport:
+        if self.live_trading_authorized:
+            raise StrategyDataProvenanceError(
+                "StrategyValidationReport never authorizes live trading."
+            )
+        if not self.research_only:
+            raise StrategyDataProvenanceError(
+                "StrategyValidationReport must keep research_only=True."
+            )
+        object.__setattr__(
+            self, "dimension_assessments", MappingProxyType(dict(self.dimension_assessments))
+        )
+        object.__setattr__(self, "by_fdr_q_values", MappingProxyType(dict(self.by_fdr_q_values)))
+        object.__setattr__(
+            self,
+            "benchmark_differentials",
+            MappingProxyType(dict(self.benchmark_differentials)),
+        )
+        object.__setattr__(
+            self, "regime_oos_reports", MappingProxyType(dict(self.regime_oos_reports))
+        )
+
+        missing_dims = set(ValidationDimension) - set(self.dimension_assessments.keys())
+        if missing_dims:
+            raise StrategyValidationError(
+                f"StrategyValidationReport must assess all 7 ValidationDimensions; missing "
+                f"{sorted(d.value for d in missing_dims)}."
+            )
+        has_synth_origin = (
+            DataOrigin.SYNTHETIC in self.data_origins
+            or EpistemicOriginTag.SYNTHETIC_TEST in self.epistemic_origins
+        )
+        if has_synth_origin and not self.is_synthetic:
+            raise StrategyDataProvenanceError(
+                "SYNTHETIC data or epistemic origin requires is_synthetic=True."
+            )
+        if self.is_synthetic:
+            if self.verdict == StrategyValidationVerdict.EMPIRICALLY_VALIDATED:
+                raise StrategyDataProvenanceError(
+                    "Synthetic evidence cannot claim EMPIRICALLY_VALIDATED."
+                )
+            if self.empirical_status != EmpiricalValidationStatus.SYNTHETIC_FIXTURE_ONLY:
+                raise StrategyDataProvenanceError(
+                    "Synthetic validation report must carry "
+                    "EmpiricalValidationStatus.SYNTHETIC_FIXTURE_ONLY."
+                )
+        else:
+            if self.verdict == StrategyValidationVerdict.SYNTHETIC_FIXTURE_ONLY:
+                raise StrategyDataProvenanceError(
+                    "Non-synthetic validation report cannot carry SYNTHETIC_FIXTURE_ONLY verdict."
+                )
+            if self.empirical_status == EmpiricalValidationStatus.SYNTHETIC_FIXTURE_ONLY:
+                raise StrategyDataProvenanceError(
+                    "Non-synthetic validation report cannot carry SYNTHETIC_FIXTURE_ONLY status."
+                )
+        if (
+            self.empirical_status == EmpiricalValidationStatus.HISTORICAL_MARKET_DATA_EVALUATED
+            and not self.data_availability.is_empirical_ready
+        ):
+            raise StrategyDataProvenanceError(
+                "HISTORICAL_MARKET_DATA_EVALUATED requires "
+                "data_availability.is_empirical_ready=True."
+            )
+        if (
+            self.leakage_report is not None
+            and (not self.leakage_report.passed or self.leakage_report.critical_or_high_count > 0)
+            and not self.leakage_detected
+        ):
+            raise StrategyValidationError(
+                "leakage_detected must be True when leakage_report indicates leakage findings."
+            )
+        if self.holdout_evaluation_count > 1 and not self.leakage_detected:
+            raise StrategyValidationError(
+                "holdout_evaluation_count > 1 constitutes holdout leakage "
+                "(leakage_detected=True required)."
+            )
+        if self.leakage_detected:
+            if self.verdict != StrategyValidationVerdict.FAIL_LEAKAGE_DETECTED:
+                raise StrategyValidationError(
+                    "leakage_detected=True requires verdict == FAIL_LEAKAGE_DETECTED."
+                )
+            if (
+                self.dimension_assessments[ValidationDimension.SOFTWARE_IMPLEMENTATION].status
+                == ValidationEvidenceStatus.VERIFIED_PASSED
+            ):
+                raise StrategyValidationError(
+                    "leakage_detected=True cannot mark SOFTWARE_IMPLEMENTATION as VERIFIED_PASSED."
+                )
+            if (
+                self.dimension_assessments[
+                    ValidationDimension.OUT_OF_SAMPLE_PREDICTIVE_VALIDITY
+                ].status
+                != ValidationEvidenceStatus.FAILED_CRITERION
+            ):
+                raise StrategyValidationError(
+                    "leakage_detected=True requires OUT_OF_SAMPLE_PREDICTIVE_VALIDITY == "
+                    "FAILED_CRITERION."
+                )
+        if self.holdout_degradation_detected and not self.leakage_detected:
+            if self.verdict not in (
+                StrategyValidationVerdict.FAIL_HOLDOUT_DEGRADATION,
+                StrategyValidationVerdict.FAIL_UNVALIDATED_ML_DEPENDENCY,
+            ):
+                raise StrategyValidationError(
+                    "holdout_degradation_detected=True requires failure verdict."
+                )
+            if (
+                self.dimension_assessments[
+                    ValidationDimension.OUT_OF_SAMPLE_PREDICTIVE_VALIDITY
+                ].status
+                != ValidationEvidenceStatus.FAILED_CRITERION
+            ):
+                raise StrategyValidationError(
+                    "holdout_degradation_detected=True requires "
+                    "OUT_OF_SAMPLE_PREDICTIVE_VALIDITY == FAILED_CRITERION."
+                )
+        if (
+            self.deflated_sharpe_result is not None
+            and self.deflated_sharpe_result.deflated_sharpe_probability.value
+            != self.deflated_sharpe_probability
+        ):
+            raise StrategyValidationError(
+                "deflated_sharpe_probability mismatches deflated_sharpe_result."
+            )
+        if self.multiple_testing_summary is not None:
+            expected_q = {
+                r.hypothesis_id: r.adjusted_q_value for r in self.multiple_testing_summary.results
+            }
+            if dict(self.by_fdr_q_values) != expected_q:
+                raise StrategyValidationError(
+                    "by_fdr_q_values mismatches multiple_testing_summary.results."
+                )
+        if self.verdict == StrategyValidationVerdict.EMPIRICALLY_VALIDATED:
+            if (
+                self.is_synthetic
+                or self.empirical_status
+                != EmpiricalValidationStatus.HISTORICAL_MARKET_DATA_EVALUATED
+                or self.leakage_detected
+                or self.holdout_degradation_detected
+                or not self.data_availability.is_empirical_ready
+            ):
+                raise StrategyDataProvenanceError(
+                    "EMPIRICALLY_VALIDATED verdict requires non-synthetic observed empirical "
+                    "readiness, zero leakage, and zero holdout degradation."
+                )
+            if self.missing_evidence_items:
+                raise StrategyValidationError(
+                    "EMPIRICALLY_VALIDATED verdict cannot carry non-empty missing_evidence_items."
+                )
+            if (
+                self.leakage_report is None
+                or not self.leakage_report.passed
+                or self.leakage_report.critical_or_high_count > 0
+            ):
+                raise StrategyValidationError(
+                    "EMPIRICALLY_VALIDATED requires a passing non-None leakage_report."
+                )
+            if not self.holdout_touched or self.holdout_evaluation_count != 1:
+                raise StrategyValidationError(
+                    "EMPIRICALLY_VALIDATED requires holdout_touched=True and "
+                    "holdout_evaluation_count == 1."
+                )
+            for req_dim in (
+                ValidationDimension.HISTORICAL_EMPIRICAL_PERFORMANCE,
+                ValidationDimension.OUT_OF_SAMPLE_PREDICTIVE_VALIDITY,
+                ValidationDimension.STATISTICAL_RELIABILITY,
+                ValidationDimension.OPERATIONAL_READINESS,
+            ):
+                if (
+                    self.dimension_assessments[req_dim].status
+                    != ValidationEvidenceStatus.VERIFIED_PASSED
+                ):
+                    raise StrategyValidationError(
+                        f"EMPIRICALLY_VALIDATED requires {req_dim.value} == VERIFIED_PASSED."
+                    )
+            if (
+                self.deflated_sharpe_probability is None
+                or self.deflated_sharpe_probability < Decimal("0.95")
+            ):
+                raise StrategyValidationError(
+                    "EMPIRICALLY_VALIDATED requires deflated_sharpe_probability >= 0.95."
+                )
+            if (
+                "vs_B1_UNCONDITIONAL_RULE" not in self.by_fdr_q_values
+                or "vs_B2_REGIME_HYSTERESIS_RULE" not in self.by_fdr_q_values
+                or any(q > Decimal("0.05") for q in self.by_fdr_q_values.values())
+            ):
+                raise StrategyValidationError(
+                    "EMPIRICALLY_VALIDATED requires BY FDR q <= 0.05 covering B1 and B2."
+                )
+            if self.var_backtest_result is None or self.es_calibration_result is None:
+                raise StrategyValidationError(
+                    "EMPIRICALLY_VALIDATED requires both var_backtest_result and "
+                    "es_calibration_result."
+                )
+            if (
+                self.friction_sweep_result is None
+                or self.friction_sweep_result.fragile_to_execution_costs
+            ):
+                raise StrategyValidationError(
+                    "EMPIRICALLY_VALIDATED requires non-fragile friction_sweep_result."
+                )
+            if self.fold_positive_fraction is None or self.fold_positive_fraction < Decimal("0.65"):
+                raise StrategyValidationError(
+                    "EMPIRICALLY_VALIDATED requires fold_positive_fraction >= 0.65."
+                )
+        if (
+            self.verdict
+            in (
+                StrategyValidationVerdict.INCONCLUSIVE_INSUFFICIENT_DATA,
+                StrategyValidationVerdict.SYNTHETIC_FIXTURE_ONLY,
+            )
+            and self.empirical_status == EmpiricalValidationStatus.HISTORICAL_MARKET_DATA_EVALUATED
+            and not self.missing_evidence_items
+        ):
+            raise StrategyValidationError(
+                "Inconclusive or synthetic validation verdict must report "
+                "missing_evidence_items or non-evaluated empirical_status."
+            )
+        expected_chk = compute_strategy_validation_report_checksum(self)
+        if self.report_checksum_sha256 != expected_chk:
+            raise StrategyValidationError(
+                "StrategyValidationReport report_checksum_sha256 does not match canonical payload."
+            )
+        return self
+
+
+def compute_strategy_validation_report_checksum(report: StrategyValidationReport) -> str:
+    """Compute canonical SHA-256 checksum over all non-checksum fields of a validation report."""
+    payload = report.model_dump(mode="json")
+    payload.pop("report_checksum_sha256", None)
+    return compute_strategy_sha256(payload)
