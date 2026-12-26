@@ -5,6 +5,7 @@ from __future__ import annotations
 from enum import StrEnum
 
 __all__ = [
+    "CalibrationAvailabilityStatus",
     "EpistemicOriginTag",
     "EvaluationMetricStatus",
     "EvaluationStatus",
@@ -12,6 +13,7 @@ __all__ = [
     "LiquidityAssessmentStatus",
     "MarginAssessmentStatus",
     "MarketContextStatus",
+    "ObjectiveOptimizationDirection",
     "OperatingMode",
     "PayoffRiskProfile",
     "PhysicalDistributionSource",
@@ -186,6 +188,11 @@ class RejectionReasonCode(StrEnum):
     INVALID_EXPIRY_HORIZON = "INVALID_EXPIRY_HORIZON"
     DUPLICATE_CANDIDATE = "DUPLICATE_CANDIDATE"
     RESOURCE_LIMIT_REACHED = "RESOURCE_LIMIT_REACHED"
+    MISSING_REQUIRED_RISK_DATA = "MISSING_REQUIRED_RISK_DATA"
+    INCOMPATIBLE_OBJECTIVE_DOMAIN = "INCOMPATIBLE_OBJECTIVE_DOMAIN"
+    PREEXISTING_PORTFOLIO_BREACH = "PREEXISTING_PORTFOLIO_BREACH"
+    UNAVAILABLE_CALIBRATION_ARTIFACT = "UNAVAILABLE_CALIBRATION_ARTIFACT"
+    SELECTION_CAPACITY_EXCEEDED = "SELECTION_CAPACITY_EXCEEDED"
 
 
 class StrikeSelectionMode(StrEnum):
@@ -279,3 +286,19 @@ class PortfolioBreachTransition(StrEnum):
     REDUCES_EXISTING_BREACH = "REDUCES_EXISTING_BREACH"
     RESOLVED_EXISTING_BREACH = "RESOLVED_EXISTING_BREACH"
     NOT_APPLICABLE = "NOT_APPLICABLE"
+
+
+class CalibrationAvailabilityStatus(StrEnum):
+    """Explicit empirical calibration provenance state for ranking weights."""
+
+    EMPIRICALLY_CALIBRATED = "EMPIRICALLY_CALIBRATED"
+    UNAVAILABLE_PROVISIONAL_EQUAL_WEIGHT = "UNAVAILABLE_PROVISIONAL_EQUAL_WEIGHT"
+    UNAVAILABLE_SINGLE_RATIO_SORT = "UNAVAILABLE_SINGLE_RATIO_SORT"
+    INVALID_OR_UNVERIFIED = "INVALID_OR_UNVERIFIED"
+
+
+class ObjectiveOptimizationDirection(StrEnum):
+    """Optimization direction for a multi-objective ranking criterion."""
+
+    MAXIMIZE = "MAXIMIZE"
+    MINIMIZE = "MINIMIZE"

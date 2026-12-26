@@ -40,6 +40,8 @@ from backtesting.execution.models import (
     FillPricingBreakdown,
     LiquidityEvaluation,
 )
+from backtesting.validation.enums import FoldPartitionRole
+from backtesting.validation.models import ParameterSelectionHistory
 from core.enums import (
     AssetCategory,
     BoundStatus,
@@ -84,6 +86,7 @@ from ml.registry.enums import ModelLifecycleState
 from ml.targets.enums import TargetUnit
 from ml.validation.enums import EmpiricalValidationStatus, ValidationVerdict
 from strategy.enums import (
+    CalibrationAvailabilityStatus,
     EpistemicOriginTag,
     EvaluationMetricStatus,
     EvaluationStatus,
@@ -91,12 +94,14 @@ from strategy.enums import (
     LiquidityAssessmentStatus,
     MarginAssessmentStatus,
     MarketContextStatus,
+    ObjectiveOptimizationDirection,
     OperatingMode,
     PayoffRiskProfile,
     PhysicalDistributionSource,
     PortfolioBreachTransition,
     PortfolioCompatibilityStatus,
     PortfolioConstraintStatus,
+    RecommendationStatus,
     RejectionReasonCode,
     StrategyFamily,
     StrategySupportLevel,
@@ -127,6 +132,8 @@ __all__ = [
     "MAX_MODEL_PROVENANCE_ENTRIES",
     "MAX_STRATEGY_TEXT_LENGTH",
     "STRATEGY_SCHEMA_VERSION",
+    "CalibrationEvidenceSpec",
+    "CandidateEligibilityDecision",
     "CandidateGenerationResult",
     "CapitalAndRiskSummary",
     "CashSecuredPutCollateralSpec",
@@ -140,6 +147,8 @@ __all__ = [
     "MarketContextSnapshot",
     "MeasuredMetricValue",
     "ModelProvenanceSummary",
+    "ObjectiveValueRecord",
+    "ParetoObjectiveVector",
     "PortfolioCapitalMarginImpact",
     "PortfolioExposureSummary",
     "PortfolioImpactAssessment",
@@ -150,6 +159,7 @@ __all__ = [
     "PortfolioTailRiskMethodImpact",
     "ProbabilityMeasureMetadata",
     "ProvenanceAttestation",
+    "RankedStrategyEntry",
     "RankingWeightSpec",
     "RecommendationEligibilityResult",
     "RiskNeutralBenchmarkProxy",
@@ -162,7 +172,10 @@ __all__ = [
     "StrategyGenerationConfig",
     "StrategyLegSpec",
     "StrategyLegTemplate",
+    "StrategyRankingAndSelectionResult",
+    "StrategyRankingConfig",
     "StrategyRejectionRecord",
+    "StrategyScoreBreakdown",
     "StrikeSelectionConfig",
     "VolatilitySurfaceSummary",
     "canonical_strategy_json_dumps",
@@ -5243,4 +5256,1151 @@ class PortfolioImpactBatchResult(BaseModel):
                 raise StrategyDataProvenanceError(
                     f"Assessment '{a.candidate_id}' data_origins missing from batch data_origins."
                 )
+        return self
+
+
+_CANONICAL_RANKING_OBJECTIVE_NAMES: tuple[str, ...] = (
+    "net_roc_norm",
+    "tail_es_norm",
+    "model_uncertainty_norm",
+    "liquidity_drag_norm",
+    "portfolio_es_norm",
+)
+
+_RANKING_WEIGHT_KEYS: tuple[str, ...] = (
+    "w_net_roc",
+    "w_tail_es",
+    "w_model_uncertainty",
+    "w_liquidity_drag",
+    "w_portfolio_es",
+)
+
+
+def _default_equal_weight_spec() -> RankingWeightSpec:
+    eq = Decimal("0.20")
+    return RankingWeightSpec(
+        weight_calibration_id="default_equal_weight_unoptimized",
+        calibration_status=WeightCalibrationStatus.EQUAL_WEIGHT_UNOPTIMIZED,
+        w_net_roc=eq,
+        w_tail_es=eq,
+        w_model_uncertainty=eq,
+        w_liquidity_drag=eq,
+        w_portfolio_es=eq,
+    )
+
+
+class CalibrationEvidenceSpec(BaseModel):
+    """Explicit empirical walk-forward calibration provenance for ranking weights."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    evidence_id: str
+    as_of_utc: datetime
+    selection_history: ParameterSelectionHistory | None = None
+    empirical_status: EmpiricalValidationStatus
+    validation_verdict: ValidationVerdict | None = None
+    eval_partition_role: FoldPartitionRole = FoldPartitionRole.VALIDATION
+    is_synthetic_data: bool = True
+    observed_data_origins: tuple[EpistemicOriginTag, ...]
+    calibrated_weights_reference: Mapping[str, Decimal] = Field(default_factory=_empty_dec_map)
+    notes: tuple[str, ...] = ()
+
+    @field_validator("evidence_id", mode="before")
+    @classmethod
+    def _v_eid(cls, value: object) -> str:
+        return _s_text(value, "evidence_id", max_len=128)
+
+    @field_validator("as_of_utc", mode="before")
+    @classmethod
+    def _v_ts(cls, value: object) -> datetime:
+        return _s_utc(value, "as_of_utc")
+
+    @field_validator("selection_history", mode="before")
+    @classmethod
+    def _v_sel_hist(cls, value: object) -> ParameterSelectionHistory | None:
+        if value is None:
+            return None
+        if isinstance(value, ParameterSelectionHistory):
+            return value
+        if isinstance(value, Mapping):
+            return ParameterSelectionHistory.model_validate(value)
+        raise StrategyValidationError(
+            "selection_history must be a ParameterSelectionHistory instance or None."
+        )
+
+    @field_validator("empirical_status", mode="before")
+    @classmethod
+    def _v_emp(cls, value: object) -> EmpiricalValidationStatus:
+        return _s_enum(value, EmpiricalValidationStatus, "empirical_status")
+
+    @field_validator("validation_verdict", mode="before")
+    @classmethod
+    def _v_verdict(cls, value: object) -> ValidationVerdict | None:
+        if value is None:
+            return None
+        return _s_enum(value, ValidationVerdict, "validation_verdict")
+
+    @field_validator("eval_partition_role", mode="before")
+    @classmethod
+    def _v_role(cls, value: object) -> FoldPartitionRole:
+        return _s_enum(value, FoldPartitionRole, "eval_partition_role")
+
+    @field_validator("is_synthetic_data", mode="before")
+    @classmethod
+    def _v_synth(cls, value: object) -> bool:
+        return _s_bool(value, "is_synthetic_data")
+
+    @field_validator("observed_data_origins", mode="before")
+    @classmethod
+    def _v_origins(cls, value: object) -> tuple[EpistemicOriginTag, ...]:
+        raw = _s_seq(value, "observed_data_origins", max_items=16)
+        if not raw:
+            raise StrategyDataProvenanceError("observed_data_origins cannot be empty.")
+        return tuple(
+            sorted(
+                {_s_enum(x, EpistemicOriginTag, "observed_data_origins") for x in raw},
+                key=lambda o: o.value,
+            )
+        )
+
+    @field_validator("calibrated_weights_reference", mode="before")
+    @classmethod
+    def _v_wref(cls, value: object) -> Mapping[str, Decimal]:
+        return _v_str_dec_mapping(
+            value,
+            "calibrated_weights_reference",
+            non_negative=True,
+            currency_keys=False,
+            max_items=16,
+        )
+
+    @field_serializer("calibrated_weights_reference")
+    def _ser_wref(self, value: Mapping[str, Decimal]) -> dict[str, str]:
+        return {k: str(v) for k, v in value.items()}
+
+    @field_validator("notes", mode="before")
+    @classmethod
+    def _v_notes(cls, value: object) -> tuple[str, ...]:
+        raw = _s_seq(value, "notes", max_items=32)
+        return tuple(_s_text(x, "notes[]", max_len=512) for x in raw)
+
+    @model_validator(mode="after")
+    def _v_cal_ev(self) -> CalibrationEvidenceSpec:
+        object.__setattr__(
+            self,
+            "calibrated_weights_reference",
+            MappingProxyType(dict(self.calibrated_weights_reference)),
+        )
+        has_synth_origin = EpistemicOriginTag.SYNTHETIC_TEST in self.observed_data_origins
+        if has_synth_origin and not self.is_synthetic_data:
+            raise StrategyDataProvenanceError(
+                "SYNTHETIC_TEST origin in observed_data_origins requires is_synthetic_data=True."
+            )
+        if self.is_synthetic_data and (
+            self.empirical_status == EmpiricalValidationStatus.HISTORICAL_MARKET_DATA_EVALUATED
+            or self.validation_verdict == ValidationVerdict.PASS
+        ):
+            raise StrategyDataProvenanceError(
+                "Synthetic CalibrationEvidenceSpec cannot assert HISTORICAL_MARKET_DATA_EVALUATED "
+                "or ValidationVerdict.PASS."
+            )
+        for k, w in self.calibrated_weights_reference.items():
+            if k not in _RANKING_WEIGHT_KEYS:
+                raise StrategyRankingError(
+                    f"Unknown calibrated_weights_reference key '{k}'; "
+                    f"expected subset of {_RANKING_WEIGHT_KEYS}."
+                )
+            if w > _ONE:
+                raise StrategyRankingError(
+                    f"calibrated_weights_reference['{k}'] must lie in [0, 1]; got {w}."
+                )
+        return self
+
+
+class StrategyRankingConfig(BaseModel):
+    """Configuration governing Stage 12.6 gates, Pareto ranking, calibration & selection."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    weight_spec: RankingWeightSpec = Field(default_factory=_default_equal_weight_spec)
+    calibration_evidence: CalibrationEvidenceSpec | None = None
+    allow_provisional_fallback_when_calibration_unavailable: bool = True
+    fail_on_invalid_calibration_evidence: bool = True
+    top_k: int = 5
+    select_only_pareto_efficient: bool = True
+    min_expected_roc: Decimal = _ZERO
+    min_pop_p: Decimal | None = None
+    require_positive_15x_friction_ev: bool = True
+    allow_undefined_risk: bool = False
+    allow_degraded_proxy_evaluation: bool = True
+    require_uniform_evaluation_horizon: bool = True
+    max_evaluation_horizon_days: int | None = None
+    require_portfolio_assessment: bool = False
+    require_portfolio_es_when_assessed: bool = False
+    block_when_preexisting_portfolio_breach: bool = False
+    require_non_synthetic_in_live: bool = True
+    pareto_dominance_tolerance: Decimal = _ZERO
+    utility_tie_tolerance: Decimal = Decimal("1e-12")
+    weight_perturbation_pct: Decimal = Decimal("0.20")
+    low_separation_threshold: Decimal = Decimal("1e-4")
+    max_candidates: int = 5_000
+
+    @field_validator("weight_spec", mode="before")
+    @classmethod
+    def _v_ws(cls, value: object) -> RankingWeightSpec:
+        if isinstance(value, RankingWeightSpec):
+            return value
+        if isinstance(value, Mapping):
+            return RankingWeightSpec.model_validate(value)
+        raise StrategyRankingError("weight_spec must be a RankingWeightSpec instance.")
+
+    @field_validator("calibration_evidence", mode="before")
+    @classmethod
+    def _v_ce(cls, value: object) -> CalibrationEvidenceSpec | None:
+        if value is None:
+            return None
+        if isinstance(value, CalibrationEvidenceSpec):
+            return value
+        if isinstance(value, Mapping):
+            return CalibrationEvidenceSpec.model_validate(value)
+        raise StrategyValidationError(
+            "calibration_evidence must be a CalibrationEvidenceSpec instance or None."
+        )
+
+    @field_validator(
+        "allow_provisional_fallback_when_calibration_unavailable",
+        "fail_on_invalid_calibration_evidence",
+        "select_only_pareto_efficient",
+        "require_positive_15x_friction_ev",
+        "allow_undefined_risk",
+        "allow_degraded_proxy_evaluation",
+        "require_uniform_evaluation_horizon",
+        "require_portfolio_assessment",
+        "require_portfolio_es_when_assessed",
+        "block_when_preexisting_portfolio_breach",
+        "require_non_synthetic_in_live",
+        mode="before",
+    )
+    @classmethod
+    def _v_bools(cls, value: object, info: Any) -> bool:
+        return _s_bool(value, str(info.field_name))
+
+    @field_validator("top_k", mode="before")
+    @classmethod
+    def _v_topk(cls, value: object) -> int:
+        return _s_int(value, "top_k", minimum=1, maximum=100)
+
+    @field_validator("max_evaluation_horizon_days", mode="before")
+    @classmethod
+    def _v_max_h(cls, value: object) -> int | None:
+        if value is None:
+            return None
+        return _s_int(value, "max_evaluation_horizon_days", minimum=1, maximum=3650)
+
+    @field_validator("max_candidates", mode="before")
+    @classmethod
+    def _v_max_c(cls, value: object) -> int:
+        return _s_int(value, "max_candidates", minimum=1, maximum=10_000)
+
+    @field_validator("min_expected_roc", mode="before")
+    @classmethod
+    def _v_min_roc(cls, value: object) -> Decimal:
+        return _s_dec(value, "min_expected_roc")
+
+    @field_validator("min_pop_p", mode="before")
+    @classmethod
+    def _v_min_pop(cls, value: object) -> Decimal | None:
+        if value is None:
+            return None
+        val = _s_dec(value, "min_pop_p")
+        if val < _ZERO or val > _ONE:
+            raise StrategyRankingError(f"min_pop_p must lie in [0, 1]; received {val}.")
+        return val
+
+    @field_validator(
+        "pareto_dominance_tolerance",
+        "utility_tie_tolerance",
+        "low_separation_threshold",
+        mode="before",
+    )
+    @classmethod
+    def _v_tols(cls, value: object, info: Any) -> Decimal:
+        return _s_non_neg_dec(value, str(info.field_name))
+
+    @field_validator("weight_perturbation_pct", mode="before")
+    @classmethod
+    def _v_wpct(cls, value: object) -> Decimal:
+        val = _s_pos_dec(value, "weight_perturbation_pct")
+        if val > Decimal("0.50"):
+            raise StrategyRankingError(
+                f"weight_perturbation_pct must lie in (0, 0.50]; received {val}."
+            )
+        return val
+
+    @model_validator(mode="after")
+    def _v_cfg_bounds(self) -> StrategyRankingConfig:
+        if self.pareto_dominance_tolerance > Decimal("1e-3"):
+            raise StrategyRankingError("pareto_dominance_tolerance cannot exceed Decimal('1e-3').")
+        if self.utility_tie_tolerance > Decimal("1e-3"):
+            raise StrategyRankingError("utility_tie_tolerance cannot exceed Decimal('1e-3').")
+        if self.low_separation_threshold > _ONE:
+            raise StrategyRankingError("low_separation_threshold cannot exceed 1.")
+        return self
+
+
+class ObjectiveValueRecord(BaseModel):
+    """Explicit single-objective measurement, direction, domain & availability trace."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    objective_name: str
+    direction: ObjectiveOptimizationDirection
+    status: EvaluationMetricStatus
+    raw_value: Decimal | None = None
+    normalized_value: Decimal | None = None
+    pareto_coordinate: Decimal | None = None
+    weight: Decimal
+    unit: str
+    comparable: bool
+    note: str
+
+    @field_validator("objective_name", "unit", "note", mode="before")
+    @classmethod
+    def _v_txts(cls, value: object, info: Any) -> str:
+        return _s_text(value, str(info.field_name), max_len=256)
+
+    @field_validator("direction", mode="before")
+    @classmethod
+    def _v_dir(cls, value: object) -> ObjectiveOptimizationDirection:
+        return _s_enum(value, ObjectiveOptimizationDirection, "direction")
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _v_st(cls, value: object) -> EvaluationMetricStatus:
+        return _s_enum(value, EvaluationMetricStatus, "status")
+
+    @field_validator("raw_value", "normalized_value", "pareto_coordinate", mode="before")
+    @classmethod
+    def _v_opt_dec(cls, value: object, info: Any) -> Decimal | None:
+        if value is None:
+            return None
+        return _s_dec(value, str(info.field_name))
+
+    @field_validator("weight", mode="before")
+    @classmethod
+    def _v_w(cls, value: object) -> Decimal:
+        val = _s_non_neg_dec(value, "weight")
+        if val > _ONE:
+            raise StrategyRankingError(f"Objective weight must lie in [0, 1]; got {val}.")
+        return val
+
+    @field_validator("comparable", mode="before")
+    @classmethod
+    def _v_cmp(cls, value: object) -> bool:
+        return _s_bool(value, "comparable")
+
+    @model_validator(mode="after")
+    def _v_obj_invariants(self) -> ObjectiveValueRecord:
+        if self.objective_name not in _CANONICAL_RANKING_OBJECTIVE_NAMES:
+            raise StrategyRankingError(
+                f"Unknown objective_name '{self.objective_name}'; "
+                f"expected one of {_CANONICAL_RANKING_OBJECTIVE_NAMES}."
+            )
+        expected_dir = (
+            ObjectiveOptimizationDirection.MAXIMIZE
+            if self.objective_name == "net_roc_norm"
+            else ObjectiveOptimizationDirection.MINIMIZE
+        )
+        if self.direction != expected_dir:
+            raise StrategyRankingError(
+                f"Objective '{self.objective_name}' requires direction '{expected_dir.value}'; "
+                f"got '{self.direction.value}'."
+            )
+        if self.status in (EvaluationMetricStatus.AVAILABLE, EvaluationMetricStatus.DEGRADED_PROXY):
+            if (
+                self.raw_value is None
+                or self.normalized_value is None
+                or self.pareto_coordinate is None
+            ):
+                raise StrategyRankingError(
+                    f"Available objective '{self.objective_name}' requires raw, normalized, "
+                    "and pareto_coordinate values."
+                )
+            with _isolated_stage125_decimal_context():
+                expected_coord = (
+                    self.normalized_value
+                    if self.direction == ObjectiveOptimizationDirection.MAXIMIZE
+                    else self.normalized_value.copy_negate()
+                )
+                if self.pareto_coordinate != expected_coord:
+                    raise StrategyRankingError(
+                        f"pareto_coordinate mismatch for '{self.objective_name}': "
+                        f"expected {expected_coord}, got {self.pareto_coordinate}."
+                    )
+        elif (
+            self.raw_value is not None
+            or self.normalized_value is not None
+            or self.pareto_coordinate is not None
+        ):
+            raise StrategyRankingError(
+                f"Unavailable objective '{self.objective_name}' must keep raw_value, "
+                "normalized_value, and pareto_coordinate as None."
+            )
+        return self
+
+
+class ParetoObjectiveVector(BaseModel):
+    """Canonical candidate-independent 5-objective dimensionless vector & trace."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    net_roc_norm: Decimal
+    tail_es_norm: Decimal
+    model_uncertainty_norm: Decimal
+    liquidity_drag_norm: Decimal
+    portfolio_es_norm: Decimal
+    portfolio_es_evaluated: bool
+    comparable_domain_key: str
+    objective_records: tuple[ObjectiveValueRecord, ...]
+
+    @field_validator(
+        "net_roc_norm",
+        "tail_es_norm",
+        "model_uncertainty_norm",
+        "liquidity_drag_norm",
+        "portfolio_es_norm",
+        mode="before",
+    )
+    @classmethod
+    def _v_vals(cls, value: object, info: Any) -> Decimal:
+        return _s_dec(value, str(info.field_name))
+
+    @field_validator("portfolio_es_evaluated", mode="before")
+    @classmethod
+    def _v_pe_flag(cls, value: object) -> bool:
+        return _s_bool(value, "portfolio_es_evaluated")
+
+    @field_validator("comparable_domain_key", mode="before")
+    @classmethod
+    def _v_domain_key(cls, value: object) -> str:
+        return _s_text(value, "comparable_domain_key", max_len=256)
+
+    @field_validator("objective_records", mode="before")
+    @classmethod
+    def _v_obj_recs(cls, value: object) -> tuple[ObjectiveValueRecord, ...]:
+        raw = _s_seq(value, "objective_records", max_items=8)
+        out: list[ObjectiveValueRecord] = []
+        for idx, item in enumerate(raw):
+            if isinstance(item, ObjectiveValueRecord):
+                out.append(item)
+            elif isinstance(item, Mapping):
+                out.append(ObjectiveValueRecord.model_validate(item))
+            else:
+                raise StrategyValidationError(
+                    f"objective_records[{idx}] must be an ObjectiveValueRecord instance."
+                )
+        return tuple(out)
+
+    @model_validator(mode="after")
+    def _v_vector_bounds(self) -> ParetoObjectiveVector:
+        if not (Decimal("-1") <= self.net_roc_norm <= Decimal("2")):
+            raise StrategyRankingError("net_roc_norm must lie within [-1, 2].")
+        if not (_ZERO <= self.tail_es_norm <= Decimal("5")):
+            raise StrategyRankingError("tail_es_norm must lie within [0, 5].")
+        if not (_ZERO <= self.model_uncertainty_norm <= Decimal("5")):
+            raise StrategyRankingError("model_uncertainty_norm must lie within [0, 5].")
+        if not (_ZERO <= self.liquidity_drag_norm <= Decimal("2")):
+            raise StrategyRankingError("liquidity_drag_norm must lie within [0, 2].")
+        if not (Decimal("-2") <= self.portfolio_es_norm <= Decimal("5")):
+            raise StrategyRankingError("portfolio_es_norm must lie within [-2, 5].")
+        if not self.portfolio_es_evaluated and self.portfolio_es_norm != _ZERO:
+            raise StrategyRankingError(
+                "Unevaluated portfolio ES objective must report neutral portfolio_es_norm=0."
+            )
+        names = tuple(rec.objective_name for rec in self.objective_records)
+        if names != _CANONICAL_RANKING_OBJECTIVE_NAMES:
+            raise StrategyRankingError(
+                "objective_records must contain the 5 canonical objectives in order."
+            )
+        vec_vals = (
+            self.net_roc_norm,
+            self.tail_es_norm,
+            self.model_uncertainty_norm,
+            self.liquidity_drag_norm,
+        )
+        for rec, vec_v in zip(self.objective_records[:4], vec_vals, strict=True):
+            if rec.status not in (
+                EvaluationMetricStatus.AVAILABLE,
+                EvaluationMetricStatus.DEGRADED_PROXY,
+            ):
+                raise StrategyRankingError(
+                    f"Core objective '{rec.objective_name}' must be AVAILABLE or DEGRADED_PROXY."
+                )
+            if rec.normalized_value != vec_v:
+                raise StrategyRankingError(
+                    f"ParetoObjectiveVector.{rec.objective_name} ({vec_v}) mismatches "
+                    f"objective_records normalized_value ({rec.normalized_value})."
+                )
+        port_rec = self.objective_records[4]
+        port_rec_avail = port_rec.status in (
+            EvaluationMetricStatus.AVAILABLE,
+            EvaluationMetricStatus.DEGRADED_PROXY,
+        )
+        if self.portfolio_es_evaluated != port_rec_avail:
+            raise StrategyRankingError(
+                "portfolio_es_evaluated must match availability of portfolio_es_norm record."
+            )
+        if self.portfolio_es_evaluated and port_rec.normalized_value != self.portfolio_es_norm:
+            raise StrategyRankingError(
+                "portfolio_es_norm mismatches objective_records[4].normalized_value."
+            )
+        if not self.portfolio_es_evaluated and port_rec.normalized_value is not None:
+            raise StrategyRankingError(
+                "Unevaluated portfolio_es_norm record must keep normalized_value=None."
+            )
+        return self
+
+    def maximizing_tuple(self) -> tuple[Decimal, Decimal, Decimal, Decimal, Decimal]:
+        """Return 5D maximization coordinate vector z(c) used by both Pareto & utility."""
+        return (
+            self.net_roc_norm,
+            self.tail_es_norm.copy_negate(),
+            self.model_uncertainty_norm.copy_negate(),
+            self.liquidity_drag_norm.copy_negate(),
+            self.portfolio_es_norm.copy_negate(),
+        )
+
+
+class CandidateEligibilityDecision(BaseModel):
+    """Explicit separation of hard upstream/evaluation eligibility and portfolio compatibility."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    candidate_id: str
+    family: StrategyFamily
+    hard_eligible: bool
+    portfolio_compatible: bool
+    overall_eligible: bool
+    eligibility_reasons: tuple[RejectionReasonCode, ...] = ()
+    portfolio_reasons: tuple[RejectionReasonCode, ...] = ()
+    notes: tuple[str, ...] = ()
+
+    @field_validator("candidate_id", mode="before")
+    @classmethod
+    def _v_cid(cls, value: object) -> str:
+        return _s_text(value, "candidate_id", max_len=256)
+
+    @field_validator("family", mode="before")
+    @classmethod
+    def _v_fam(cls, value: object) -> StrategyFamily:
+        return _s_enum(value, StrategyFamily, "family")
+
+    @field_validator("hard_eligible", "portfolio_compatible", "overall_eligible", mode="before")
+    @classmethod
+    def _v_bools(cls, value: object, info: Any) -> bool:
+        return _s_bool(value, str(info.field_name))
+
+    @field_validator("eligibility_reasons", "portfolio_reasons", mode="before")
+    @classmethod
+    def _v_rejs(cls, value: object, info: Any) -> tuple[RejectionReasonCode, ...]:
+        raw = _s_seq(value, str(info.field_name), max_items=32)
+        seen: set[RejectionReasonCode] = set()
+        out: list[RejectionReasonCode] = []
+        for x in raw:
+            rc = _s_enum(x, RejectionReasonCode, str(info.field_name))
+            if rc not in seen:
+                seen.add(rc)
+                out.append(rc)
+        return tuple(out)
+
+    @field_validator("notes", mode="before")
+    @classmethod
+    def _v_notes(cls, value: object) -> tuple[str, ...]:
+        raw = _s_seq(value, "notes", max_items=64)
+        return tuple(_s_text(x, "notes[]", max_len=512) for x in raw)
+
+    @model_validator(mode="after")
+    def _v_dec(self) -> CandidateEligibilityDecision:
+        if self.overall_eligible != (self.hard_eligible and self.portfolio_compatible):
+            raise StrategyRankingError(
+                "overall_eligible must equal (hard_eligible and portfolio_compatible)."
+            )
+        if not self.hard_eligible and not self.eligibility_reasons:
+            raise StrategyRankingError(
+                "Ineligible candidate with hard_eligible=False requires eligibility_reasons."
+            )
+        if not self.portfolio_compatible and not self.portfolio_reasons:
+            raise StrategyRankingError(
+                "Portfolio-blocked candidate requires non-empty portfolio_reasons."
+            )
+        return self
+
+
+class StrategyScoreBreakdown(BaseModel):
+    """Unified Pareto frontier, utility, calibration & sensitivity breakdown."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    candidate_id: str
+    family: StrategyFamily
+    effective_weight_spec: RankingWeightSpec
+    calibration_availability: CalibrationAvailabilityStatus
+    is_empirically_calibrated: bool
+    is_provisional: bool
+    objectives: ParetoObjectiveVector
+    pareto_front_rank: int
+    is_pareto_efficient: bool
+    dominated_by_ids: tuple[str, ...] = ()
+    dominates_ids: tuple[str, ...] = ()
+    composite_utility: Decimal
+    utility_rank: int
+    weight_sensitivity_rank_spread: int
+    low_rank_separation: bool
+    tie_break_applied: bool = False
+
+    @field_validator("candidate_id", mode="before")
+    @classmethod
+    def _v_cid(cls, value: object) -> str:
+        return _s_text(value, "candidate_id", max_len=256)
+
+    @field_validator("family", mode="before")
+    @classmethod
+    def _v_fam(cls, value: object) -> StrategyFamily:
+        return _s_enum(value, StrategyFamily, "family")
+
+    @field_validator("effective_weight_spec", mode="before")
+    @classmethod
+    def _v_ews(cls, value: object) -> RankingWeightSpec:
+        if isinstance(value, RankingWeightSpec):
+            return value
+        if isinstance(value, Mapping):
+            return RankingWeightSpec.model_validate(value)
+        raise StrategyRankingError("effective_weight_spec must be a RankingWeightSpec.")
+
+    @field_validator("calibration_availability", mode="before")
+    @classmethod
+    def _v_ca(cls, value: object) -> CalibrationAvailabilityStatus:
+        return _s_enum(value, CalibrationAvailabilityStatus, "calibration_availability")
+
+    @field_validator("objectives", mode="before")
+    @classmethod
+    def _v_obj(cls, value: object) -> ParetoObjectiveVector:
+        if isinstance(value, ParetoObjectiveVector):
+            return value
+        if isinstance(value, Mapping):
+            return ParetoObjectiveVector.model_validate(value)
+        raise StrategyValidationError("objectives must be a ParetoObjectiveVector.")
+
+    @field_validator(
+        "is_empirically_calibrated",
+        "is_provisional",
+        "is_pareto_efficient",
+        "low_rank_separation",
+        "tie_break_applied",
+        mode="before",
+    )
+    @classmethod
+    def _v_bools(cls, value: object, info: Any) -> bool:
+        return _s_bool(value, str(info.field_name))
+
+    @field_validator("pareto_front_rank", "utility_rank", mode="before")
+    @classmethod
+    def _v_ranks(cls, value: object, info: Any) -> int:
+        return _s_int(value, str(info.field_name), minimum=1, maximum=1_000_000)
+
+    @field_validator("weight_sensitivity_rank_spread", mode="before")
+    @classmethod
+    def _v_spread(cls, value: object) -> int:
+        return _s_int(value, "weight_sensitivity_rank_spread", minimum=0, maximum=1_000_000)
+
+    @field_validator("dominated_by_ids", "dominates_ids", mode="before")
+    @classmethod
+    def _v_dom_ids(cls, value: object, info: Any) -> tuple[str, ...]:
+        raw = _s_seq(value, str(info.field_name), max_items=10_000)
+        return tuple(_s_text(x, str(info.field_name), max_len=256) for x in raw)
+
+    @field_validator("composite_utility", mode="before")
+    @classmethod
+    def _v_util(cls, value: object) -> Decimal:
+        return _s_dec(value, "composite_utility")
+
+    @model_validator(mode="after")
+    def _v_score_invariants(self) -> StrategyScoreBreakdown:
+        if self.is_empirically_calibrated and self.is_provisional:
+            raise StrategyRankingError(
+                "Score cannot be both empirically calibrated and provisional."
+            )
+        if (
+            self.calibration_availability == CalibrationAvailabilityStatus.EMPIRICALLY_CALIBRATED
+            and (
+                not self.is_empirically_calibrated
+                or self.is_provisional
+                or self.effective_weight_spec.calibration_status
+                != WeightCalibrationStatus.WALK_FORWARD_CALIBRATED
+            )
+        ):
+            raise StrategyRankingError(
+                "EMPIRICALLY_CALIBRATED requires is_empirically_calibrated=True, "
+                "is_provisional=False, and WALK_FORWARD_CALIBRATED weights."
+            )
+        if self.calibration_availability != CalibrationAvailabilityStatus.EMPIRICALLY_CALIBRATED:
+            if self.is_empirically_calibrated or not self.is_provisional:
+                raise StrategyRankingError(
+                    "Non-calibrated score must set is_empirically_calibrated=False and "
+                    "is_provisional=True."
+                )
+            exp_w_status = (
+                WeightCalibrationStatus.SINGLE_RATIO_SORT
+                if self.calibration_availability
+                == CalibrationAvailabilityStatus.UNAVAILABLE_SINGLE_RATIO_SORT
+                else WeightCalibrationStatus.EQUAL_WEIGHT_UNOPTIMIZED
+            )
+            if self.effective_weight_spec.calibration_status != exp_w_status:
+                raise StrategyRankingError(
+                    f"calibration_availability '{self.calibration_availability.value}' requires "
+                    f"weight calibration_status '{exp_w_status.value}'."
+                )
+        if self.is_pareto_efficient != (self.pareto_front_rank == 1):
+            raise StrategyRankingError("is_pareto_efficient must match pareto_front_rank == 1.")
+        if (self.pareto_front_rank == 1) != (len(self.dominated_by_ids) == 0):
+            raise StrategyRankingError(
+                "Front-1 candidates cannot be dominated and higher-front candidates must have "
+                "non-empty dominated_by_ids."
+            )
+        return self
+
+
+class RankedStrategyEntry(BaseModel):
+    """Eligible, scored candidate pairing full upstream artifacts & selection decision."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    candidate: StrategyCandidateSpec
+    evaluation: StrategyEvaluationMetrics
+    portfolio_impact: PortfolioImpactAssessment | None = None
+    eligibility: CandidateEligibilityDecision
+    score: StrategyScoreBreakdown
+    recommendation_status: RecommendationStatus
+    selection_rank: int | None = None
+    overall_eligible_rank: int
+    selection_reason: str
+    exclusion_reason_code: RejectionReasonCode | None = None
+    warnings: tuple[str, ...] = ()
+    research_only: bool = True
+    live_trading_authorized: bool = False
+
+    @field_validator("recommendation_status", mode="before")
+    @classmethod
+    def _v_rs(cls, value: object) -> RecommendationStatus:
+        return _s_enum(value, RecommendationStatus, "recommendation_status")
+
+    @field_validator("selection_rank", mode="before")
+    @classmethod
+    def _v_sr(cls, value: object) -> int | None:
+        if value is None:
+            return None
+        return _s_int(value, "selection_rank", minimum=1, maximum=100)
+
+    @field_validator("overall_eligible_rank", mode="before")
+    @classmethod
+    def _v_oer(cls, value: object) -> int:
+        return _s_int(value, "overall_eligible_rank", minimum=1, maximum=1_000_000)
+
+    @field_validator("selection_reason", mode="before")
+    @classmethod
+    def _v_sreas(cls, value: object) -> str:
+        return _s_text(value, "selection_reason", max_len=512)
+
+    @field_validator("exclusion_reason_code", mode="before")
+    @classmethod
+    def _v_erc(cls, value: object) -> RejectionReasonCode | None:
+        if value is None:
+            return None
+        return _s_enum(value, RejectionReasonCode, "exclusion_reason_code")
+
+    @field_validator("warnings", mode="before")
+    @classmethod
+    def _v_warns(cls, value: object) -> tuple[str, ...]:
+        raw = _s_seq(value, "warnings", max_items=64)
+        return tuple(_s_text(x, "warnings[]", max_len=512) for x in raw)
+
+    @field_validator("research_only", "live_trading_authorized", mode="before")
+    @classmethod
+    def _v_bools(cls, value: object, info: Any) -> bool:
+        return _s_bool(value, str(info.field_name))
+
+    @model_validator(mode="after")
+    def _v_entry_invariants(self) -> RankedStrategyEntry:
+        if self.live_trading_authorized:
+            raise StrategyDataProvenanceError("RankedStrategyEntry never authorizes live trading.")
+        if not self.research_only:
+            raise StrategyDataProvenanceError("RankedStrategyEntry must keep research_only=True.")
+        cid = self.candidate.candidate_id
+        if (
+            self.evaluation.candidate_id != cid
+            or self.eligibility.candidate_id != cid
+            or self.score.candidate_id != cid
+            or (self.portfolio_impact is not None and self.portfolio_impact.candidate_id != cid)
+        ):
+            raise StrategyRankingError(f"RankedStrategyEntry candidate_id mismatch around '{cid}'.")
+        fam = self.candidate.family
+        if (
+            self.evaluation.family != fam
+            or self.eligibility.family != fam
+            or self.score.family != fam
+            or (self.portfolio_impact is not None and self.portfolio_impact.family != fam)
+        ):
+            raise StrategyRankingError(f"RankedStrategyEntry family mismatch around '{cid}'.")
+        if not self.eligibility.overall_eligible:
+            raise StrategyRankingError(
+                f"Ineligible candidate '{cid}' cannot appear in RankedStrategyEntry."
+            )
+        if self.recommendation_status not in (
+            RecommendationStatus.RECOMMENDED_ANALYTICAL,
+            RecommendationStatus.ALTERNATIVE_ELIGIBLE,
+        ):
+            raise StrategyRankingError(
+                f"Eligible RankedStrategyEntry '{cid}' cannot carry status "
+                f"'{self.recommendation_status.value}'."
+            )
+        if self.recommendation_status == RecommendationStatus.RECOMMENDED_ANALYTICAL:
+            if self.selection_rank is None:
+                raise StrategyRankingError(
+                    "RECOMMENDED_ANALYTICAL entry requires non-None selection_rank."
+                )
+            if self.exclusion_reason_code is not None:
+                raise StrategyRankingError(
+                    "RECOMMENDED_ANALYTICAL entry cannot carry exclusion_reason_code."
+                )
+        elif self.selection_rank is not None:
+            raise StrategyRankingError(
+                f"Non-selected status '{self.recommendation_status.value}' must keep "
+                "selection_rank=None."
+            )
+        return self
+
+
+class StrategyRankingAndSelectionResult(BaseModel):
+    """Authoritative, deterministic Stage 12.6 ranking and selection output (research-only)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    ranking_id: str
+    as_of_utc: datetime
+    operating_mode: OperatingMode
+    market_context_id: str
+    market_context_checksum_sha256: str
+    ranking_config_checksum_sha256: str
+    result_checksum_sha256: str
+    effective_weight_spec: RankingWeightSpec
+    calibration_availability: CalibrationAvailabilityStatus
+    is_empirically_calibrated: bool
+    is_provisional: bool
+    calibration_disclosure: str
+    portfolio_assessed: bool
+    total_candidates_input: int
+    eligible_count: int
+    pareto_front_1_count: int
+    selected_count: int
+    rejected_count: int
+    selected: tuple[RankedStrategyEntry, ...] = ()
+    alternatives: tuple[RankedStrategyEntry, ...] = ()
+    ranked_entries: tuple[RankedStrategyEntry, ...] = ()
+    eligibility_decisions: tuple[CandidateEligibilityDecision, ...] = ()
+    rejections: tuple[StrategyRejectionRecord, ...] = ()
+    prior_rejections: tuple[StrategyRejectionRecord, ...] = ()
+    frontiers: tuple[tuple[str, ...], ...] = ()
+    data_origins: tuple[EpistemicOriginTag, ...]
+    is_synthetic: bool
+    warnings: tuple[str, ...] = ()
+    assumptions_notes: tuple[str, ...] = ()
+    research_only: bool = True
+    live_trading_authorized: bool = False
+
+    @field_validator("ranking_id", "market_context_id", "calibration_disclosure", mode="before")
+    @classmethod
+    def _v_txts(cls, value: object, info: Any) -> str:
+        return _s_text(value, str(info.field_name), max_len=512)
+
+    @field_validator("as_of_utc", mode="before")
+    @classmethod
+    def _v_ts(cls, value: object) -> datetime:
+        return _s_utc(value, "as_of_utc")
+
+    @field_validator("operating_mode", mode="before")
+    @classmethod
+    def _v_mode(cls, value: object) -> OperatingMode:
+        return _s_enum(value, OperatingMode, "operating_mode")
+
+    @field_validator(
+        "market_context_checksum_sha256",
+        "ranking_config_checksum_sha256",
+        "result_checksum_sha256",
+        mode="before",
+    )
+    @classmethod
+    def _v_shas(cls, value: object, info: Any) -> str:
+        return _s_sha256(value, str(info.field_name))
+
+    @field_validator("effective_weight_spec", mode="before")
+    @classmethod
+    def _v_ews(cls, value: object) -> RankingWeightSpec:
+        if isinstance(value, RankingWeightSpec):
+            return value
+        if isinstance(value, Mapping):
+            return RankingWeightSpec.model_validate(value)
+        raise StrategyRankingError("effective_weight_spec must be a RankingWeightSpec.")
+
+    @field_validator("calibration_availability", mode="before")
+    @classmethod
+    def _v_ca(cls, value: object) -> CalibrationAvailabilityStatus:
+        return _s_enum(value, CalibrationAvailabilityStatus, "calibration_availability")
+
+    @field_validator(
+        "is_empirically_calibrated",
+        "is_provisional",
+        "portfolio_assessed",
+        "is_synthetic",
+        "research_only",
+        "live_trading_authorized",
+        mode="before",
+    )
+    @classmethod
+    def _v_bools(cls, value: object, info: Any) -> bool:
+        return _s_bool(value, str(info.field_name))
+
+    @field_validator(
+        "total_candidates_input",
+        "eligible_count",
+        "pareto_front_1_count",
+        "selected_count",
+        "rejected_count",
+        mode="before",
+    )
+    @classmethod
+    def _v_counts(cls, value: object, info: Any) -> int:
+        return _s_int(value, str(info.field_name), minimum=0, maximum=1_000_000)
+
+    @field_validator("selected", "alternatives", "ranked_entries", mode="before")
+    @classmethod
+    def _v_entries(cls, value: object, info: Any) -> tuple[RankedStrategyEntry, ...]:
+        raw = _s_seq(value, str(info.field_name), max_items=10_000)
+        out: list[RankedStrategyEntry] = []
+        for idx, item in enumerate(raw):
+            if isinstance(item, RankedStrategyEntry):
+                out.append(item)
+            elif isinstance(item, Mapping):
+                out.append(RankedStrategyEntry.model_validate(item))
+            else:
+                raise StrategyValidationError(
+                    f"{info.field_name}[{idx}] must be RankedStrategyEntry."
+                )
+        return tuple(out)
+
+    @field_validator("eligibility_decisions", mode="before")
+    @classmethod
+    def _v_eligs(cls, value: object) -> tuple[CandidateEligibilityDecision, ...]:
+        raw = _s_seq(value, "eligibility_decisions", max_items=10_000)
+        out: list[CandidateEligibilityDecision] = []
+        for idx, item in enumerate(raw):
+            if isinstance(item, CandidateEligibilityDecision):
+                out.append(item)
+            elif isinstance(item, Mapping):
+                out.append(CandidateEligibilityDecision.model_validate(item))
+            else:
+                raise StrategyValidationError(
+                    f"eligibility_decisions[{idx}] must be CandidateEligibilityDecision."
+                )
+        return tuple(out)
+
+    @field_validator("rejections", "prior_rejections", mode="before")
+    @classmethod
+    def _v_rejs(cls, value: object, info: Any) -> tuple[StrategyRejectionRecord, ...]:
+        raw = _s_seq(value, str(info.field_name), max_items=50_000)
+        out: list[StrategyRejectionRecord] = []
+        for idx, item in enumerate(raw):
+            if isinstance(item, StrategyRejectionRecord):
+                out.append(item)
+            elif isinstance(item, Mapping):
+                out.append(StrategyRejectionRecord.model_validate(item))
+            else:
+                raise StrategyValidationError(
+                    f"{info.field_name}[{idx}] must be StrategyRejectionRecord."
+                )
+        return tuple(out)
+
+    @field_validator("frontiers", mode="before")
+    @classmethod
+    def _v_frontiers(cls, value: object) -> tuple[tuple[str, ...], ...]:
+        raw = _s_seq(value, "frontiers", max_items=10_000)
+        out: list[tuple[str, ...]] = []
+        for idx, front in enumerate(raw):
+            raw_ids = _s_seq(front, f"frontiers[{idx}]", max_items=10_000)
+            if not raw_ids:
+                raise StrategyRankingError(f"frontiers[{idx}] cannot be empty.")
+            out.append(tuple(_s_text(cid, f"frontiers[{idx}][]", max_len=256) for cid in raw_ids))
+        return tuple(out)
+
+    @field_validator("data_origins", mode="before")
+    @classmethod
+    def _v_origins(cls, value: object) -> tuple[EpistemicOriginTag, ...]:
+        raw = _s_seq(value, "data_origins", max_items=16)
+        if not raw:
+            raise StrategyDataProvenanceError("data_origins cannot be empty.")
+        return tuple(
+            sorted(
+                {_s_enum(x, EpistemicOriginTag, "data_origins") for x in raw},
+                key=lambda o: o.value,
+            )
+        )
+
+    @field_validator("warnings", "assumptions_notes", mode="before")
+    @classmethod
+    def _v_strs(cls, value: object, info: Any) -> tuple[str, ...]:
+        raw = _s_seq(value, str(info.field_name), max_items=128)
+        return tuple(_s_text(x, str(info.field_name), max_len=512) for x in raw)
+
+    @model_validator(mode="after")
+    def _v_result_invariants(self) -> StrategyRankingAndSelectionResult:
+        if self.live_trading_authorized:
+            raise StrategyDataProvenanceError(
+                "StrategyRankingAndSelectionResult never authorizes live trading."
+            )
+        if not self.research_only:
+            raise StrategyDataProvenanceError(
+                "StrategyRankingAndSelectionResult must keep research_only=True."
+            )
+        if self.is_empirically_calibrated and self.is_provisional:
+            raise StrategyRankingError(
+                "Result cannot be both empirically calibrated and provisional."
+            )
+        if (
+            self.calibration_availability == CalibrationAvailabilityStatus.EMPIRICALLY_CALIBRATED
+            and (
+                not self.is_empirically_calibrated
+                or self.is_provisional
+                or self.effective_weight_spec.calibration_status
+                != WeightCalibrationStatus.WALK_FORWARD_CALIBRATED
+            )
+        ):
+            raise StrategyRankingError(
+                "EMPIRICALLY_CALIBRATED status requires is_empirically_calibrated=True, "
+                "is_provisional=False, and WALK_FORWARD_CALIBRATED weights."
+            )
+        if self.calibration_availability != CalibrationAvailabilityStatus.EMPIRICALLY_CALIBRATED:
+            if self.is_empirically_calibrated or not self.is_provisional:
+                raise StrategyRankingError(
+                    "Non-calibrated result must set is_empirically_calibrated=False and "
+                    "is_provisional=True."
+                )
+            exp_w_status = (
+                WeightCalibrationStatus.SINGLE_RATIO_SORT
+                if self.calibration_availability
+                == CalibrationAvailabilityStatus.UNAVAILABLE_SINGLE_RATIO_SORT
+                else WeightCalibrationStatus.EQUAL_WEIGHT_UNOPTIMIZED
+            )
+            if self.effective_weight_spec.calibration_status != exp_w_status:
+                raise StrategyRankingError(
+                    f"calibration_availability '{self.calibration_availability.value}' requires "
+                    f"weight calibration_status '{exp_w_status.value}'."
+                )
+        if self.eligible_count != len(self.ranked_entries):
+            raise StrategyRankingError("eligible_count must match len(ranked_entries).")
+        if self.selected_count != len(self.selected):
+            raise StrategyRankingError("selected_count must match len(selected).")
+        if self.rejected_count != len(self.rejections):
+            raise StrategyRankingError("rejected_count must match len(rejections).")
+        if (
+            self.total_candidates_input != len(self.eligibility_decisions)
+            or self.total_candidates_input != self.eligible_count + self.rejected_count
+        ):
+            raise StrategyRankingError(
+                "total_candidates_input must equal len(eligibility_decisions) and "
+                "eligible_count + rejected_count."
+            )
+        if self.ranked_entries != (*self.selected, *self.alternatives):
+            raise StrategyRankingError(
+                "ranked_entries must equal selected followed by alternatives."
+            )
+        ranked_cids = [e.candidate.candidate_id for e in self.ranked_entries]
+        if len(set(ranked_cids)) != len(ranked_cids):
+            raise StrategyRankingError("Duplicate candidate_id in ranked_entries.")
+        result_origins = set(self.data_origins)
+        has_synth = EpistemicOriginTag.SYNTHETIC_TEST in result_origins
+        for e in self.ranked_entries:
+            if (
+                e.score.effective_weight_spec != self.effective_weight_spec
+                or e.score.calibration_availability != self.calibration_availability
+            ):
+                raise StrategyRankingError(
+                    f"Entry '{e.candidate.candidate_id}' score weights/calibration mismatch result."
+                )
+            if (
+                e.evaluation.as_of_utc != self.as_of_utc
+                or e.evaluation.market_context_id != self.market_context_id
+                or e.evaluation.market_context_checksum_sha256
+                != self.market_context_checksum_sha256
+            ):
+                raise StrategyContextError(
+                    f"Entry '{e.candidate.candidate_id}' evaluation context mismatches result."
+                )
+            if not set(e.candidate.data_origins).issubset(result_origins) or not set(
+                e.evaluation.data_origins
+            ).issubset(result_origins):
+                raise StrategyDataProvenanceError(
+                    f"Entry '{e.candidate.candidate_id}' data_origins missing from result."
+                )
+            if e.candidate.is_synthetic or e.evaluation.is_synthetic:
+                has_synth = True
+            if e.portfolio_impact is not None:
+                p_imp = e.portfolio_impact
+                if (
+                    p_imp.as_of_utc != self.as_of_utc
+                    or p_imp.market_context_id != self.market_context_id
+                    or p_imp.market_context_checksum_sha256 != self.market_context_checksum_sha256
+                ):
+                    raise StrategyContextError(
+                        f"Entry '{e.candidate.candidate_id}' portfolio assessment context "
+                        "mismatches result."
+                    )
+                if not set(p_imp.data_origins).issubset(result_origins):
+                    raise StrategyDataProvenanceError(
+                        f"Entry '{e.candidate.candidate_id}' portfolio origins missing from result."
+                    )
+                if p_imp.is_synthetic:
+                    has_synth = True
+        if has_synth and not self.is_synthetic:
+            raise StrategyDataProvenanceError(
+                "Synthetic origin/entry provenance requires result is_synthetic=True."
+            )
+        for idx, sel in enumerate(self.selected, start=1):
+            if sel.recommendation_status != RecommendationStatus.RECOMMENDED_ANALYTICAL:
+                raise StrategyRankingError(
+                    "All selected entries must carry RECOMMENDED_ANALYTICAL status."
+                )
+            if sel.selection_rank != idx:
+                raise StrategyRankingError(
+                    f"selected[{idx - 1}].selection_rank expected {idx}, got {sel.selection_rank}."
+                )
+        for alt in self.alternatives:
+            if alt.recommendation_status == RecommendationStatus.RECOMMENDED_ANALYTICAL:
+                raise StrategyRankingError(
+                    "alternatives cannot carry RECOMMENDED_ANALYTICAL status."
+                )
+        flattened_frontiers = [cid for f in self.frontiers for cid in f]
+        if len(set(flattened_frontiers)) != len(flattened_frontiers):
+            raise StrategyRankingError("Duplicate candidate_id across Pareto frontiers.")
+        if set(flattened_frontiers) != set(ranked_cids):
+            raise StrategyRankingError(
+                "Pareto frontiers must partition the exact set of ranked eligible candidates."
+            )
+        exp_f1 = len(self.frontiers[0]) if self.frontiers else 0
+        if self.pareto_front_1_count != exp_f1:
+            raise StrategyRankingError(
+                "pareto_front_1_count must equal cardinality of the first Pareto frontier."
+            )
+        if self.operating_mode == OperatingMode.LIVE_ANALYTICAL and self.is_synthetic:
+            raise StrategyDataProvenanceError(
+                "LIVE_ANALYTICAL ranking result cannot contain synthetic data."
+            )
         return self

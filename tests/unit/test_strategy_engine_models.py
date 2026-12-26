@@ -36,12 +36,16 @@ from ml.registry.enums import ModelLifecycleState
 from ml.targets.enums import TargetUnit
 from ml.validation.enums import EmpiricalValidationStatus, ValidationVerdict
 from strategy.enums import (
+    CalibrationAvailabilityStatus as StrategyCalibrationAvailabilityStatus,
+)
+from strategy.enums import (
     EpistemicOriginTag,
     EvaluationMetricStatus,
     EvaluationStatus,
     LiquidityAssessmentStatus,
     MarginAssessmentStatus,
     MarketContextStatus,
+    ObjectiveOptimizationDirection,
     OperatingMode,
     PayoffRiskProfile,
     PhysicalDistributionSource,
@@ -265,6 +269,7 @@ def test_package_root_exports_deferred_until_stage_12_8() -> None:
 
 def test_enums_serialization_and_completeness() -> None:
     enum_classes = [
+        StrategyCalibrationAvailabilityStatus,
         OperatingMode,
         StrategyFamily,
         StrategySupportLevel,
@@ -289,6 +294,7 @@ def test_enums_serialization_and_completeness() -> None:
         for m in members:
             assert m.value == str(m)
             assert m.value == m.value.upper()
+    assert [m.value for m in ObjectiveOptimizationDirection] == ["MAXIMIZE", "MINIMIZE"]
     assert StrategyFamily.LONG_STRADDLE.value == "LONG_STRADDLE"
     assert OperatingMode.LIVE_ANALYTICAL.value == "LIVE_ANALYTICAL"
 
