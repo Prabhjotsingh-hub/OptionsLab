@@ -9,8 +9,8 @@ import io
 import json
 import zipfile
 import zlib
-from collections.abc import Mapping, Sequence
-from datetime import UTC, date, datetime, time
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType
@@ -19,14 +19,18 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict
 
-from core.enums import ExerciseStyle, SettlementType
+from core.enums import ExerciseStyle, OptionType, SettlementType
 from market_data.foundation._common import (
+    coerce_nonneg_decimal_field,
+    coerce_pos_decimal_field,
     compute_bytes_sha256,
     load_upstox_instruments_json,
+    validate_bounded_text,
     validate_dataset_version,
     validate_safe_file_path,
     validate_strict_bool,
     validate_strict_date_field,
+    validate_strict_int,
 )
 from market_data.foundation.enums import (
     FormatSupportStatus,
@@ -93,19 +97,34 @@ from market_data.historical.quotes import (
     HistoricalPriceBar,
     HistoricalUnderlyingObservation,
 )
-from market_data.instruments import CanonicalInstrumentRecord, InstrumentKind
+from market_data.instruments import CanonicalInstrumentRecord, InstrumentKind, InstrumentStatus
 
 __all__ = [
+    "LEGACY_NSE_CM_REQUIRED_HEADERS",
+    "NSE_EQUITY_MASTER_REQUIRED_HEADERS",
+    "NSE_INDICES_DAILY_REQUIRED_HEADERS",
+    "UDIFF_NSE_CM_REQUIRED_HEADERS",
     "BhavcopyAdapterOutput",
     "CircularReferenceBundleOutput",
+    "CmEquityAdapterOutput",
+    "FoMktLotEntry",
+    "FoMktLotsAdapterOutput",
+    "IndicesDailyAdapterOutput",
+    "NseEquityMasterEntry",
     "SourceFormatCapability",
     "UpstoxBodAdapterOutput",
+    "derive_historical_contracts_from_bhavcopy",
+    "filter_bhavcopy_csv_text",
     "list_source_format_support",
     "parse_canonical_circular_reference_bundle",
     "parse_canonical_equity_eod_bundle",
     "parse_canonical_india_vix_bundle",
     "parse_canonical_risk_free_rate_bundle",
     "parse_legacy_fo_bhavcopy_adapter",
+    "parse_nse_cm_equity_eod_adapter",
+    "parse_nse_equity_master_adapter",
+    "parse_nse_fo_mktlots_adapter",
+    "parse_nse_indices_daily_adapter",
     "parse_raw_india_vix_csv",
     "parse_raw_nse_circular_csv",
     "parse_raw_nse_equity_eod_csv",
@@ -116,6 +135,158 @@ __all__ = [
 
 _IST = ZoneInfo("Asia/Kolkata")
 _DEFAULT_NSE_EOD_AVAILABLE_IST = time(18, 30, 0)
+_DEFAULT_CLOSE_IST = time(15, 30, 0)
+
+LEGACY_NSE_CM_REQUIRED_HEADERS: frozenset[str] = frozenset(
+    {
+        "SYMBOL",
+        "SERIES",
+        "OPEN",
+        "HIGH",
+        "LOW",
+        "CLOSE",
+        "LAST",
+        "PREVCLOSE",
+        "TOTTRDQTY",
+        "TOTTRDVAL",
+        "TIMESTAMP",
+        "TOTALTRADES",
+        "ISIN",
+    }
+)
+
+UDIFF_NSE_CM_REQUIRED_HEADERS: frozenset[str] = frozenset(
+    {
+        "TradDt",
+        "BizDt",
+        "Sgmt",
+        "Src",
+        "FinInstrmTp",
+        "ISIN",
+        "TckrSymb",
+        "SctySrs",
+        "OpnPric",
+        "HghPric",
+        "LwPric",
+        "ClsPric",
+        "TtlTradgVol",
+    }
+)
+
+NSE_INDICES_DAILY_REQUIRED_HEADERS: frozenset[str] = frozenset(
+    {
+        "Index Name",
+        "Index Date",
+        "Open Index Value",
+        "High Index Value",
+        "Low Index Value",
+        "Closing Index Value",
+        "Volume",
+    }
+)
+
+NSE_EQUITY_MASTER_REQUIRED_HEADERS: frozenset[str] = frozenset(
+    {
+        "SYMBOL",
+        "NAME OF COMPANY",
+        "SERIES",
+        "DATE OF LISTING",
+        "PAID UP VALUE",
+        "MARKET LOT",
+        "ISIN NUMBER",
+        "FACE VALUE",
+    }
+)
+
+_NSE_INDEX_OPTION_SYMBOLS: frozenset[str] = frozenset(
+    {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "INDIAVIX"}
+)
+
+_CANONICAL_INDEX_NAME_MAP: Mapping[str, str] = {
+    "NIFTY 50": "NIFTY",
+    "NIFTY BANK": "BANKNIFTY",
+    "NIFTY FINANCIAL SERVICES": "FINNIFTY",
+    "NIFTY MIDCAP SELECT": "MIDCPNIFTY",
+    "NIFTY NEXT 50": "NIFTYNXT50",
+    "INDIA VIX": "INDIAVIX",
+}
+
+_MONTH_ABBR_NUM: Mapping[str, int] = {
+    "JAN": 1,
+    "FEB": 2,
+    "MAR": 3,
+    "APR": 4,
+    "MAY": 5,
+    "JUN": 6,
+    "JUL": 7,
+    "AUG": 8,
+    "SEP": 9,
+    "OCT": 10,
+    "NOV": 11,
+    "DEC": 12,
+}
+
+
+class CmEquityAdapterOutput(BaseModel):
+    """Normalized records parsed from verified NSE CM Legacy or UDiFF EOD Bhavcopy."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    source_format: SourceFormatKind
+    source_filename: str
+    total_data_rows: int
+    matched_rows: int
+    skipped_rows: int
+    records: tuple[EquityIndexEodRecord, ...]
+
+
+class IndicesDailyAdapterOutput(BaseModel):
+    """Normalized NSE daily index OHLC + India VIX records parsed from `ind_close_all`."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    source_filename: str
+    trade_date: date
+    total_data_rows: int
+    index_records: tuple[EquityIndexEodRecord, ...]
+    india_vix_observations: tuple[IndiaVixObservation, ...]
+
+
+class FoMktLotEntry(BaseModel):
+    """Single parsed row from official NSE `fo_mktlots.csv`."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    section: str
+    underlying_name: str
+    symbol: str
+    month_lots: Mapping[str, int]
+
+
+class FoMktLotsAdapterOutput(BaseModel):
+    """Parsed `fo_mktlots.csv` matrix plus effective-dated `LotSizeHistoryRecord`s."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    source_filename: str
+    month_columns: tuple[str, ...]
+    entries: tuple[FoMktLotEntry, ...]
+    lot_size_records: tuple[LotSizeHistoryRecord, ...]
+
+
+class NseEquityMasterEntry(BaseModel):
+    """Single parsed row from official NSE `EQUITY_L.csv`."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    symbol: str
+    company_name: str
+    series: str
+    date_of_listing: date
+    paid_up_value: Decimal
+    market_lot: int
+    isin: str
+    face_value: Decimal
 
 
 class SourceFormatCapability(BaseModel):
@@ -198,11 +369,58 @@ def list_source_format_support() -> tuple[SourceFormatCapability, ...]:
             ),
         ),
         SourceFormatCapability(
+            source_format=SourceFormatKind.NSE_CM_EOD_LEGACY_CSV,
+            dataset_kind=FoundationDatasetKind.EQUITY_INDEX_EOD,
+            support_status=FormatSupportStatus.VERIFIED_SUPPORTED,
+            verified_sample_in_repo="data/historical_nse/sources/bhavcopy_cm/cm_2022-03-31_legacy.csv.zip",
+            blocker_or_notes="Verified Legacy pre-July-2024 CM Bhavcopy (unadjusted OHLCV + ISIN).",
+        ),
+        SourceFormatCapability(
+            source_format=SourceFormatKind.NSE_CM_EOD_UDIFF_CSV,
+            dataset_kind=FoundationDatasetKind.EQUITY_INDEX_EOD,
+            support_status=FormatSupportStatus.VERIFIED_SUPPORTED,
+            verified_sample_in_repo="data/historical_nse/sources/bhavcopy_cm/cm_2025-03-27_udiff.csv.zip",
+            blocker_or_notes="Verified UDiFF post-July-2024 CM Bhavcopy (unadjusted OHLCV + ISIN).",
+        ),
+        SourceFormatCapability(
+            source_format=SourceFormatKind.NSE_INDICES_DAILY_CSV,
+            dataset_kind=FoundationDatasetKind.INDIA_VIX,
+            support_status=FormatSupportStatus.VERIFIED_SUPPORTED,
+            verified_sample_in_repo="data/historical_nse/sources/indices/ind_close_all_2025-03-27.csv",
+            blocker_or_notes=(
+                "Verified NSE ind_close_all CSV covering Nifty indices & India VIX "
+                "('-' sentinel allowed strictly for missing non-tradable index Volume)."
+            ),
+        ),
+        SourceFormatCapability(
+            source_format=SourceFormatKind.NSE_FO_MKTLOTS_CSV,
+            dataset_kind=FoundationDatasetKind.LOT_SIZE_HISTORY,
+            support_status=FormatSupportStatus.VERIFIED_SUPPORTED,
+            verified_sample_in_repo="data/historical_nse/sources/reference/fo_mktlots.csv",
+            blocker_or_notes="Verified NSE fo_mktlots.csv multi-month contract lot-size matrix.",
+        ),
+        SourceFormatCapability(
+            source_format=SourceFormatKind.NSE_EQUITY_MASTER_CSV,
+            dataset_kind=FoundationDatasetKind.INSTRUMENT_MASTER,
+            support_status=FormatSupportStatus.VERIFIED_SUPPORTED,
+            verified_sample_in_repo="data/historical_nse/sources/reference/EQUITY_L.csv",
+            blocker_or_notes="Verified NSE EQUITY_L.csv ISIN & listing-date master table.",
+        ),
+        SourceFormatCapability(
+            source_format=SourceFormatKind.NSE_CIRCULAR_PDF,
+            dataset_kind=FoundationDatasetKind.TRANSACTION_FEE_SCHEDULE,
+            support_status=FormatSupportStatus.VERIFIED_SUPPORTED,
+            verified_sample_in_repo="data/historical_nse/sources/reference/FAOP68685.pdf",
+            blocker_or_notes=(
+                "Official NSE PDF circular archived & hashed; rules projected into bundles."
+            ),
+        ),
+        SourceFormatCapability(
             source_format=SourceFormatKind.UPSTOX_BOD_JSON,
             dataset_kind=FoundationDatasetKind.INSTRUMENT_MASTER,
             support_status=FormatSupportStatus.VERIFIED_SUPPORTED,
             verified_sample_in_repo="tests/fixtures/market_data/upstox_nse_bod_sample.json",
-            blocker_or_notes="Verified against inspected repository BOD JSON fixture.",
+            blocker_or_notes="Verified against inspected repository BOD JSON & NSE.json.gz.",
         ),
         SourceFormatCapability(
             source_format=SourceFormatKind.CANONICAL_JSON_BUNDLE,
@@ -219,7 +437,8 @@ def list_source_format_support() -> tuple[SourceFormatCapability, ...]:
             support_status=FormatSupportStatus.BLOCKED_MISSING_OFFICIAL_SAMPLE,
             verified_sample_in_repo=None,
             blocker_or_notes=(
-                "Blocked: no inspected official NSE CM Equity/Index EOD CSV sample in repository."
+                "Deprecated unverified tag kept blocked; use NSE_CM_EOD_LEGACY_CSV or "
+                "NSE_CM_EOD_UDIFF_CSV."
             ),
         ),
         SourceFormatCapability(
@@ -227,9 +446,7 @@ def list_source_format_support() -> tuple[SourceFormatCapability, ...]:
             dataset_kind=FoundationDatasetKind.INDIA_VIX,
             support_status=FormatSupportStatus.BLOCKED_MISSING_OFFICIAL_SAMPLE,
             verified_sample_in_repo=None,
-            blocker_or_notes=(
-                "Blocked: no inspected official NiftyIndices/NSE India VIX CSV sample in repo."
-            ),
+            blocker_or_notes=("Deprecated unverified tag kept blocked; use NSE_INDICES_DAILY_CSV."),
         ),
         SourceFormatCapability(
             source_format=SourceFormatKind.RBI_FBIL_RATE_UNVERIFIED,
@@ -237,7 +454,8 @@ def list_source_format_support() -> tuple[SourceFormatCapability, ...]:
             support_status=FormatSupportStatus.BLOCKED_MISSING_OFFICIAL_SAMPLE,
             verified_sample_in_repo=None,
             blocker_or_notes=(
-                "Blocked: no inspected official RBI DBIE or FBIL rate CSV sample in repository."
+                "Blocked: dbie.rbi.org.in TLS mismatch, data.rbi.org.in Angular/SAP SPA, "
+                "rbi.org.in WSS WebForm postback, and fbil.org.in interactive UI."
             ),
         ),
         SourceFormatCapability(
@@ -246,7 +464,8 @@ def list_source_format_support() -> tuple[SourceFormatCapability, ...]:
             support_status=FormatSupportStatus.BLOCKED_MISSING_OFFICIAL_SAMPLE,
             verified_sample_in_repo=None,
             blocker_or_notes=(
-                "Blocked: no inspected official NSE circular / fo_mktlots raw file in repository."
+                "Unverified arbitrary circular CSV remains blocked; use NSE_FO_MKTLOTS_CSV "
+                "or CANONICAL_JSON_BUNDLE."
             ),
         ),
     )
@@ -324,6 +543,211 @@ def _default_nse_eod_available_utc(obs_ts_utc: datetime) -> datetime:
     return datetime.combine(ist_date, _DEFAULT_NSE_EOD_AVAILABLE_IST, tzinfo=_IST).astimezone(UTC)
 
 
+def _parse_nse_dd_mmm_yyyy(raw: object, field_name: str) -> date:
+    s = validate_bounded_text(raw, field_name, max_length=32).upper()
+    parts = s.split("-")
+    if len(parts) != 3:
+        raise FoundationValidationError(f"Invalid DD-MMM-YYYY {field_name}: '{raw}'.")
+    mon = _MONTH_ABBR_NUM.get(parts[1])
+    if mon is None:
+        raise FoundationValidationError(f"Invalid month abbreviation in {field_name}: '{raw}'.")
+    try:
+        return date(int(parts[2]), mon, int(parts[0]))
+    except ValueError as exc:
+        raise FoundationValidationError(f"Invalid {field_name} date '{raw}': {exc}") from exc
+
+
+def _parse_nse_dd_mm_yyyy(raw: object, field_name: str) -> date:
+    s = validate_bounded_text(raw, field_name, max_length=32)
+    parts = s.split("-")
+    if len(parts) != 3:
+        raise FoundationValidationError(f"Invalid DD-MM-YYYY {field_name}: '{raw}'.")
+    try:
+        return date(int(parts[2]), int(parts[1]), int(parts[0]))
+    except ValueError as exc:
+        raise FoundationValidationError(f"Invalid {field_name} date '{raw}': {exc}") from exc
+
+
+def filter_bhavcopy_csv_text(
+    csv_text: str,
+    *,
+    filter_symbols: Sequence[str],
+    include_futures: bool = True,
+) -> str:
+    """Filter raw Legacy or UDiFF Bhavcopy CSV text deterministically to target symbols."""
+    target_set = {s.strip().upper() for s in filter_symbols if s and s.strip()}
+    if not target_set:
+        raise FoundationValidationError("filter_symbols cannot be empty when specified.")
+    reader = csv.reader(io.StringIO(csv_text))
+    headers = next(reader, None)
+    if not headers:
+        raise BhavcopyParseError("Bhavcopy CSV contains no headers.")
+    clean_headers = [h.strip() for h in headers]
+    if "TckrSymb" in clean_headers:
+        sym_idx = clean_headers.index("TckrSymb")
+        inst_idx = clean_headers.index("FinInstrmTp")
+        opt_codes = frozenset({"IDO", "STO"})
+        fut_codes = frozenset({"IDF", "STF"})
+    elif "SYMBOL" in [h.upper() for h in clean_headers]:
+        up = [h.upper() for h in clean_headers]
+        sym_idx = up.index("SYMBOL")
+        inst_idx = up.index("INSTRUMENT")
+        opt_codes = frozenset({"OPTIDX", "OPTSTK"})
+        fut_codes = frozenset({"FUTIDX", "FUTSTK"})
+    else:
+        raise BhavcopyParseError("Unrecognized Bhavcopy headers for symbol filtering.")
+
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(headers)
+    allowed_insts = opt_codes | fut_codes if include_futures else opt_codes
+    row_count = 0
+    for row in reader:
+        row_count += 1
+        if row_count > MAX_CSV_ROWS:
+            raise FoundationValidationError(
+                f"Bhavcopy row count exceeds MAX_CSV_ROWS ({MAX_CSV_ROWS})."
+            )
+        if len(row) <= max(sym_idx, inst_idx):
+            continue
+        sym_val = row[sym_idx].strip().upper()
+        inst_val = row[inst_idx].strip().upper()
+        if sym_val in target_set and inst_val in allowed_insts:
+            writer.writerow(row)
+    return buf.getvalue()
+
+
+def derive_historical_contracts_from_bhavcopy(
+    file_or_text: str | Path,
+    *,
+    dataset_version: str,
+    filter_symbols: Sequence[str] | None = None,
+    lot_size_resolver: Callable[[str, date, date], Decimal] | None = None,
+    available_at_utc: datetime | None = None,
+    is_raw_text: bool = False,
+) -> tuple[HistoricalOptionContract, ...]:
+    """Derive point-in-time HistoricalOptionContract specs strictly from official Bhavcopy rows."""
+    ver = validate_dataset_version(dataset_version)
+    if is_raw_text:
+        text = str(file_or_text)
+    else:
+        path = validate_safe_file_path(
+            file_or_text, allowed_extensions=frozenset({".csv", ".csv.gz", ".zip"})
+        )
+        if not path.exists() or not path.is_file():
+            raise BhavcopyParseError(f"Bhavcopy file does not exist: '{file_or_text}'.")
+        text, _ = _decode_bounded_csv_bytes(_read_bounded_bytes(path), path)
+
+    if filter_symbols is not None:
+        text = filter_bhavcopy_csv_text(text, filter_symbols=filter_symbols, include_futures=False)
+
+    reader = csv.DictReader(io.StringIO(text))
+    if not reader.fieldnames:
+        raise BhavcopyParseError("Bhavcopy CSV has no headers.")
+    detected = detect_bhavcopy_format(reader.fieldnames)
+
+    contracts_by_key: dict[tuple[str, date, OptionType, Decimal], HistoricalOptionContract] = {}
+    for row_idx, row in enumerate(reader, start=1):
+        if row_idx > MAX_CSV_ROWS:
+            raise FoundationValidationError(
+                f"Bhavcopy row count exceeds MAX_CSV_ROWS ({MAX_CSV_ROWS})."
+            )
+        clean = {
+            str(k).strip(): (v.strip() if isinstance(v, str) else "") for k, v in row.items() if k
+        }
+        if detected == BhavcopyFormat.NSE_FO_LEGACY_CSV:
+            u = {k.upper(): v for k, v in clean.items()}
+            if u.get("INSTRUMENT", "").upper() not in ("OPTIDX", "OPTSTK"):
+                continue
+            sym = u["SYMBOL"].upper()
+            trad_dt = _parse_nse_dd_mmm_yyyy(u["TIMESTAMP"], "TIMESTAMP")
+            exp_dt = _parse_nse_dd_mmm_yyyy(u["EXPIRY_DT"], "EXPIRY_DT")
+            raw_opt = u["OPTION_TYP"].upper()
+            strike = coerce_pos_decimal_field(u["STRIKE_PR"], "STRIKE_PR").normalize()
+            raw_lot = ""
+            inst_id = ""
+        else:
+            if clean.get("FinInstrmTp", "").upper() not in ("IDO", "STO"):
+                continue
+            sym = clean["TckrSymb"].upper()
+            trad_dt = validate_strict_date_field(clean["TradDt"], "TradDt")
+            exp_dt = validate_strict_date_field(clean["XpryDt"], "XpryDt")
+            raw_opt = clean["OptnTp"].upper()
+            strike = coerce_pos_decimal_field(clean["StrkPric"], "StrkPric").normalize()
+            raw_lot = clean.get("NewBrdLotQty", "")
+            inst_id = clean.get("FinInstrmId", "")
+
+        opt_type = OptionType.CALL if raw_opt == "CE" else OptionType.PUT
+        k = (sym, exp_dt, opt_type, strike)
+        if k in contracts_by_key:
+            continue
+
+        resolved_lot: Decimal | None = None
+        if raw_lot:
+            resolved_lot = coerce_pos_decimal_field(raw_lot, "NewBrdLotQty").normalize()
+        if lot_size_resolver is not None:
+            cir_lot = coerce_pos_decimal_field(
+                lot_size_resolver(sym, trad_dt, exp_dt), "lot_size_resolver"
+            ).normalize()
+            if resolved_lot is not None and resolved_lot != cir_lot:
+                raise FoundationValidationError(
+                    f"UDiFF NewBrdLotQty ({resolved_lot}) conflicts with circular lot_size "
+                    f"({cir_lot}) for {sym} on {trad_dt} (exp {exp_dt})."
+                )
+            resolved_lot = cir_lot
+        if resolved_lot is None:
+            raise FoundationValidationError(
+                f"Cannot derive lot size for Legacy Bhavcopy contract {sym} on {trad_dt} "
+                "without lot_size_resolver."
+            )
+
+        is_idx = sym in _NSE_INDEX_OPTION_SYMBOLS
+        und_id = f"NSE:INDEX:{sym}" if is_idx else f"NSE:EQ:{sym}"
+        opt_tag = "CE" if opt_type == OptionType.CALL else "PE"
+        strike_s = format(strike, "f")
+        cid = f"NSE:NFO:{sym}:OPT:{exp_dt.strftime('%Y%m%d')}:{opt_tag}:{strike_s}:V1"
+        eff_from = datetime.combine(trad_dt, time(3, 45, 0), tzinfo=UTC)
+        # Keep contract effective until end of expiry day (23:59:59 IST = 18:29:59 UTC)
+        # so 15:30 IST (10:00 UTC) close observations stay inside [from, to).
+        eff_to_cand = datetime.combine(exp_dt, time(18, 29, 59), tzinfo=UTC)
+        eff_to = eff_to_cand if eff_to_cand > eff_from else None
+        avail = available_at_utc if available_at_utc is not None else eff_from
+
+        ver_obj = HistoricalInstrumentVersion(
+            canonical_instrument_id=cid,
+            underlying_id=und_id,
+            exchange="NSE",
+            segment="NFO",
+            instrument_kind=InstrumentKind.OPTION,
+            trading_symbol=f"{sym}{exp_dt.strftime('%y%b%d').upper()}{opt_tag}{strike_s}",
+            exchange_token=inst_id or None,
+            currency="INR",
+            status=InstrumentStatus.ACTIVE,
+            effective_from_utc=eff_from,
+            effective_to_utc=eff_to,
+            available_at_utc=avail,
+            multiplier=resolved_lot,
+            tick_size=Decimal("0.05"),
+            source_provider=f"nse_bhavcopy:{ver}",
+            metadata={"underlying_symbol": sym},
+        )
+        contracts_by_key[k] = HistoricalOptionContract(
+            instrument=ver_obj,
+            underlying_instrument_id=und_id,
+            option_type=opt_type,
+            strike_price=strike,
+            expiration_date=exp_dt,
+            exercise_style=ExerciseStyle.EUROPEAN,
+            settlement_type=SettlementType.CASH if is_idx else SettlementType.PHYSICAL,
+            lot_size=resolved_lot,
+            contract_multiplier=resolved_lot,
+            currency="INR",
+            listed_at_utc=eff_from,
+            expired_at_utc=eff_to,
+        )
+    return tuple(contracts_by_key[k] for k in sorted(contracts_by_key))
+
+
 def _extract_bhavcopy_adapter_output(
     csv_text: str,
     *,
@@ -336,9 +760,16 @@ def _extract_bhavcopy_adapter_output(
     raw_sha256_override: str | None = None,
     circular_reference: str = "NSE F&O Daily Bhavcopy",
     data_origin_override: DataOrigin = DataOrigin.EXCHANGE_SETTLEMENT,
+    filter_symbols: Sequence[str] | None = None,
 ) -> BhavcopyAdapterOutput:
     ver = validate_dataset_version(dataset_version)
-    reader_probe = csv.DictReader(io.StringIO(csv_text))
+    src_sha = raw_sha256_override or hashlib.sha256(csv_text.encode("utf-8")).hexdigest()
+    eff_text = (
+        filter_bhavcopy_csv_text(csv_text, filter_symbols=filter_symbols, include_futures=True)
+        if filter_symbols is not None
+        else csv_text
+    )
+    reader_probe = csv.DictReader(io.StringIO(eff_text))
     if not reader_probe.fieldnames:
         raise BhavcopyParseError(f"Bhavcopy '{source_filename}' contains no CSV headers.")
     detected = detect_bhavcopy_format(reader_probe.fieldnames)
@@ -349,9 +780,8 @@ def _extract_bhavcopy_adapter_output(
             "Bhavcopy adapter cannot assign OBSERVED L1 origin to EOD settlement data."
         )
 
-    src_sha = raw_sha256_override or hashlib.sha256(csv_text.encode("utf-8")).hexdigest()
     parsed = parse_nse_bhavcopy_text(
-        csv_text,
+        eff_text,
         contracts=contracts,
         source_filename=source_filename,
         source_identifier=source_identifier,
@@ -370,7 +800,8 @@ def _extract_bhavcopy_adapter_output(
     kept_bars: list[HistoricalPriceBar] = []
     extra_rejected: list[BhavcopyRejectedRow] = []
     und_obs_map: dict[tuple[str, datetime], HistoricalUnderlyingObservation] = {}
-    lot_map: dict[tuple[str, date], LotSizeHistoryRecord] = {}
+    lot_exp_map: dict[tuple[str, date, date], Decimal] = {}
+    lot_map: dict[tuple[str, date, Decimal], LotSizeHistoryRecord] = {}
 
     for row_idx, q in enumerate(parsed.option_quotes, start=1):
         con = contract_map[q.canonical_instrument_id]
@@ -466,21 +897,29 @@ def _extract_bhavcopy_adapter_output(
                 )
 
         if detected == BhavcopyFormat.NSE_FO_UDIFF_CSV:
-            lkey = (rec.underlying_symbol, trade_dt)
-            existing_lot = lot_map.get(lkey)
-            if existing_lot is not None and Decimal(existing_lot.lot_size) != con.lot_size:
+            exp_key = (rec.underlying_symbol, trade_dt, con.expiration_date)
+            existing_exp_lot = lot_exp_map.get(exp_key)
+            if existing_exp_lot is not None and existing_exp_lot != con.lot_size:
                 raise FoundationValidationError(
-                    f"Conflicting lot sizes for '{rec.underlying_symbol}' on {trade_dt}: "
-                    f"{existing_lot.lot_size} vs {con.lot_size}."
+                    f"Conflicting lot sizes for '{rec.underlying_symbol}' on {trade_dt} "
+                    f"(exp {con.expiration_date}): {existing_exp_lot} vs {con.lot_size}."
                 )
-            if existing_lot is None:
+            lot_exp_map[exp_key] = con.lot_size
+
+            norm_lot = con.lot_size.normalize()
+            lkey = (rec.underlying_symbol, trade_dt, norm_lot)
+            if lkey not in lot_map:
+                lot_str = format(norm_lot, "f")
                 lot_map[lkey] = LotSizeHistoryRecord(
-                    lot_record_id=f"lot_{rec.underlying_symbol}_{trade_dt.isoformat()}_{ver}",
+                    lot_record_id=(
+                        f"lot_{rec.underlying_symbol}_{trade_dt.isoformat()}_{lot_str}_{ver}"
+                    ),
                     underlying_symbol=rec.underlying_symbol,
                     lot_size=con.lot_size,
                     freeze_quantity=con.instrument.freeze_quantity,
                     effective_from_date=trade_dt,
-                    applies_to_existing_contracts=True,
+                    effective_to_date=trade_dt,
+                    applies_to_existing_contracts=False,
                     circular_reference=circular_reference,
                     available_at_utc=obs_avail,
                     provenance=prov,
@@ -501,7 +940,9 @@ def _extract_bhavcopy_adapter_output(
         underlying_observations=tuple(
             und_obs_map[k] for k in sorted(und_obs_map, key=lambda x: (x[0], x[1]))
         ),
-        observed_lot_sizes=tuple(lot_map[k] for k in sorted(lot_map, key=lambda x: (x[0], x[1]))),
+        observed_lot_sizes=tuple(
+            lot_map[k] for k in sorted(lot_map, key=lambda x: (x[0], x[1], x[2]))
+        ),
     )
 
 
@@ -515,6 +956,7 @@ def parse_legacy_fo_bhavcopy_adapter(
     available_at_utc: datetime | None = None,
     is_raw_text: bool = False,
     data_origin: DataOrigin = DataOrigin.EXCHANGE_SETTLEMENT,
+    filter_symbols: Sequence[str] | None = None,
 ) -> BhavcopyAdapterOutput:
     """Parse verified NSE Legacy F&O Bhavcopy CSV into canonical foundation records."""
     if is_raw_text:
@@ -542,6 +984,7 @@ def parse_legacy_fo_bhavcopy_adapter(
         raw_sha256_override=raw_sha,
         circular_reference="NSE Legacy F&O Bhavcopy Archive",
         data_origin_override=data_origin,
+        filter_symbols=filter_symbols,
     )
 
 
@@ -555,6 +998,7 @@ def parse_udiff_fo_bhavcopy_adapter(
     available_at_utc: datetime | None = None,
     is_raw_text: bool = False,
     data_origin: DataOrigin = DataOrigin.EXCHANGE_SETTLEMENT,
+    filter_symbols: Sequence[str] | None = None,
 ) -> BhavcopyAdapterOutput:
     """Parse verified NSE UDiFF F&O Bhavcopy CSV into canonical records, spot & lots."""
     if is_raw_text:
@@ -582,6 +1026,7 @@ def parse_udiff_fo_bhavcopy_adapter(
         raw_sha256_override=raw_sha,
         circular_reference="NSE UDiFF F&O Bhavcopy Archive",
         data_origin_override=data_origin,
+        filter_symbols=filter_symbols,
     )
 
 
@@ -596,15 +1041,57 @@ def parse_upstox_bod_instruments_adapter(
     reference_date: date | None = None,
     default_exercise_style: ExerciseStyle | None = ExerciseStyle.EUROPEAN,
     source_manifest_id: str | None = None,
+    filter_underlyings: Sequence[str] | None = None,
 ) -> UpstoxBodAdapterOutput:
-    """Parse inspected Upstox BOD JSON fixture/file into versioned canonical contracts."""
+    """Parse inspected Upstox BOD JSON or JSON.gz file into versioned canonical contracts."""
     ver = validate_dataset_version(dataset_version)
-    safe_path = validate_safe_file_path(file_path, allowed_extensions=frozenset({".json"}))
+    safe_path = validate_safe_file_path(
+        file_path, allowed_extensions=frozenset({".json", ".json.gz"})
+    )
     raw_bytes = _read_bounded_bytes(safe_path)
     raw_sha = compute_bytes_sha256(raw_bytes)
+    payload_bytes = raw_bytes
+    if safe_path.name.lower().endswith(".gz"):
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(raw_bytes), mode="rb") as gz:
+                payload_bytes = gz.read(MAX_DECOMPRESSED_BYTES + 1)
+                if len(payload_bytes) > MAX_DECOMPRESSED_BYTES:
+                    raise FoundationValidationError(
+                        "Decompressed Upstox BOD .json.gz exceeds MAX_DECOMPRESSED_BYTES."
+                    )
+                if len(payload_bytes) // max(len(raw_bytes), 1) > MAX_ZIP_COMPRESSION_RATIO:
+                    raise FoundationValidationError(
+                        "Upstox BOD .json.gz exceeds MAX_ZIP_COMPRESSION_RATIO."
+                    )
+        except (OSError, EOFError, zlib.error) as exc:
+            raise FoundationValidationError(
+                f"Malformed Upstox BOD gzip '{safe_path.name}': {exc}"
+            ) from exc
+    if filter_underlyings is not None:
+        sym_set = {s.strip().upper() for s in filter_underlyings if s and s.strip()}
+        try:
+            raw_items = json.loads(payload_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise FoundationValidationError(
+                f"Malformed Upstox BOD JSON payload '{safe_path.name}': {exc}"
+            ) from exc
+        if not isinstance(raw_items, list):
+            raise FoundationValidationError("Upstox BOD JSON root must be a list.")
+        filtered_items = [
+            item
+            for item in raw_items
+            if isinstance(item, Mapping)
+            and str(item.get("segment") or "").upper() in {"NSE_EQ", "NSE_FO", "NSE_INDEX"}
+            and (
+                str(item.get("underlying_symbol") or "").strip().upper() in sym_set
+                or str(item.get("trading_symbol") or "").strip().upper() in sym_set
+                or str(item.get("name") or "").strip().upper() in sym_set
+            )
+        ]
+        payload_bytes = json.dumps(filtered_items).encode("utf-8")
     manifest_id = source_manifest_id or f"man_upstox_bod_{ver}"
     batch = load_upstox_instruments_json(
-        raw_bytes,
+        payload_bytes,
         default_currency="INR",
         reference_date=reference_date,
         on_unsupported="skip",
@@ -623,19 +1110,27 @@ def parse_upstox_bod_instruments_adapter(
     contracts: list[HistoricalOptionContract] = []
     identifiers: list[CanonicalOptionIdentifier] = []
     specs: list[ContractSpecificationRecord] = []
+    pre_expired_skipped = 0
 
     for rec in batch.records:
         eff_to: datetime | None = None
-        und_sym = (rec.underlying_symbol or rec.trading_symbol.split()[0]).upper()
+        if rec.underlying_symbol:
+            und_sym = rec.underlying_symbol.upper()
+        elif rec.instrument_kind == InstrumentKind.INDEX:
+            und_sym = rec.trading_symbol.strip().replace(" ", "").upper()
+        else:
+            und_sym = rec.trading_symbol.split()[0].upper()
         if rec.instrument_kind == InstrumentKind.OPTION and rec.expiration_date is not None:
+            eff_to_cand = datetime.combine(rec.expiration_date, time(18, 29, 59), tzinfo=UTC)
+            if eff_to_cand <= effective_from_utc:
+                pre_expired_skipped += 1
+                continue
+            eff_to = eff_to_cand
             exp_str = rec.expiration_date.strftime("%Y%m%d")
             opt_tag = "CE" if (rec.option_type and rec.option_type.value == "CALL") else "PE"
             strike_s = format(rec.strike_price.normalize(), "f") if rec.strike_price else "0"
             cid = f"{rec.exchange}:{rec.segment}:{und_sym}:OPT:{exp_str}:{opt_tag}:{strike_s}:V1"
             und_id = rec.underlying_key or f"{rec.exchange}:{und_sym}"
-            eff_to_cand = datetime.combine(rec.expiration_date, time(10, 0, 0), tzinfo=UTC)
-            if eff_to_cand > effective_from_utc:
-                eff_to = eff_to_cand
         else:
             sym_clean = rec.trading_symbol.replace(" ", "_").upper()
             cid = f"{rec.exchange}:{rec.segment}:{sym_clean}:V1"
@@ -733,7 +1228,7 @@ def parse_upstox_bod_instruments_adapter(
     return UpstoxBodAdapterOutput(
         dataset_version=ver,
         total_raw_rows=batch.total_raw_rows,
-        skipped_unsupported_count=batch.skipped_unsupported_count,
+        skipped_unsupported_count=batch.skipped_unsupported_count + pre_expired_skipped,
         canonical_records=batch.records,
         instrument_versions=tuple(versions),
         instrument_master_records=tuple(masters),
@@ -1030,6 +1525,480 @@ def parse_canonical_circular_reference_bundle(
         corporate_actions=tuple(actions),
         fee_schedules=tuple(fees),
     )
+
+
+def parse_nse_cm_equity_eod_adapter(
+    file_or_text: str | Path,
+    *,
+    manifest: SourceManifest,
+    filter_symbols: Sequence[str] | None = None,
+    filter_series: Sequence[str] = ("EQ",),
+    available_at_utc: datetime | None = None,
+    is_raw_text: bool = False,
+) -> CmEquityAdapterOutput:
+    """Parse verified NSE CM Legacy or UDiFF EOD Bhavcopy CSV into canonical records."""
+    if manifest.dataset_kind != FoundationDatasetKind.EQUITY_INDEX_EOD:
+        raise FoundationValidationError("Manifest dataset_kind must be EQUITY_INDEX_EOD.")
+    if manifest.source_format not in (
+        SourceFormatKind.NSE_CM_EOD_LEGACY_CSV,
+        SourceFormatKind.NSE_CM_EOD_UDIFF_CSV,
+    ):
+        raise UnverifiedSourceFormatError(
+            f"Unsupported NSE CM EOD source_format '{manifest.source_format.value}'."
+        )
+
+    if is_raw_text:
+        text = str(file_or_text)
+        fname = Path(manifest.raw_relative_path).name
+    else:
+        path = validate_safe_file_path(
+            file_or_text, allowed_extensions=frozenset({".csv", ".csv.gz", ".zip"})
+        )
+        if not path.exists() or not path.is_file():
+            raise BhavcopyParseError(f"NSE CM Bhavcopy file does not exist: '{file_or_text}'.")
+        text, fname = _decode_bounded_csv_bytes(_read_bounded_bytes(path), path)
+
+    reader = csv.DictReader(io.StringIO(text))
+    if not reader.fieldnames:
+        raise BhavcopyParseError(f"NSE CM Bhavcopy '{fname}' has no CSV headers.")
+    header_set = {h.strip() for h in reader.fieldnames if h and h.strip()}
+    upper_headers = {h.upper() for h in header_set}
+
+    if manifest.source_format == SourceFormatKind.NSE_CM_EOD_LEGACY_CSV:
+        if not LEGACY_NSE_CM_REQUIRED_HEADERS.issubset(upper_headers):
+            raise BhavcopyParseError(f"Legacy CM headers missing required columns in '{fname}'.")
+        is_udiff = False
+    else:
+        if not UDIFF_NSE_CM_REQUIRED_HEADERS.issubset(header_set):
+            raise BhavcopyParseError(f"UDiFF CM headers missing required columns in '{fname}'.")
+        is_udiff = True
+
+    sym_filter = {s.strip().upper() for s in filter_symbols} if filter_symbols is not None else None
+    series_filter = {s.strip().upper() for s in filter_series}
+    prov = HistoricalDataProvenance(
+        source=manifest.source_identifier,
+        data_origin=manifest.data_origin,
+        dataset_id=manifest.dataset_version,
+        raw_checksum_sha256=manifest.raw_sha256,
+        is_adjusted=False,
+    )
+
+    records: list[EquityIndexEodRecord] = []
+    total_rows = 0
+    skipped = 0
+    for row_num, raw_row in enumerate(reader, start=2):
+        total_rows += 1
+        if total_rows > MAX_CSV_ROWS:
+            raise FoundationValidationError(
+                f"CM Bhavcopy '{fname}' exceeds MAX_CSV_ROWS ({MAX_CSV_ROWS})."
+            )
+        row = {
+            str(k).strip(): (v.strip() if isinstance(v, str) else "")
+            for k, v in raw_row.items()
+            if k
+        }
+        if is_udiff:
+            sym = row.get("TckrSymb", "").upper()
+            ser = row.get("SctySrs", "").upper()
+            raw_dt = row.get("TradDt", "")
+            raw_o, raw_h, raw_l, raw_c = (
+                row.get("OpnPric", ""),
+                row.get("HghPric", ""),
+                row.get("LwPric", ""),
+                row.get("ClsPric", ""),
+            )
+            raw_v = row.get("TtlTradgVol", "")
+            raw_isin = row.get("ISIN", "").upper()
+        else:
+            u = {k.upper(): v for k, v in row.items()}
+            sym = u.get("SYMBOL", "").upper()
+            ser = u.get("SERIES", "").upper()
+            raw_dt = u.get("TIMESTAMP", "")
+            raw_o, raw_h, raw_l, raw_c = (
+                u.get("OPEN", ""),
+                u.get("HIGH", ""),
+                u.get("LOW", ""),
+                u.get("CLOSE", ""),
+            )
+            raw_v = u.get("TOTTRDQTY", "")
+            raw_isin = u.get("ISIN", "").upper()
+
+        if series_filter and ser not in series_filter:
+            skipped += 1
+            continue
+        if sym_filter is not None and sym not in sym_filter:
+            skipped += 1
+            continue
+        if not sym:
+            raise BhavcopyParseError(f"CM Bhavcopy '{fname}' row {row_num} missing symbol.")
+
+        trade_dt = (
+            validate_strict_date_field(raw_dt, "TradDt")
+            if is_udiff
+            else _parse_nse_dd_mmm_yyyy(raw_dt, "TIMESTAMP")
+        )
+        obs_utc = datetime.combine(trade_dt, _DEFAULT_CLOSE_IST, tzinfo=_IST).astimezone(UTC)
+        avail_utc = available_at_utc or _default_nse_eod_available_utc(obs_utc)
+        records.append(
+            EquityIndexEodRecord(
+                canonical_instrument_id=f"NSE:CM:{sym}:{ser}:V1",
+                underlying_symbol=sym,
+                isin=raw_isin or None,
+                observation_timestamp_utc=obs_utc,
+                available_at_utc=avail_utc,
+                open=coerce_pos_decimal_field(raw_o, f"{fname}.open"),
+                high=coerce_pos_decimal_field(raw_h, f"{fname}.high"),
+                low=coerce_pos_decimal_field(raw_l, f"{fname}.low"),
+                close=coerce_pos_decimal_field(raw_c, f"{fname}.close"),
+                adjusted_close=None,
+                volume=coerce_nonneg_decimal_field(raw_v or "0", f"{fname}.volume"),
+                is_adjusted=False,
+                is_non_tradable_index=False,
+                provenance=prov,
+                dataset_version=manifest.dataset_version,
+            )
+        )
+
+    return CmEquityAdapterOutput(
+        source_format=manifest.source_format,
+        source_filename=fname,
+        total_data_rows=total_rows,
+        matched_rows=len(records),
+        skipped_rows=skipped,
+        records=tuple(records),
+    )
+
+
+def parse_nse_indices_daily_adapter(
+    file_or_text: str | Path,
+    *,
+    manifest: SourceManifest,
+    target_index_names: Sequence[str] | None = None,
+    available_at_utc: datetime | None = None,
+    is_raw_text: bool = False,
+) -> IndicesDailyAdapterOutput:
+    """Parse verified NSE `ind_close_all_DDMMYYYY.csv` covering indices & India VIX."""
+    if manifest.source_format != SourceFormatKind.NSE_INDICES_DAILY_CSV:
+        raise UnverifiedSourceFormatError(
+            f"Expected NSE_INDICES_DAILY_CSV, got '{manifest.source_format.value}'."
+        )
+    if manifest.dataset_kind not in (
+        FoundationDatasetKind.INDIA_VIX,
+        FoundationDatasetKind.EQUITY_INDEX_EOD,
+    ):
+        raise FoundationValidationError(
+            "Manifest dataset_kind for NSE_INDICES_DAILY_CSV must be INDIA_VIX or EQUITY_INDEX_EOD."
+        )
+
+    if is_raw_text:
+        text = str(file_or_text)
+        fname = Path(manifest.raw_relative_path).name
+    else:
+        path = validate_safe_file_path(file_or_text, allowed_extensions=frozenset({".csv"}))
+        if not path.exists() or not path.is_file():
+            raise BhavcopyParseError(f"NSE indices file does not exist: '{file_or_text}'.")
+        text, fname = _decode_bounded_csv_bytes(_read_bounded_bytes(path), path)
+
+    reader = csv.DictReader(io.StringIO(text))
+    if not reader.fieldnames:
+        raise BhavcopyParseError(f"Indices CSV '{fname}' has no headers.")
+    hset = {h.strip() for h in reader.fieldnames if h and h.strip()}
+    if not NSE_INDICES_DAILY_REQUIRED_HEADERS.issubset(hset):
+        raise BhavcopyParseError(f"Indices CSV '{fname}' missing required official columns.")
+
+    target_set = (
+        {t.strip().upper() for t in target_index_names} if target_index_names is not None else None
+    )
+    prov = HistoricalDataProvenance(
+        source=manifest.source_identifier,
+        data_origin=manifest.data_origin,
+        dataset_id=manifest.dataset_version,
+        raw_checksum_sha256=manifest.raw_sha256,
+        is_adjusted=False,
+    )
+
+    idx_recs: list[EquityIndexEodRecord] = []
+    vix_recs: list[IndiaVixObservation] = []
+    seen_dates: set[date] = set()
+    total_rows = 0
+    for row in reader:
+        total_rows += 1
+        if total_rows > MAX_CSV_ROWS:
+            raise FoundationValidationError(f"Indices CSV exceeds MAX_CSV_ROWS ({MAX_CSV_ROWS}).")
+        clean = {
+            str(k).strip(): (v.strip() if isinstance(v, str) else "") for k, v in row.items() if k
+        }
+        raw_name = clean["Index Name"].strip()
+        up_name = raw_name.upper()
+        if target_set is not None and up_name not in target_set:
+            continue
+
+        row_dt = _parse_nse_dd_mm_yyyy(clean["Index Date"], "Index Date")
+        seen_dates.add(row_dt)
+        obs_utc = datetime.combine(row_dt, _DEFAULT_CLOSE_IST, tzinfo=_IST).astimezone(UTC)
+        avail_utc = available_at_utc or _default_nse_eod_available_utc(obs_utc)
+
+        raw_vol = clean.get("Volume", "")
+        vol_val: object = "0" if raw_vol in ("", "-") else raw_vol
+        sym_slug = _CANONICAL_INDEX_NAME_MAP.get(
+            up_name,
+            "".join(ch for ch in up_name if ch.isalnum())[:24] or "INDEX",
+        )
+        if up_name == "INDIA VIX":
+            if raw_vol not in ("", "-", "0"):
+                raise FoundationValidationError(
+                    f"Unexpected non-zero India VIX Volume '{raw_vol}' in '{fname}'."
+                )
+            vix_recs.append(
+                IndiaVixObservation(
+                    canonical_instrument_id="NSE:INDEX:INDIAVIX",
+                    observation_timestamp_utc=obs_utc,
+                    available_at_utc=avail_utc,
+                    open=coerce_pos_decimal_field(clean["Open Index Value"], "Open Index Value"),
+                    high=coerce_pos_decimal_field(clean["High Index Value"], "High Index Value"),
+                    low=coerce_pos_decimal_field(clean["Low Index Value"], "Low Index Value"),
+                    close=coerce_pos_decimal_field(
+                        clean["Closing Index Value"], "Closing Index Value"
+                    ),
+                    provenance=prov,
+                    dataset_version=manifest.dataset_version,
+                )
+            )
+        else:
+            idx_recs.append(
+                EquityIndexEodRecord(
+                    canonical_instrument_id=f"NSE:INDEX:{sym_slug}",
+                    underlying_symbol=sym_slug,
+                    observation_timestamp_utc=obs_utc,
+                    available_at_utc=avail_utc,
+                    open=coerce_pos_decimal_field(clean["Open Index Value"], "Open Index Value"),
+                    high=coerce_pos_decimal_field(clean["High Index Value"], "High Index Value"),
+                    low=coerce_pos_decimal_field(clean["Low Index Value"], "Low Index Value"),
+                    close=coerce_pos_decimal_field(
+                        clean["Closing Index Value"], "Closing Index Value"
+                    ),
+                    adjusted_close=None,
+                    volume=coerce_nonneg_decimal_field(vol_val, "Volume"),
+                    is_adjusted=False,
+                    is_non_tradable_index=True,
+                    provenance=prov,
+                    dataset_version=manifest.dataset_version,
+                )
+            )
+
+    if len(seen_dates) != 1:
+        raise FoundationValidationError(
+            f"Indices file '{fname}' must cover exactly 1 trade_date (found {len(seen_dates)})."
+        )
+    return IndicesDailyAdapterOutput(
+        source_filename=fname,
+        trade_date=next(iter(seen_dates)),
+        total_data_rows=total_rows,
+        index_records=tuple(idx_recs),
+        india_vix_observations=tuple(vix_recs),
+    )
+
+
+def parse_nse_fo_mktlots_adapter(
+    file_or_text: str | Path,
+    *,
+    manifest: SourceManifest,
+    effective_from_date: date,
+    circular_reference: str | None = None,
+    filter_symbols: Sequence[str] | None = None,
+    is_raw_text: bool = False,
+) -> FoMktLotsAdapterOutput:
+    """Parse verified NSE `fo_mktlots.csv` whitespace-padded contract lot-size matrix."""
+    if manifest.source_format != SourceFormatKind.NSE_FO_MKTLOTS_CSV:
+        raise UnverifiedSourceFormatError(
+            f"Expected NSE_FO_MKTLOTS_CSV, got '{manifest.source_format.value}'."
+        )
+    if manifest.dataset_kind != FoundationDatasetKind.LOT_SIZE_HISTORY:
+        raise FoundationValidationError("Manifest dataset_kind must be LOT_SIZE_HISTORY.")
+
+    if is_raw_text:
+        text = str(file_or_text)
+        fname = Path(manifest.raw_relative_path).name
+    else:
+        path = validate_safe_file_path(file_or_text, allowed_extensions=frozenset({".csv"}))
+        if not path.exists() or not path.is_file():
+            raise BhavcopyParseError(f"fo_mktlots.csv file does not exist: '{file_or_text}'.")
+        text, fname = _decode_bounded_csv_bytes(_read_bounded_bytes(path), path)
+
+    reader_rows = csv.reader(io.StringIO(text))
+    hdr_row = next(reader_rows, None)
+    if hdr_row is None:
+        raise BhavcopyParseError(f"'{fname}' is empty.")
+    first_hdr = [c.strip().upper() for c in hdr_row if c.strip()]
+    if len(first_hdr) < 3 or first_hdr[0] != "UNDERLYING" or first_hdr[1] != "SYMBOL":
+        raise BhavcopyParseError(f"Unrecognized header in '{fname}': {hdr_row!r}")
+    active_months = [c.strip().upper() for c in hdr_row[2:] if c.strip()]
+    all_months: tuple[str, ...] = tuple(active_months)
+    section = "INDICES"
+    sym_filter = {s.strip().upper() for s in filter_symbols} if filter_symbols is not None else None
+    eff_from = validate_strict_date_field(effective_from_date, "effective_from_date")
+    prov = HistoricalDataProvenance(
+        source=manifest.source_identifier,
+        data_origin=manifest.data_origin,
+        dataset_id=manifest.dataset_version,
+        raw_checksum_sha256=manifest.raw_sha256,
+        is_adjusted=False,
+    )
+    circ_ref = circular_reference or manifest.circular_or_doc_reference
+
+    def _parse_mmm_yy(label: str) -> date | None:
+        parts = label.strip().upper().split("-")
+        if len(parts) != 2:
+            return None
+        mon_num = _MONTH_ABBR_NUM.get(parts[0])
+        if mon_num is None or not parts[1].isdigit():
+            return None
+        yr = 2000 + int(parts[1]) if len(parts[1]) == 2 else int(parts[1])
+        return date(yr, mon_num, 1)
+
+    entries: list[FoMktLotEntry] = []
+    lot_recs: list[LotSizeHistoryRecord] = []
+    for row_num, raw_cells in enumerate(reader_rows, start=2):
+        if row_num > MAX_CSV_ROWS:
+            raise FoundationValidationError(f"'{fname}' exceeds MAX_CSV_ROWS ({MAX_CSV_ROWS}).")
+        if len(raw_cells) < 2:
+            continue
+        col0 = raw_cells[0].strip()
+        col1 = raw_cells[1].strip()
+        if not col0 and not col1:
+            continue
+        if col1.upper() == "SYMBOL" and "DERIVATIVES" in col0.upper():
+            section = "INDICES" if "INDEX" in col0.upper() else "INDIVIDUAL_SECURITIES"
+            active_months = [c.strip().upper() for c in raw_cells[2:] if c.strip()]
+            continue
+        sym = col1.upper()
+        if not sym or (sym_filter is not None and sym not in sym_filter):
+            continue
+        month_lots: dict[str, int] = {}
+        for idx_m, m_lbl in enumerate(active_months):
+            cell = raw_cells[2 + idx_m].strip() if 2 + idx_m < len(raw_cells) else ""
+            if cell:
+                try:
+                    raw_int = int(cell)
+                except ValueError as exc:
+                    raise FoundationValidationError(
+                        f"Non-integer lot size '{cell}' for {sym} month {m_lbl}."
+                    ) from exc
+                val = validate_strict_int(raw_int, f"lot[{sym}][{m_lbl}]", minimum=1)
+                month_lots[m_lbl] = val
+        if not month_lots:
+            continue
+        entries.append(
+            FoMktLotEntry(
+                section=section,
+                underlying_name=col0,
+                symbol=sym,
+                month_lots=MappingProxyType(month_lots),
+            )
+        )
+        # Emit front-month record plus step-change records for forward month columns
+        ordered_months = list(month_lots.items())
+        segments: list[tuple[date, int]] = [(eff_from, ordered_months[0][1])]
+        prev_lot = ordered_months[0][1]
+        for m_lbl, m_lot in ordered_months[1:]:
+            if m_lot != prev_lot:
+                m_start = _parse_mmm_yy(m_lbl)
+                if m_start is not None and m_start > segments[-1][0]:
+                    segments.append((m_start, m_lot))
+                    prev_lot = m_lot
+        for idx_s, (seg_start, seg_lot) in enumerate(segments):
+            seg_end = (
+                segments[idx_s + 1][0] - timedelta(days=1) if idx_s + 1 < len(segments) else None
+            )
+            lot_recs.append(
+                LotSizeHistoryRecord(
+                    lot_record_id=(
+                        f"lot_mktlots_{sym}_{seg_start.isoformat()}_{seg_lot}_{manifest.dataset_version}"
+                    ),
+                    underlying_symbol=sym,
+                    lot_size=Decimal(seg_lot),
+                    effective_from_date=seg_start,
+                    effective_to_date=seg_end,
+                    applies_to_existing_contracts=False,
+                    circular_reference=circ_ref,
+                    available_at_utc=manifest.available_at_utc,
+                    provenance=prov,
+                    dataset_version=manifest.dataset_version,
+                )
+            )
+
+    return FoMktLotsAdapterOutput(
+        source_filename=fname,
+        month_columns=all_months,
+        entries=tuple(entries),
+        lot_size_records=tuple(lot_recs),
+    )
+
+
+def parse_nse_equity_master_adapter(
+    file_or_text: str | Path,
+    *,
+    manifest: SourceManifest,
+    filter_symbols: Sequence[str] | None = None,
+    is_raw_text: bool = False,
+) -> tuple[NseEquityMasterEntry, ...]:
+    """Parse verified NSE `EQUITY_L.csv` listed equity master (with trimmed headers)."""
+    if manifest.source_format != SourceFormatKind.NSE_EQUITY_MASTER_CSV:
+        raise UnverifiedSourceFormatError(
+            f"Expected NSE_EQUITY_MASTER_CSV, got '{manifest.source_format.value}'."
+        )
+    if manifest.dataset_kind != FoundationDatasetKind.INSTRUMENT_MASTER:
+        raise FoundationValidationError("Manifest dataset_kind must be INSTRUMENT_MASTER.")
+    if is_raw_text:
+        text = str(file_or_text)
+        fname = Path(manifest.raw_relative_path).name
+    else:
+        path = validate_safe_file_path(file_or_text, allowed_extensions=frozenset({".csv"}))
+        if not path.exists() or not path.is_file():
+            raise BhavcopyParseError(f"EQUITY_L.csv file does not exist: '{file_or_text}'.")
+        text, fname = _decode_bounded_csv_bytes(_read_bounded_bytes(path), path)
+
+    reader = csv.DictReader(io.StringIO(text))
+    if not reader.fieldnames:
+        raise BhavcopyParseError(f"'{fname}' has no headers.")
+    hset = {h.strip().upper() for h in reader.fieldnames if h and h.strip()}
+    if not NSE_EQUITY_MASTER_REQUIRED_HEADERS.issubset(hset):
+        raise BhavcopyParseError(f"'{fname}' missing required NSE EQUITY_L.csv columns.")
+
+    sym_filter = {s.strip().upper() for s in filter_symbols} if filter_symbols is not None else None
+    out: list[NseEquityMasterEntry] = []
+    for total, raw_row in enumerate(reader, start=1):
+        if total > MAX_CSV_ROWS:
+            raise FoundationValidationError(f"'{fname}' exceeds MAX_CSV_ROWS ({MAX_CSV_ROWS}).")
+        row = {
+            str(k).strip().upper(): (v.strip() if isinstance(v, str) else "")
+            for k, v in raw_row.items()
+            if k
+        }
+        sym = row["SYMBOL"].upper()
+        if sym_filter is not None and sym not in sym_filter:
+            continue
+        try:
+            raw_mkt_lot = int(row["MARKET LOT"])
+        except ValueError as exc:
+            raise FoundationValidationError(
+                f"Invalid MARKET LOT '{row.get('MARKET LOT')}' for {sym}."
+            ) from exc
+        out.append(
+            NseEquityMasterEntry(
+                symbol=sym,
+                company_name=validate_bounded_text(
+                    row["NAME OF COMPANY"], "company_name", max_length=256
+                ),
+                series=row["SERIES"].upper(),
+                date_of_listing=_parse_nse_dd_mmm_yyyy(row["DATE OF LISTING"], "DATE OF LISTING"),
+                paid_up_value=coerce_nonneg_decimal_field(row["PAID UP VALUE"], "PAID UP VALUE"),
+                market_lot=validate_strict_int(raw_mkt_lot, "MARKET LOT", minimum=1),
+                isin=validate_bounded_text(row["ISIN NUMBER"], "ISIN NUMBER", max_length=32),
+                face_value=coerce_pos_decimal_field(row["FACE VALUE"], "FACE VALUE"),
+            )
+        )
+    return tuple(out)
 
 
 def parse_raw_nse_equity_eod_csv(_raw_csv_or_path: str | Path) -> list[EquityIndexEodRecord]:

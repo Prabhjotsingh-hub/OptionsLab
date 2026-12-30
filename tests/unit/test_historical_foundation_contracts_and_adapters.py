@@ -482,9 +482,12 @@ def test_foundation_package_exports_and_acyclic_boundaries() -> None:
         "parquet_store.py": 3,
         "adapters.py": 3,
         "chain_assembler.py": 3,
+        "l1_recorder.py": 4,
         "sqlite_store.py": 4,
         "pipeline.py": 5,
-        "__init__.py": 6,
+        "catalog.py": 5,
+        "nse_integration.py": 6,
+        "__init__.py": 7,
     }
     fnd_dir = _REPO_ROOT / "market_data" / "foundation"
     py_files = sorted(fnd_dir.glob("*.py"))

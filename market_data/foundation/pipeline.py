@@ -21,12 +21,18 @@ from market_data.foundation._common import (
 from market_data.foundation.adapters import (
     BhavcopyAdapterOutput,
     CircularReferenceBundleOutput,
+    FoMktLotsAdapterOutput,
+    NseEquityMasterEntry,
     UpstoxBodAdapterOutput,
     parse_canonical_circular_reference_bundle,
     parse_canonical_equity_eod_bundle,
     parse_canonical_india_vix_bundle,
     parse_canonical_risk_free_rate_bundle,
     parse_legacy_fo_bhavcopy_adapter,
+    parse_nse_cm_equity_eod_adapter,
+    parse_nse_equity_master_adapter,
+    parse_nse_fo_mktlots_adapter,
+    parse_nse_indices_daily_adapter,
     parse_udiff_fo_bhavcopy_adapter,
     parse_upstox_bod_instruments_adapter,
 )
@@ -64,6 +70,7 @@ from market_data.historical.enums import (
     HistoricalDataGrade,
     HistoricalValidationCode,
 )
+from market_data.historical.instruments import HistoricalInstrumentVersion
 from market_data.historical.quality import QualityPolicyConfig
 from market_data.historical.quotes import (
     HistoricalOptionQuote,
@@ -80,6 +87,7 @@ from market_data.historical.validation import (
     assess_price_bar_quality,
     validate_option_quote_batch,
 )
+from market_data.instruments import InstrumentKind, InstrumentStatus
 
 __all__ = [
     "FoundationIngestionOutcome",
@@ -172,12 +180,14 @@ class FoundationIngestionPipeline:
         *,
         manifest: SourceManifest,
         contracts: Sequence[HistoricalOptionContract],
+        filter_symbols: Sequence[str] | None = None,
         ingestion_id: str | None = None,
         clock_utc: datetime | None = None,
         assemble_eod_chains: bool = True,
         underlying_observations_by_key: Mapping[tuple[str, date], HistoricalUnderlyingObservation]
         | None = None,
         fail_on_quality_rejection: bool = True,
+        create_snapshot: bool = True,
     ) -> FoundationIngestionOutcome:
         """Ingest verified Legacy or UDiFF NSE F&O Bhavcopy across all storage tiers."""
         t0 = datetime.now(UTC)
@@ -196,6 +206,7 @@ class FoundationIngestionPipeline:
                 source_identifier=manifest.source_identifier,
                 available_at_utc=manifest.available_at_utc,
                 data_origin=manifest.data_origin,
+                filter_symbols=filter_symbols,
             )
         elif manifest.source_format == SourceFormatKind.NSE_FO_UDIFF_CSV:
             adapter_res = parse_udiff_fo_bhavcopy_adapter(
@@ -205,6 +216,7 @@ class FoundationIngestionPipeline:
                 source_identifier=manifest.source_identifier,
                 available_at_utc=manifest.available_at_utc,
                 data_origin=manifest.data_origin,
+                filter_symbols=filter_symbols,
             )
         else:
             raise UnverifiedSourceFormatError(
@@ -408,11 +420,15 @@ class FoundationIngestionPipeline:
         )
         self._repo.foundation_store.save_quality_report(q_rep)
 
-        snap = create_dataset_snapshot(
-            self._repo.catalog_store,
-            query=HistoricalQueryFilter(clock_utc=clock_utc, limit=25_000),
-            quality_policy=self._quality_policy,
-            snapshot_id=f"snap_{ing_id}",
+        snap = (
+            create_dataset_snapshot(
+                self._repo.catalog_store,
+                query=HistoricalQueryFilter(clock_utc=clock_utc, limit=25_000),
+                quality_policy=self._quality_policy,
+                snapshot_id=f"snap_{ing_id}",
+            )
+            if create_snapshot
+            else None
         )
         tiers = [FoundationStorageTier.RAW_IMMUTABLE, FoundationStorageTier.CANONICAL_SQLITE]
         if pq_res is not None:
@@ -448,28 +464,21 @@ class FoundationIngestionPipeline:
             assembled_chains=tuple(assembled),
         )
 
-    def ingest_canonical_equity_eod(
+    def _persist_equity_eod_records(
         self,
-        records_or_path: Sequence[Mapping[str, Any]] | str | Path,
         *,
+        ing_id: str,
+        records: Sequence[EquityIndexEodRecord],
         manifest: SourceManifest,
-        ingestion_id: str | None = None,
+        archived_replay: bool,
+        t0: datetime,
         clock_utc: datetime | None = None,
         expected_session_range: tuple[date, date] | None = None,
+        create_snapshot: bool = True,
     ) -> FoundationIngestionOutcome:
-        """Ingest canonical NSE equity/index daily OHLCV records with session & bar controls."""
-        t0 = datetime.now(UTC)
-        ing_id = ingestion_id or f"ing_eq_{uuid.uuid4().hex[:12]}"
-        if expected_session_range is not None and self._calendar is None:
-            raise FoundationValidationError(
-                "expected_session_range requires a configured HistoricalExchangeCalendar."
-            )
-        raw_bytes = _read_bounded_json_input_bytes(records_or_path)
-        records = parse_canonical_equity_eod_bundle(records_or_path, manifest=manifest)
+        """Validate, persist, and snapshot canonical EquityIndexEodRecord rows."""
         if not records:
-            raise FoundationValidationError("Cannot ingest empty canonical equity EOD bundle.")
-        archived = self._repo.raw_archive.seal_bytes(raw_bytes, manifest=manifest)
-        self._repo.foundation_store.save_source_manifest(manifest)
+            raise FoundationValidationError("Cannot ingest empty equity/index EOD records.")
         bars: list[HistoricalPriceBar] = [r.to_historical_price_bar() for r in records]
         rejected: list[FoundationQualityFinding] = []
         accepted_recs: list[EquityIndexEodRecord] = []
@@ -538,16 +547,21 @@ class FoundationIngestionPipeline:
             self._repo.foundation_store.save_quality_report(q_rep)
             raise FoundationValidationError("; ".join(failures))
 
-        bar_write = self._repo.save_price_bars(
-            accepted_bars, grades=accepted_grades, conflict_policy=self._conflict_policy
-        )
-        self._repo.foundation_store.save_equity_eod_records(accepted_recs)
         pq_res = self._repo.parquet_store.write_records(
             dataset_kind=manifest.dataset_kind,
             dataset_version=manifest.dataset_version,
             records=accepted_recs,
             sort_keys=("observation_timestamp_utc", "canonical_instrument_id"),
         )
+        try:
+            bar_write = self._repo.save_price_bars(
+                accepted_bars, grades=accepted_grades, conflict_policy=self._conflict_policy
+            )
+            self._repo.foundation_store.save_equity_eod_records(accepted_recs)
+        except Exception:
+            if not pq_res.is_idempotent_replay:
+                shutil.rmtree(pq_res.parquet_path.parent, ignore_errors=True)
+            raise
         eq_failures = (
             (f"{bar_write.conflict_count} equity/index bar conflict(s) detected.",)
             if bar_write.conflict_count > 0
@@ -569,11 +583,15 @@ class FoundationIngestionPipeline:
             failures=eq_failures,
         )
         self._repo.foundation_store.save_quality_report(q_rep)
-        snap = create_dataset_snapshot(
-            self._repo.catalog_store,
-            query=HistoricalQueryFilter(clock_utc=clock_utc, limit=25_000),
-            quality_policy=self._quality_policy,
-            snapshot_id=f"snap_{ing_id}",
+        snap = (
+            create_dataset_snapshot(
+                self._repo.catalog_store,
+                query=HistoricalQueryFilter(clock_utc=clock_utc, limit=25_000),
+                quality_policy=self._quality_policy,
+                snapshot_id=f"snap_{ing_id}",
+            )
+            if create_snapshot
+            else None
         )
         ing_rec = FoundationIngestionRecord(
             ingestion_id=ing_id,
@@ -593,7 +611,7 @@ class FoundationIngestionPipeline:
             duplicate_count=bar_write.exact_duplicate_count,
             conflict_count=bar_write.conflict_count,
             persisted_count=bar_write.inserted_count + bar_write.distinct_source_count,
-            is_idempotent_replay=archived.is_idempotent_replay and pq_res.is_idempotent_replay,
+            is_idempotent_replay=archived_replay and pq_res.is_idempotent_replay,
             started_at_utc=t0,
             completed_at_utc=datetime.now(UTC),
             quality_report_checksum_sha256=q_rep.report_checksum_sha256,
@@ -607,7 +625,7 @@ class FoundationIngestionPipeline:
             dataset_snapshot=snap,
         )
 
-    def ingest_india_vix(
+    def ingest_canonical_equity_eod(
         self,
         records_or_path: Sequence[Mapping[str, Any]] | str | Path,
         *,
@@ -615,20 +633,87 @@ class FoundationIngestionPipeline:
         ingestion_id: str | None = None,
         clock_utc: datetime | None = None,
         expected_session_range: tuple[date, date] | None = None,
+        create_snapshot: bool = True,
     ) -> FoundationIngestionOutcome:
-        """Ingest canonical India VIX observations with quality & session checks."""
+        """Ingest canonical NSE equity/index daily OHLCV records with session & bar controls."""
         t0 = datetime.now(UTC)
-        ing_id = ingestion_id or f"ing_vix_{uuid.uuid4().hex[:12]}"
+        ing_id = ingestion_id or f"ing_eq_{uuid.uuid4().hex[:12]}"
         if expected_session_range is not None and self._calendar is None:
             raise FoundationValidationError(
                 "expected_session_range requires a configured HistoricalExchangeCalendar."
             )
         raw_bytes = _read_bounded_json_input_bytes(records_or_path)
-        vix_rows = parse_canonical_india_vix_bundle(records_or_path, manifest=manifest)
-        if not vix_rows:
-            raise FoundationValidationError("Cannot ingest empty canonical India VIX bundle.")
+        records = parse_canonical_equity_eod_bundle(records_or_path, manifest=manifest)
+        if not records:
+            raise FoundationValidationError("Cannot ingest empty canonical equity EOD bundle.")
         archived = self._repo.raw_archive.seal_bytes(raw_bytes, manifest=manifest)
         self._repo.foundation_store.save_source_manifest(manifest)
+        return self._persist_equity_eod_records(
+            ing_id=ing_id,
+            records=records,
+            manifest=manifest,
+            archived_replay=archived.is_idempotent_replay,
+            t0=t0,
+            clock_utc=clock_utc,
+            expected_session_range=expected_session_range,
+            create_snapshot=create_snapshot,
+        )
+
+    def ingest_nse_cm_eod_file(
+        self,
+        source_path: str | Path,
+        *,
+        manifest: SourceManifest,
+        filter_symbols: Sequence[str] | None = None,
+        filter_series: Sequence[str] = ("EQ",),
+        ingestion_id: str | None = None,
+        clock_utc: datetime | None = None,
+        expected_session_range: tuple[date, date] | None = None,
+        create_snapshot: bool = True,
+    ) -> FoundationIngestionOutcome:
+        """Ingest verified NSE Legacy or UDiFF CM Equity EOD CSV/ZIP file."""
+        t0 = datetime.now(UTC)
+        ing_id = ingestion_id or f"ing_cm_{uuid.uuid4().hex[:12]}"
+        if expected_session_range is not None and self._calendar is None:
+            raise FoundationValidationError(
+                "expected_session_range requires a configured HistoricalExchangeCalendar."
+            )
+        if manifest.dataset_kind != FoundationDatasetKind.EQUITY_INDEX_EOD:
+            raise FoundationValidationError("manifest.dataset_kind must be EQUITY_INDEX_EOD.")
+        archived = self._repo.raw_archive.seal_file(source_path, manifest=manifest)
+        self._repo.foundation_store.save_source_manifest(manifest)
+        cm_out = parse_nse_cm_equity_eod_adapter(
+            archived.artifact_path,
+            manifest=manifest,
+            filter_symbols=filter_symbols,
+            filter_series=filter_series,
+            available_at_utc=manifest.available_at_utc,
+        )
+        return self._persist_equity_eod_records(
+            ing_id=ing_id,
+            records=cm_out.records,
+            manifest=manifest,
+            archived_replay=archived.is_idempotent_replay,
+            t0=t0,
+            clock_utc=clock_utc,
+            expected_session_range=expected_session_range,
+            create_snapshot=create_snapshot,
+        )
+
+    def _persist_india_vix_rows(
+        self,
+        *,
+        ing_id: str,
+        vix_rows: Sequence[IndiaVixObservation],
+        manifest: SourceManifest,
+        archived_replay: bool,
+        t0: datetime,
+        clock_utc: datetime | None = None,
+        expected_session_range: tuple[date, date] | None = None,
+    ) -> FoundationIngestionOutcome:
+        """Validate and persist India VIX observations across SQLite and Parquet."""
+        if not vix_rows:
+            raise FoundationValidationError("Cannot ingest empty India VIX observations.")
         bars = [v.to_historical_price_bar() for v in vix_rows]
         rejected: list[FoundationQualityFinding] = []
         accepted_rows: list[IndiaVixObservation] = []
@@ -697,16 +782,21 @@ class FoundationIngestionPipeline:
             self._repo.foundation_store.save_quality_report(q_rep)
             raise FoundationValidationError("; ".join(failures))
 
-        bar_write = self._repo.save_price_bars(
-            accepted_bars, grades=accepted_grades, conflict_policy=self._conflict_policy
-        )
-        v_write = self._repo.foundation_store.save_india_vix(accepted_rows)
         pq_res = self._repo.parquet_store.write_records(
             dataset_kind=manifest.dataset_kind,
             dataset_version=manifest.dataset_version,
             records=accepted_rows,
             sort_keys=("observation_timestamp_utc",),
         )
+        try:
+            bar_write = self._repo.save_price_bars(
+                accepted_bars, grades=accepted_grades, conflict_policy=self._conflict_policy
+            )
+            v_write = self._repo.foundation_store.save_india_vix(accepted_rows)
+        except Exception:
+            if not pq_res.is_idempotent_replay:
+                shutil.rmtree(pq_res.parquet_path.parent, ignore_errors=True)
+            raise
         vix_failures = (
             (f"{bar_write.conflict_count} India VIX price bar conflict(s) detected.",)
             if bar_write.conflict_count > 0
@@ -746,7 +836,7 @@ class FoundationIngestionPipeline:
             duplicate_count=bar_write.exact_duplicate_count + v_write["duplicates"],
             conflict_count=bar_write.conflict_count,
             persisted_count=v_write["inserted"],
-            is_idempotent_replay=archived.is_idempotent_replay and pq_res.is_idempotent_replay,
+            is_idempotent_replay=archived_replay and pq_res.is_idempotent_replay,
             started_at_utc=t0,
             completed_at_utc=datetime.now(UTC),
             quality_report_checksum_sha256=q_rep.report_checksum_sha256,
@@ -757,6 +847,92 @@ class FoundationIngestionPipeline:
             quality_report=q_rep,
             manifest=manifest,
             parquet_write=pq_res,
+        )
+
+    def ingest_india_vix(
+        self,
+        records_or_path: Sequence[Mapping[str, Any]] | str | Path,
+        *,
+        manifest: SourceManifest,
+        ingestion_id: str | None = None,
+        clock_utc: datetime | None = None,
+        expected_session_range: tuple[date, date] | None = None,
+    ) -> FoundationIngestionOutcome:
+        """Ingest canonical India VIX observations with quality & session checks."""
+        t0 = datetime.now(UTC)
+        ing_id = ingestion_id or f"ing_vix_{uuid.uuid4().hex[:12]}"
+        if expected_session_range is not None and self._calendar is None:
+            raise FoundationValidationError(
+                "expected_session_range requires a configured HistoricalExchangeCalendar."
+            )
+        raw_bytes = _read_bounded_json_input_bytes(records_or_path)
+        vix_rows = parse_canonical_india_vix_bundle(records_or_path, manifest=manifest)
+        if not vix_rows:
+            raise FoundationValidationError("Cannot ingest empty canonical India VIX bundle.")
+        archived = self._repo.raw_archive.seal_bytes(raw_bytes, manifest=manifest)
+        self._repo.foundation_store.save_source_manifest(manifest)
+        return self._persist_india_vix_rows(
+            ing_id=ing_id,
+            vix_rows=vix_rows,
+            manifest=manifest,
+            archived_replay=archived.is_idempotent_replay,
+            t0=t0,
+            clock_utc=clock_utc,
+            expected_session_range=expected_session_range,
+        )
+
+    def ingest_nse_indices_daily_file(
+        self,
+        source_path: str | Path,
+        *,
+        manifest: SourceManifest,
+        target_index_names: Sequence[str] | None = None,
+        ingestion_id: str | None = None,
+        clock_utc: datetime | None = None,
+        expected_session_range: tuple[date, date] | None = None,
+        create_snapshot: bool = True,
+    ) -> FoundationIngestionOutcome:
+        """Ingest verified NSE `ind_close_all_DDMMYYYY.csv` for India VIX or Equity Index EOD."""
+        t0 = datetime.now(UTC)
+        ing_id = ingestion_id or f"ing_idx_{uuid.uuid4().hex[:12]}"
+        if expected_session_range is not None and self._calendar is None:
+            raise FoundationValidationError(
+                "expected_session_range requires a configured HistoricalExchangeCalendar."
+            )
+        if manifest.dataset_kind not in (
+            FoundationDatasetKind.INDIA_VIX,
+            FoundationDatasetKind.EQUITY_INDEX_EOD,
+        ):
+            raise FoundationValidationError(
+                "NSE_INDICES_DAILY_CSV requires INDIA_VIX or EQUITY_INDEX_EOD dataset_kind."
+            )
+        archived = self._repo.raw_archive.seal_file(source_path, manifest=manifest)
+        self._repo.foundation_store.save_source_manifest(manifest)
+        parsed = parse_nse_indices_daily_adapter(
+            archived.artifact_path,
+            manifest=manifest,
+            target_index_names=target_index_names,
+            available_at_utc=manifest.available_at_utc,
+        )
+        if manifest.dataset_kind == FoundationDatasetKind.INDIA_VIX:
+            return self._persist_india_vix_rows(
+                ing_id=ing_id,
+                vix_rows=parsed.india_vix_observations,
+                manifest=manifest,
+                archived_replay=archived.is_idempotent_replay,
+                t0=t0,
+                clock_utc=clock_utc,
+                expected_session_range=expected_session_range,
+            )
+        return self._persist_equity_eod_records(
+            ing_id=ing_id,
+            records=parsed.index_records,
+            manifest=manifest,
+            archived_replay=archived.is_idempotent_replay,
+            t0=t0,
+            clock_utc=clock_utc,
+            expected_session_range=expected_session_range,
+            create_snapshot=create_snapshot,
         )
 
     def ingest_risk_free_rates(
@@ -770,19 +946,26 @@ class FoundationIngestionPipeline:
         t0 = datetime.now(UTC)
         ing_id = ingestion_id or f"ing_rf_{uuid.uuid4().hex[:12]}"
         raw_bytes = _read_bounded_json_input_bytes(records_or_path)
-        archived = self._repo.raw_archive.seal_bytes(raw_bytes, manifest=manifest)
-        self._repo.foundation_store.save_source_manifest(manifest)
-
         rates: tuple[RiskFreeRateObservation, ...] = parse_canonical_risk_free_rate_bundle(
             records_or_path, manifest=manifest
         )
-        r_write = self._repo.foundation_store.save_risk_free_rates(rates)
+        if not rates:
+            raise FoundationValidationError("Cannot ingest empty risk-free rate bundle.")
+        archived = self._repo.raw_archive.seal_bytes(raw_bytes, manifest=manifest)
+        self._repo.foundation_store.save_source_manifest(manifest)
+
         pq_res = self._repo.parquet_store.write_records(
             dataset_kind=manifest.dataset_kind,
             dataset_version=manifest.dataset_version,
             records=rates,
             sort_keys=("observation_date", "benchmark", "tenor_days"),
         )
+        try:
+            r_write = self._repo.foundation_store.save_risk_free_rates(rates)
+        except Exception:
+            if not pq_res.is_idempotent_replay:
+                shutil.rmtree(pq_res.parquet_path.parent, ignore_errors=True)
+            raise
         q_rep = FoundationQualityReport(
             report_id=f"qr_{ing_id}",
             ingestion_id=ing_id,
@@ -835,6 +1018,7 @@ class FoundationIngestionPipeline:
         ingestion_id: str | None = None,
         reference_date: date | None = None,
         default_exercise_style: ExerciseStyle | None = ExerciseStyle.EUROPEAN,
+        filter_underlyings: Sequence[str] | None = None,
     ) -> tuple[FoundationIngestionOutcome, UpstoxBodAdapterOutput]:
         """Ingest verified Upstox BOD JSON fixture/file across all tiers."""
         t0 = datetime.now(UTC)
@@ -860,21 +1044,27 @@ class FoundationIngestionPipeline:
             reference_date=reference_date,
             default_exercise_style=default_exercise_style,
             source_manifest_id=manifest.manifest_id,
+            filter_underlyings=filter_underlyings,
         )
-        iv_w = self._repo.save_instrument_versions(
-            bod.instrument_versions, conflict_policy=self._conflict_policy
-        )
-        oc_w = self._repo.save_option_contracts(
-            bod.option_contracts, conflict_policy=self._conflict_policy
-        )
-        if bod.contract_specs:
-            self._repo.foundation_store.save_contract_specs(bod.contract_specs)
         pq_res = self._repo.parquet_store.write_records(
             dataset_kind=FoundationDatasetKind.INSTRUMENT_MASTER,
             dataset_version=manifest.dataset_version,
             records=bod.instrument_master_records,
             sort_keys=("version",),
         )
+        try:
+            iv_w = self._repo.save_instrument_versions(
+                bod.instrument_versions, conflict_policy=self._conflict_policy
+            )
+            oc_w = self._repo.save_option_contracts(
+                bod.option_contracts, conflict_policy=self._conflict_policy
+            )
+            if bod.contract_specs:
+                self._repo.foundation_store.save_contract_specs(bod.contract_specs)
+        except Exception:
+            if not pq_res.is_idempotent_replay:
+                shutil.rmtree(pq_res.parquet_path.parent, ignore_errors=True)
+            raise
         bod_conflicts = iv_w.conflict_count + oc_w.conflict_count
         bod_failures = (
             (f"{bod_conflicts} instrument/contract conflict(s) detected.",)
@@ -1023,4 +1213,192 @@ class FoundationIngestionPipeline:
                 manifest=manifest,
             ),
             bundle,
+        )
+
+    def ingest_nse_fo_mktlots_file(
+        self,
+        source_path: str | Path,
+        *,
+        manifest: SourceManifest,
+        effective_from_date: date,
+        circular_reference: str | None = None,
+        filter_symbols: Sequence[str] | None = None,
+        ingestion_id: str | None = None,
+    ) -> tuple[FoundationIngestionOutcome, FoMktLotsAdapterOutput]:
+        """Ingest verified NSE `fo_mktlots.csv` snapshot into lot_size_history."""
+        t0 = datetime.now(UTC)
+        ing_id = ingestion_id or f"ing_lots_{uuid.uuid4().hex[:12]}"
+        if manifest.dataset_kind != FoundationDatasetKind.LOT_SIZE_HISTORY:
+            raise FoundationValidationError("manifest.dataset_kind must be LOT_SIZE_HISTORY.")
+        archived = self._repo.raw_archive.seal_file(source_path, manifest=manifest)
+        self._repo.foundation_store.save_source_manifest(manifest)
+
+        parsed = parse_nse_fo_mktlots_adapter(
+            archived.artifact_path,
+            manifest=manifest,
+            effective_from_date=effective_from_date,
+            circular_reference=circular_reference,
+            filter_symbols=filter_symbols,
+        )
+        res = self._repo.foundation_store.save_lot_size_history(parsed.lot_size_records)
+        total = len(parsed.lot_size_records)
+        q_rep = FoundationQualityReport(
+            report_id=f"qr_{ing_id}",
+            ingestion_id=ing_id,
+            dataset_kind=manifest.dataset_kind,
+            dataset_version=manifest.dataset_version,
+            evaluated_count=total,
+            accepted_count=total,
+            rejected_count=0,
+            duplicate_count=res["duplicates"],
+            passed_fail_closed_gate=True,
+        )
+        self._repo.foundation_store.save_quality_report(q_rep)
+        ing_rec = FoundationIngestionRecord(
+            ingestion_id=ing_id,
+            dataset_kind=manifest.dataset_kind,
+            dataset_version=manifest.dataset_version,
+            source_manifest_id=manifest.manifest_id,
+            raw_sha256=manifest.raw_sha256,
+            normalized_sha256=None,
+            storage_tiers=(
+                FoundationStorageTier.RAW_IMMUTABLE,
+                FoundationStorageTier.CANONICAL_SQLITE,
+            ),
+            submitted_count=total,
+            accepted_count=total,
+            rejected_count=0,
+            duplicate_count=res["duplicates"],
+            conflict_count=0,
+            persisted_count=res["inserted"],
+            is_idempotent_replay=archived.is_idempotent_replay,
+            started_at_utc=t0,
+            completed_at_utc=datetime.now(UTC),
+            quality_report_checksum_sha256=q_rep.report_checksum_sha256,
+        )
+        self._repo.foundation_store.save_ingestion_record(ing_rec)
+        return (
+            FoundationIngestionOutcome(
+                ingestion_record=ing_rec,
+                quality_report=q_rep,
+                manifest=manifest,
+            ),
+            parsed,
+        )
+
+    def ingest_nse_equity_master_file(
+        self,
+        source_path: str | Path,
+        *,
+        manifest: SourceManifest,
+        filter_symbols: Sequence[str] | None = None,
+        ingestion_id: str | None = None,
+    ) -> tuple[FoundationIngestionOutcome, tuple[NseEquityMasterEntry, ...]]:
+        """Ingest verified NSE `EQUITY_L.csv` listed equities across Raw, SQLite, and Parquet."""
+        t0 = datetime.now(UTC)
+        ing_id = ingestion_id or f"ing_eqm_{uuid.uuid4().hex[:12]}"
+        if manifest.dataset_kind != FoundationDatasetKind.INSTRUMENT_MASTER:
+            raise FoundationValidationError("manifest.dataset_kind must be INSTRUMENT_MASTER.")
+        archived = self._repo.raw_archive.seal_file(source_path, manifest=manifest)
+        self._repo.foundation_store.save_source_manifest(manifest)
+
+        entries = parse_nse_equity_master_adapter(
+            archived.artifact_path,
+            manifest=manifest,
+            filter_symbols=filter_symbols,
+        )
+        if not entries:
+            raise FoundationValidationError(
+                "EQUITY_L.csv ingestion produced zero matching equities."
+            )
+
+        versions: list[HistoricalInstrumentVersion] = []
+        for entry in entries:
+            eff_from = datetime.combine(entry.date_of_listing, datetime.min.time(), tzinfo=UTC)
+            eff_from = eff_from.replace(hour=3, minute=45)
+            avail = min(eff_from, manifest.available_at_utc)
+            if eff_from > manifest.available_at_utc:
+                eff_from = manifest.available_at_utc
+            versions.append(
+                HistoricalInstrumentVersion(
+                    canonical_instrument_id=f"NSE:CM:{entry.symbol}:{entry.series}:V1",
+                    underlying_id=f"NSE:EQ:{entry.symbol}",
+                    exchange="NSE",
+                    segment="CM",
+                    instrument_kind=InstrumentKind.EQUITY,
+                    trading_symbol=entry.symbol,
+                    currency="INR",
+                    status=InstrumentStatus.ACTIVE,
+                    effective_from_utc=eff_from,
+                    available_at_utc=avail,
+                    isin=entry.isin,
+                    source_provider=manifest.source_identifier,
+                )
+            )
+        pq_res = self._repo.parquet_store.write_records(
+            dataset_kind=FoundationDatasetKind.INSTRUMENT_MASTER,
+            dataset_version=manifest.dataset_version,
+            records=versions,
+            sort_keys=("canonical_instrument_id",),
+        )
+        try:
+            iv_w = self._repo.save_instrument_versions(
+                versions, conflict_policy=self._conflict_policy
+            )
+        except Exception:
+            if not pq_res.is_idempotent_replay:
+                shutil.rmtree(pq_res.parquet_path.parent, ignore_errors=True)
+            raise
+
+        eq_conflicts = iv_w.conflict_count
+        q_rep = FoundationQualityReport(
+            report_id=f"qr_{ing_id}",
+            ingestion_id=ing_id,
+            dataset_kind=manifest.dataset_kind,
+            dataset_version=manifest.dataset_version,
+            evaluated_count=len(entries),
+            accepted_count=len(versions),
+            rejected_count=0,
+            duplicate_count=iv_w.exact_duplicate_count,
+            conflict_count=eq_conflicts,
+            passed_fail_closed_gate=(eq_conflicts == 0),
+            failures=(
+                (f"{eq_conflicts} EQUITY_L.csv version conflict(s) detected.",)
+                if eq_conflicts > 0
+                else ()
+            ),
+        )
+        self._repo.foundation_store.save_quality_report(q_rep)
+        ing_rec = FoundationIngestionRecord(
+            ingestion_id=ing_id,
+            dataset_kind=manifest.dataset_kind,
+            dataset_version=manifest.dataset_version,
+            source_manifest_id=manifest.manifest_id,
+            raw_sha256=manifest.raw_sha256,
+            normalized_sha256=pq_res.canonical_content_sha256,
+            storage_tiers=(
+                FoundationStorageTier.RAW_IMMUTABLE,
+                FoundationStorageTier.CANONICAL_SQLITE,
+                FoundationStorageTier.NORMALIZED_PARQUET,
+            ),
+            submitted_count=len(entries),
+            accepted_count=len(versions),
+            rejected_count=0,
+            duplicate_count=iv_w.exact_duplicate_count,
+            conflict_count=eq_conflicts,
+            persisted_count=iv_w.inserted_count + iv_w.distinct_source_count,
+            is_idempotent_replay=archived.is_idempotent_replay and pq_res.is_idempotent_replay,
+            started_at_utc=t0,
+            completed_at_utc=datetime.now(UTC),
+            quality_report_checksum_sha256=q_rep.report_checksum_sha256,
+        )
+        self._repo.foundation_store.save_ingestion_record(ing_rec)
+        return (
+            FoundationIngestionOutcome(
+                ingestion_record=ing_rec,
+                quality_report=q_rep,
+                manifest=manifest,
+                parquet_write=pq_res,
+            ),
+            entries,
         )

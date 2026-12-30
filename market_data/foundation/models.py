@@ -49,6 +49,8 @@ from market_data.foundation._common import (
     validate_strict_int,
 )
 from market_data.foundation.enums import (
+    AcquisitionAccessStatus,
+    CompletenessStatus,
     FormatSupportStatus,
     FoundationDatasetKind,
     FoundationStorageTier,
@@ -67,6 +69,7 @@ from market_data.historical.contracts import HistoricalOptionContract
 from market_data.historical.enums import (
     BhavcopyFormat,
     DataOrigin,
+    HistoricalDataGrade,
 )
 from market_data.historical.instruments import CorporateActionRecord, HistoricalInstrumentVersion
 from market_data.historical.quality import HistoricalValidationFinding
@@ -80,9 +83,14 @@ from market_data.historical.quotes import (
 from market_data.instruments import _validate_exercise_style, _validate_option_type
 
 __all__ = [
+    "AcquisitionSourceRecord",
+    "BlockedSourceRecord",
     "CanonicalOptionIdentifier",
     "ContractSpecificationRecord",
     "CorporateActionEvent",
+    "DatasetCatalog",
+    "DatasetCatalogEntry",
+    "DatasetQualityMetrics",
     "DerivativesBhavcopyRecord",
     "EquityIndexEodRecord",
     "ExpiryScheduleRecord",
@@ -92,6 +100,7 @@ __all__ = [
     "IndiaVixObservation",
     "InstrumentMasterRecord",
     "LotSizeHistoryRecord",
+    "Phase13DatasetQualityReport",
     "RiskFreeRateObservation",
     "SourceManifest",
     "TradingSessionCalendarRecord",
@@ -1446,4 +1455,424 @@ class FoundationIngestionRecord(BaseModel):
             raise FoundationValidationError(
                 "accepted_count + rejected_count cannot exceed submitted_count."
             )
+        return self
+
+
+class AcquisitionSourceRecord(BaseModel):
+    """Auditable metadata record for an officially acquired or circular-derived dataset file."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    source_id: str
+    dataset_kind: FoundationDatasetKind
+    source_format: SourceFormatKind
+    access_status: AcquisitionAccessStatus
+    source_name: str
+    source_url: str
+    relative_path: str
+    sha256: str
+    byte_size: int
+    downloaded_at_utc: datetime
+    publication_date: date | None = None
+    effective_from_date: date | None = None
+    effective_to_date: date | None = None
+    licensing_conditions: str
+    notes: str | None = None
+
+    @field_validator("source_id", "source_name", mode="before")
+    @classmethod
+    def _val_names(cls, value: object, info: Any) -> str:
+        return validate_bounded_text(value, str(info.field_name), max_length=MAX_IDENTIFIER_LENGTH)
+
+    @field_validator("dataset_kind", mode="before")
+    @classmethod
+    def _val_kind(cls, value: object) -> FoundationDatasetKind:
+        return validate_enum_member(value, FoundationDatasetKind, "dataset_kind")
+
+    @field_validator("source_format", mode="before")
+    @classmethod
+    def _val_fmt(cls, value: object) -> SourceFormatKind:
+        return validate_enum_member(value, SourceFormatKind, "source_format")
+
+    @field_validator("access_status", mode="before")
+    @classmethod
+    def _val_status(cls, value: object) -> AcquisitionAccessStatus:
+        return validate_enum_member(value, AcquisitionAccessStatus, "access_status")
+
+    @field_validator("source_url", "relative_path", "licensing_conditions", mode="before")
+    @classmethod
+    def _val_texts(cls, value: object, info: Any) -> str:
+        return validate_bounded_text(value, str(info.field_name), max_length=MAX_TEXT_LENGTH)
+
+    @field_validator("sha256", mode="before")
+    @classmethod
+    def _val_sha(cls, value: object) -> str:
+        return validate_sha256_required(value, "sha256")
+
+    @field_validator("byte_size", mode="before")
+    @classmethod
+    def _val_bytes(cls, value: object) -> int:
+        return validate_strict_int(value, "byte_size", minimum=1, maximum=1_000_000_000)
+
+    @field_validator("downloaded_at_utc", mode="before")
+    @classmethod
+    def _val_dt(cls, value: object) -> datetime:
+        return validate_bounded_utc_timestamp(value, "downloaded_at_utc")
+
+    @field_validator("publication_date", "effective_from_date", "effective_to_date", mode="before")
+    @classmethod
+    def _val_dates(cls, value: object, info: Any) -> date | None:
+        if value is None:
+            return None
+        return validate_strict_date_field(value, str(info.field_name))
+
+    @field_validator("notes", mode="before")
+    @classmethod
+    def _val_notes(cls, value: object) -> str | None:
+        return validate_opt_bounded_text(value, "notes", max_length=MAX_TEXT_LENGTH)
+
+
+class BlockedSourceRecord(BaseModel):
+    """Honest record of an external dataset that could not be obtained via static unauth fetch."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    dataset_kind: FoundationDatasetKind
+    source_name: str
+    attempted_urls: tuple[str, ...]
+    attempted_at_utc: datetime
+    blocker_category: str
+    blocker_details: str
+    resolution_requirement: str
+
+    @field_validator("dataset_kind", mode="before")
+    @classmethod
+    def _val_kind(cls, value: object) -> FoundationDatasetKind:
+        return validate_enum_member(value, FoundationDatasetKind, "dataset_kind")
+
+    @field_validator("source_name", "blocker_category", mode="before")
+    @classmethod
+    def _val_short(cls, value: object, info: Any) -> str:
+        return validate_bounded_text(value, str(info.field_name), max_length=MAX_IDENTIFIER_LENGTH)
+
+    @field_validator("attempted_urls", mode="before")
+    @classmethod
+    def _val_urls(cls, value: object) -> tuple[str, ...]:
+        raw = validate_seq(value, "attempted_urls", min_items=1, max_items=16)
+        return tuple(
+            validate_bounded_text(u, "attempted_urls[]", max_length=MAX_TEXT_LENGTH) for u in raw
+        )
+
+    @field_validator("attempted_at_utc", mode="before")
+    @classmethod
+    def _val_ts(cls, value: object) -> datetime:
+        return validate_bounded_utc_timestamp(value, "attempted_at_utc")
+
+    @field_validator("blocker_details", "resolution_requirement", mode="before")
+    @classmethod
+    def _val_long(cls, value: object, info: Any) -> str:
+        return validate_bounded_text(value, str(info.field_name), max_length=MAX_TEXT_LENGTH)
+
+
+class DatasetQualityMetrics(BaseModel):
+    """Quantitative Stage 5 dataset quality breakdown without silent imputation."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    expected_trading_sessions: int
+    observed_trading_sessions: int
+    session_completeness_ratio: Decimal
+    distinct_underlyings_covered: int
+    distinct_contracts_covered: int
+    distinct_expiries_covered: int
+    distinct_strikes_covered: int
+    missing_session_count: int
+    duplicate_record_count: int
+    conflict_record_count: int
+    invalid_price_count: int
+    zero_ltp_option_rows: int = 0
+    zero_settle_option_rows: int = 0
+    eod_settlement_quote_count: int = 0
+    observed_l1_quote_count: int = 0
+    corporate_action_consistent: bool
+    contract_spec_consistent: bool
+    fee_schedule_coverage_complete: bool
+    provenance_integrity_verified: bool
+
+    @field_validator(
+        "expected_trading_sessions",
+        "observed_trading_sessions",
+        "distinct_underlyings_covered",
+        "distinct_contracts_covered",
+        "distinct_expiries_covered",
+        "distinct_strikes_covered",
+        "missing_session_count",
+        "duplicate_record_count",
+        "conflict_record_count",
+        "invalid_price_count",
+        "zero_ltp_option_rows",
+        "zero_settle_option_rows",
+        "eod_settlement_quote_count",
+        "observed_l1_quote_count",
+        mode="before",
+    )
+    @classmethod
+    def _val_ints(cls, value: object, info: Any) -> int:
+        return validate_strict_int(value, str(info.field_name), minimum=0)
+
+    @field_validator("session_completeness_ratio", mode="before")
+    @classmethod
+    def _val_ratio(cls, value: object) -> Decimal:
+        d = coerce_nonneg_decimal_field(value, "session_completeness_ratio")
+        if d > _ONE:
+            raise FoundationValidationError("session_completeness_ratio cannot exceed 1.")
+        return d
+
+    @field_validator(
+        "corporate_action_consistent",
+        "contract_spec_consistent",
+        "fee_schedule_coverage_complete",
+        "provenance_integrity_verified",
+        mode="before",
+    )
+    @classmethod
+    def _val_bools(cls, value: object, info: Any) -> bool:
+        return validate_strict_bool(value, str(info.field_name))
+
+
+class Phase13DatasetQualityReport(BaseModel):
+    """Comprehensive Stage 5 dataset-level quality assessment report."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    report_id: str
+    generated_at_utc: datetime
+    date_range_start: date | None = None
+    date_range_end: date | None = None
+    overall_completeness: CompletenessStatus
+    ready_for_continuous_walk_forward: bool
+    ready_for_observed_l1_backtesting: bool
+    ready_for_structural_parser_and_regime_research: bool
+    acceptance_thresholds: Mapping[str, str]
+    section_statuses: Mapping[str, CompletenessStatus]
+    metrics: DatasetQualityMetrics
+    gaps_and_blockers: tuple[str, ...] = ()
+    report_checksum_sha256: str = ""
+
+    @field_validator("report_id", mode="before")
+    @classmethod
+    def _val_id(cls, value: object) -> str:
+        return validate_bounded_text(value, "report_id", max_length=MAX_IDENTIFIER_LENGTH)
+
+    @field_validator("generated_at_utc", mode="before")
+    @classmethod
+    def _val_ts(cls, value: object) -> datetime:
+        return validate_bounded_utc_timestamp(value, "generated_at_utc")
+
+    @field_validator("date_range_start", "date_range_end", mode="before")
+    @classmethod
+    def _val_dates(cls, value: object, info: Any) -> date | None:
+        if value is None:
+            return None
+        return validate_strict_date_field(value, str(info.field_name))
+
+    @field_validator("overall_completeness", mode="before")
+    @classmethod
+    def _val_comp(cls, value: object) -> CompletenessStatus:
+        return validate_enum_member(value, CompletenessStatus, "overall_completeness")
+
+    @field_validator(
+        "ready_for_continuous_walk_forward",
+        "ready_for_observed_l1_backtesting",
+        "ready_for_structural_parser_and_regime_research",
+        mode="before",
+    )
+    @classmethod
+    def _val_bools(cls, value: object, info: Any) -> bool:
+        return validate_strict_bool(value, str(info.field_name))
+
+    @field_validator("acceptance_thresholds", mode="before")
+    @classmethod
+    def _val_thresh(cls, value: object) -> Mapping[str, str]:
+        return freeze_str_map(value, "acceptance_thresholds")
+
+    @field_validator("section_statuses", mode="before")
+    @classmethod
+    def _val_sec(cls, value: object) -> Mapping[str, CompletenessStatus]:
+        if not isinstance(value, Mapping):
+            raise FoundationValidationError("section_statuses must be a mapping.")
+        return MappingProxyType(
+            {
+                validate_bounded_text(
+                    k, "section_statuses.key", max_length=64
+                ): validate_enum_member(v, CompletenessStatus, f"section_statuses[{k}]")
+                for k, v in sorted(value.items(), key=lambda p: str(p[0]))
+            }
+        )
+
+    @field_serializer("acceptance_thresholds", "section_statuses")
+    def _ser_maps(self, value: Mapping[str, Any]) -> dict[str, Any]:
+        return {str(k): v.value if hasattr(v, "value") else v for k, v in value.items()}
+
+    @field_validator("gaps_and_blockers", mode="before")
+    @classmethod
+    def _val_gaps(cls, value: object) -> tuple[str, ...]:
+        raw = validate_seq(value, "gaps_and_blockers", max_items=128)
+        return tuple(
+            validate_bounded_text(x, "gaps_and_blockers[]", max_length=MAX_TEXT_LENGTH) for x in raw
+        )
+
+    @model_validator(mode="after")
+    def _seal_report(self) -> Phase13DatasetQualityReport:
+        # Enforce honesty: EOD-only or missing sessions cannot falsely claim L1 or WF readiness.
+        if self.metrics.observed_l1_quote_count == 0 and self.ready_for_observed_l1_backtesting:
+            raise FoundationValidationError(
+                "Cannot mark ready_for_observed_l1_backtesting=True with zero L1 quotes."
+            )
+        if self.metrics.missing_session_count > 0 and self.ready_for_continuous_walk_forward:
+            raise FoundationValidationError(
+                "Cannot mark ready_for_continuous_walk_forward=True when missing sessions exist."
+            )
+        if self.ready_for_continuous_walk_forward and (
+            self.metrics.observed_l1_quote_count == 0
+            or self.metrics.conflict_record_count > 0
+            or self.metrics.invalid_price_count > 0
+            or not self.metrics.provenance_integrity_verified
+            or not self.metrics.fee_schedule_coverage_complete
+        ):
+            raise FoundationValidationError(
+                "ready_for_continuous_walk_forward=True requires L1 quotes, zero conflicts/invalid "
+                "prices, verified provenance, and complete fee coverage."
+            )
+        payload = self.model_dump(mode="json", exclude={"report_checksum_sha256"})
+        digest = compute_foundation_sha256(payload)
+        if self.report_checksum_sha256 and self.report_checksum_sha256 != digest:
+            raise FoundationValidationError(
+                "Phase13DatasetQualityReport report_checksum_sha256 fails tamper check."
+            )
+        object.__setattr__(self, "report_checksum_sha256", digest)
+        return self
+
+
+class DatasetCatalogEntry(BaseModel):
+    """Single reproducible dataset inventory entry for Stage 6 catalog reporting."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    dataset_identifier: str
+    dataset_kind: FoundationDatasetKind
+    source: str
+    source_format: SourceFormatKind
+    date_range_start: date | None = None
+    date_range_end: date | None = None
+    instruments: tuple[str, ...] = ()
+    record_count: int
+    file_count: int
+    checksums_sha256: tuple[str, ...] = ()
+    provenance_grade: HistoricalDataGrade
+    data_quality_status: CompletenessStatus
+    licensing_restrictions: str
+    known_gaps: tuple[str, ...] = ()
+
+    @field_validator("dataset_identifier", "source", mode="before")
+    @classmethod
+    def _val_ids(cls, value: object, info: Any) -> str:
+        return validate_bounded_text(value, str(info.field_name), max_length=MAX_IDENTIFIER_LENGTH)
+
+    @field_validator("dataset_kind", mode="before")
+    @classmethod
+    def _val_kind(cls, value: object) -> FoundationDatasetKind:
+        return validate_enum_member(value, FoundationDatasetKind, "dataset_kind")
+
+    @field_validator("source_format", mode="before")
+    @classmethod
+    def _val_fmt(cls, value: object) -> SourceFormatKind:
+        return validate_enum_member(value, SourceFormatKind, "source_format")
+
+    @field_validator("date_range_start", "date_range_end", mode="before")
+    @classmethod
+    def _val_dates(cls, value: object, info: Any) -> date | None:
+        if value is None:
+            return None
+        return validate_strict_date_field(value, str(info.field_name))
+
+    @field_validator("instruments", mode="before")
+    @classmethod
+    def _val_insts(cls, value: object) -> tuple[str, ...]:
+        raw = validate_seq(value, "instruments", max_items=10_000)
+        return tuple(
+            validate_bounded_text(x, "instruments[]", max_length=MAX_IDENTIFIER_LENGTH) for x in raw
+        )
+
+    @field_validator("record_count", "file_count", mode="before")
+    @classmethod
+    def _val_cnt(cls, value: object, info: Any) -> int:
+        return validate_strict_int(value, str(info.field_name), minimum=0)
+
+    @field_validator("checksums_sha256", mode="before")
+    @classmethod
+    def _val_shas(cls, value: object) -> tuple[str, ...]:
+        raw = validate_seq(value, "checksums_sha256", max_items=5_000)
+        return tuple(validate_sha256_required(x, "checksums_sha256[]") for x in raw)
+
+    @field_validator("provenance_grade", mode="before")
+    @classmethod
+    def _val_grade(cls, value: object) -> HistoricalDataGrade:
+        return validate_enum_member(value, HistoricalDataGrade, "provenance_grade")
+
+    @field_validator("data_quality_status", mode="before")
+    @classmethod
+    def _val_dqs(cls, value: object) -> CompletenessStatus:
+        return validate_enum_member(value, CompletenessStatus, "data_quality_status")
+
+    @field_validator("licensing_restrictions", mode="before")
+    @classmethod
+    def _val_lic(cls, value: object) -> str:
+        return validate_bounded_text(value, "licensing_restrictions", max_length=MAX_TEXT_LENGTH)
+
+    @field_validator("known_gaps", mode="before")
+    @classmethod
+    def _val_gaps(cls, value: object) -> tuple[str, ...]:
+        raw = validate_seq(value, "known_gaps", max_items=64)
+        return tuple(
+            validate_bounded_text(x, "known_gaps[]", max_length=MAX_TEXT_LENGTH) for x in raw
+        )
+
+
+class DatasetCatalog(BaseModel):
+    """Complete Stage 6 reproducible dataset inventory with SHA-256 verification."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    catalog_id: str
+    generated_at_utc: datetime
+    repository_root: str
+    entries: tuple[DatasetCatalogEntry, ...]
+    blocked_sources: tuple[BlockedSourceRecord, ...] = ()
+    catalog_checksum_sha256: str = ""
+
+    @field_validator("catalog_id", mode="before")
+    @classmethod
+    def _val_id(cls, value: object) -> str:
+        return validate_bounded_text(value, "catalog_id", max_length=MAX_IDENTIFIER_LENGTH)
+
+    @field_validator("generated_at_utc", mode="before")
+    @classmethod
+    def _val_ts(cls, value: object) -> datetime:
+        return validate_bounded_utc_timestamp(value, "generated_at_utc")
+
+    @field_validator("repository_root", mode="before")
+    @classmethod
+    def _val_root(cls, value: object) -> str:
+        return validate_bounded_text(value, "repository_root", max_length=MAX_TEXT_LENGTH)
+
+    @model_validator(mode="after")
+    def _seal_catalog(self) -> DatasetCatalog:
+        payload = self.model_dump(mode="json", exclude={"catalog_checksum_sha256"})
+        digest = compute_foundation_sha256(payload)
+        if self.catalog_checksum_sha256 and self.catalog_checksum_sha256 != digest:
+            raise FoundationValidationError(
+                "DatasetCatalog catalog_checksum_sha256 fails tamper check."
+            )
+        object.__setattr__(self, "catalog_checksum_sha256", digest)
         return self

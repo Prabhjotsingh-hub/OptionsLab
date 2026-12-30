@@ -7,6 +7,7 @@ import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -632,12 +633,40 @@ class FoundationSQLiteStore:
                 "SELECT payload_json FROM lot_size_history "
                 "WHERE underlying_symbol = ? AND eff_from_int <= ? "
                 "AND (eff_to_int IS NULL OR eff_to_int >= ?) "
-                f"{causal_sql} ORDER BY eff_from_int DESC, avail_ts_us DESC LIMIT 1",
+                f"{causal_sql} ORDER BY eff_from_int DESC, avail_ts_us DESC, "
+                "lot_record_id DESC LIMIT 1",
                 tuple(params),
             ).fetchone()
             if row is None:
                 return None
             return LotSizeHistoryRecord.model_validate(json.loads(str(row["payload_json"])))
+
+    def list_lot_sizes_as_of(
+        self,
+        *,
+        underlying_symbol: str,
+        target_date: date,
+        clock_utc: datetime | None = None,
+    ) -> tuple[LotSizeHistoryRecord, ...]:
+        """Return effective-dated lot records active for `underlying_symbol` on `target_date`."""
+        td_int = _date_int(validate_strict_date_field(target_date, "target_date"))
+        params: list[Any] = [underlying_symbol, td_int, td_int]
+        causal_sql = ""
+        if clock_utc is not None:
+            causal_sql = " AND avail_ts_us <= ?"
+            params.append(_dt_us(validate_bounded_utc_timestamp(clock_utc, "clock_utc")))
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM lot_size_history "
+                "WHERE underlying_symbol = ? AND eff_from_int <= ? "
+                "AND (eff_to_int IS NULL OR eff_to_int >= ?) "
+                f"{causal_sql} ORDER BY eff_from_int DESC, avail_ts_us DESC, lot_record_id DESC",
+                tuple(params),
+            ).fetchall()
+            return tuple(
+                LotSizeHistoryRecord.model_validate(json.loads(str(r["payload_json"])))
+                for r in rows
+            )
 
     def save_expiry_schedules(self, records: Sequence[ExpiryScheduleRecord]) -> dict[str, int]:
         """Persist effective-dated expiry rules idempotently."""
@@ -1028,6 +1057,187 @@ class FoundationSQLiteStore:
                     canonical_json_dumps(payload),
                 ),
             )
+
+    def list_source_manifests(self) -> tuple[SourceManifest, ...]:
+        """Return all persisted SourceManifest records ordered by manifest_id."""
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM source_manifests ORDER BY manifest_id ASC"
+            ).fetchall()
+            return tuple(
+                SourceManifest.model_validate(json.loads(str(r["payload_json"]))) for r in rows
+            )
+
+    def list_quality_reports(self) -> tuple[FoundationQualityReport, ...]:
+        """Return all persisted FoundationQualityReport records ordered by report_id."""
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM quality_reports ORDER BY report_id ASC"
+            ).fetchall()
+            return tuple(
+                FoundationQualityReport.model_validate(json.loads(str(r["payload_json"])))
+                for r in rows
+            )
+
+    def list_lot_size_history(self) -> tuple[LotSizeHistoryRecord, ...]:
+        """Return all persisted LotSizeHistoryRecord entries."""
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM lot_size_history "
+                "ORDER BY underlying_symbol ASC, eff_from_int ASC"
+            ).fetchall()
+            return tuple(
+                LotSizeHistoryRecord.model_validate(json.loads(str(r["payload_json"])))
+                for r in rows
+            )
+
+    def list_expiry_schedules(self) -> tuple[ExpiryScheduleRecord, ...]:
+        """Return all persisted ExpiryScheduleRecord entries."""
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM expiry_schedules "
+                "ORDER BY underlying_symbol ASC, schedule_record_id ASC"
+            ).fetchall()
+            return tuple(
+                ExpiryScheduleRecord.model_validate(json.loads(str(r["payload_json"])))
+                for r in rows
+            )
+
+    def list_trading_calendars(self) -> tuple[TradingSessionCalendarRecord, ...]:
+        """Return all persisted TradingSessionCalendarRecord entries."""
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM calendar_records ORDER BY calendar_id ASC, record_id ASC"
+            ).fetchall()
+            return tuple(
+                TradingSessionCalendarRecord.model_validate(json.loads(str(r["payload_json"])))
+                for r in rows
+            )
+
+    def list_fee_schedules(self) -> tuple[VersionedTransactionFeeRecord, ...]:
+        """Return all persisted VersionedTransactionFeeRecord entries."""
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM fee_schedules "
+                "ORDER BY exchange ASC, segment ASC, eff_from_int ASC"
+            ).fetchall()
+            return tuple(
+                VersionedTransactionFeeRecord.model_validate(json.loads(str(r["payload_json"])))
+                for r in rows
+            )
+
+    def list_risk_free_rates(self) -> tuple[RiskFreeRateObservation, ...]:
+        """Return all persisted RiskFreeRateObservation entries."""
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM risk_free_rates ORDER BY obs_date_int ASC, benchmark ASC"
+            ).fetchall()
+            return tuple(
+                RiskFreeRateObservation.model_validate(json.loads(str(r["payload_json"])))
+                for r in rows
+            )
+
+    def summarize_bhavcopy_coverage(self) -> dict[str, Any]:
+        """Stream-aggregate exact coverage metrics from derivatives_bhavcopy."""
+        row_count = 0
+        trade_dates: set[str] = set()
+        underlyings: set[str] = set()
+        contracts: set[str] = set()
+        expiries: set[str] = set()
+        strikes: set[str] = set()
+        dataset_versions: set[str] = set()
+        zero_ltp_rows = 0
+        zero_settle_rows = 0
+        negative_price_rows = 0
+        eod_settlement_rows = 0
+        observed_l1_rows = 0
+        lots_by_dt_sym: dict[tuple[str, str], set[str]] = {}
+
+        with self._connection() as conn:
+            cursor = conn.execute("SELECT payload_json FROM derivatives_bhavcopy")
+            for r in cursor:
+                row_count += 1
+                obj = json.loads(str(r["payload_json"]))
+                td_str = str(obj["trade_date"]) if obj.get("trade_date") else ""
+                sym_str = str(obj["underlying_symbol"]) if obj.get("underlying_symbol") else ""
+                if td_str:
+                    trade_dates.add(td_str)
+                if sym_str:
+                    underlyings.add(sym_str)
+                if obj.get("canonical_contract_id"):
+                    contracts.add(str(obj["canonical_contract_id"]))
+                if obj.get("expiration_date"):
+                    expiries.add(str(obj["expiration_date"]))
+                if obj.get("strike_price") is not None:
+                    strikes.add(str(obj["strike_price"]))
+                if obj.get("dataset_version"):
+                    dataset_versions.add(str(obj["dataset_version"]))
+                if td_str and sym_str and obj.get("lot_size") is not None:
+                    lot_norm = format(Decimal(str(obj["lot_size"])).normalize(), "f")
+                    lots_by_dt_sym.setdefault((td_str, sym_str), set()).add(lot_norm)
+                lp = obj.get("last_price")
+                sp = obj.get("settlement_price")
+                if lp is not None and Decimal(str(lp)) == Decimal("0"):
+                    zero_ltp_rows += 1
+                if sp is not None and Decimal(str(sp)) == Decimal("0"):
+                    zero_settle_rows += 1
+                for price_key in ("open", "high", "low", "close", "last_price", "settlement_price"):
+                    p = obj.get(price_key)
+                    if p is not None and Decimal(str(p)) < Decimal("0"):
+                        negative_price_rows += 1
+                origin = (obj.get("provenance") or {}).get("data_origin")
+                if origin == "EXCHANGE_SETTLEMENT":
+                    eod_settlement_rows += 1
+                elif origin == "OBSERVED":
+                    observed_l1_rows += 1
+
+        return {
+            "row_count": row_count,
+            "trade_dates": tuple(sorted(trade_dates)),
+            "underlyings": tuple(sorted(underlyings)),
+            "distinct_contracts": len(contracts),
+            "distinct_expiries": len(expiries),
+            "distinct_strikes": len(strikes),
+            "dataset_versions": tuple(sorted(dataset_versions)),
+            "zero_ltp_rows": zero_ltp_rows,
+            "zero_settle_rows": zero_settle_rows,
+            "negative_price_rows": negative_price_rows,
+            "eod_settlement_rows": eod_settlement_rows,
+            "observed_l1_rows": observed_l1_rows,
+            "observed_lots_by_date_symbol": {
+                f"{k[0]}|{k[1]}": tuple(sorted(v)) for k, v in sorted(lots_by_dt_sym.items())
+            },
+        }
+
+    def summarize_equity_eod_coverage(self) -> dict[str, Any]:
+        """Stream-aggregate complete equity/index EOD coverage without 25k query truncation."""
+        row_count = 0
+        trade_dates: set[str] = set()
+        underlyings: set[str] = set()
+        invalid_prices = 0
+        with self._connection() as conn:
+            cursor = conn.execute("SELECT payload_json FROM equity_index_eod")
+            for r in cursor:
+                row_count += 1
+                obj = json.loads(str(r["payload_json"]))
+                ts_raw = obj.get("observation_timestamp_utc")
+                if ts_raw:
+                    dt = validate_bounded_utc_timestamp(str(ts_raw), "observation_timestamp_utc")
+                    trade_dates.add(dt.date().isoformat())
+                sym = obj.get("underlying_symbol")
+                if sym:
+                    underlyings.add(str(sym))
+                for pk in ("open", "high", "low", "close"):
+                    pv = obj.get(pk)
+                    if pv is None or Decimal(str(pv)) <= Decimal("0"):
+                        invalid_prices += 1
+                        break
+        return {
+            "row_count": row_count,
+            "trade_dates": tuple(sorted(trade_dates)),
+            "underlyings": tuple(sorted(underlyings)),
+            "invalid_price_count": invalid_prices,
+        }
 
     def verify_foundation_integrity(self) -> tuple[int, list[CorruptRecordEntry]]:
         """Verify stored checksum digests across all foundation tables."""

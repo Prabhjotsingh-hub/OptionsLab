@@ -225,3 +225,37 @@ class ParquetAnalyticalStore:
             )
         table = pq.read_table(parquet_path)
         return list(table.to_pylist())
+
+    def list_versions(self, dataset_kind: FoundationDatasetKind) -> tuple[str, ...]:
+        """Return sorted dataset versions sealed in normalized Parquet store."""
+        kind_dir = self._root / dataset_kind.value
+        if not kind_dir.exists():
+            return ()
+        return tuple(
+            sorted(
+                p.name.removeprefix("version=")
+                for p in kind_dir.iterdir()
+                if p.is_dir() and p.name.startswith("version=")
+            )
+        )
+
+    def verify_partition(
+        self,
+        *,
+        dataset_kind: FoundationDatasetKind,
+        dataset_version: str,
+    ) -> str:
+        """Verify stored Parquet file bytes match sidecar SHA-256 without loading full rows."""
+        parquet_path, manifest_path = self._partition_paths(dataset_kind, dataset_version)
+        if not parquet_path.exists() or not manifest_path.exists():
+            raise RawArchiveIntegrityError(
+                f"Missing Parquet partition or manifest for {dataset_kind.value}/{dataset_version}."
+            )
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        actual_sha = compute_bytes_sha256(parquet_path.read_bytes())
+        expected_sha = str(manifest.get("parquet_file_sha256", ""))
+        if actual_sha != expected_sha:
+            raise RawArchiveIntegrityError(
+                f"Parquet integrity failure for {parquet_path}: checksum mismatch."
+            )
+        return actual_sha

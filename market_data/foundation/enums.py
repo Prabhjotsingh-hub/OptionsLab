@@ -5,13 +5,33 @@ from __future__ import annotations
 from enum import StrEnum
 
 __all__ = [
+    "AcquisitionAccessStatus",
     "ChainAssemblyMode",
+    "CompletenessStatus",
     "FormatSupportStatus",
     "FoundationDatasetKind",
     "FoundationStorageTier",
     "ReferenceRateBenchmark",
     "SourceFormatKind",
 ]
+
+
+class CompletenessStatus(StrEnum):
+    """Explicit Stage 5 dataset completeness classification."""
+
+    COMPLETE = "COMPLETE"
+    PARTIALLY_COMPLETE = "PARTIALLY_COMPLETE"
+    INCOMPLETE = "INCOMPLETE"
+    UNAVAILABLE = "UNAVAILABLE"
+
+
+class AcquisitionAccessStatus(StrEnum):
+    """Provenance acquisition status for external reference and market feeds."""
+
+    ACQUIRED_OFFICIAL = "ACQUIRED_OFFICIAL"
+    CANONICAL_CIRCULAR_DERIVED = "CANONICAL_CIRCULAR_DERIVED"
+    BLOCKED_REQUIRES_INTERACTIVE_OR_AUTH = "BLOCKED_REQUIRES_INTERACTIVE_OR_AUTH"
+    UNAVAILABLE = "UNAVAILABLE"
 
 
 class FoundationDatasetKind(StrEnum):
@@ -36,6 +56,12 @@ class SourceFormatKind(StrEnum):
 
     NSE_FO_LEGACY_CSV = "NSE_FO_LEGACY_CSV"
     NSE_FO_UDIFF_CSV = "NSE_FO_UDIFF_CSV"
+    NSE_CM_EOD_LEGACY_CSV = "NSE_CM_EOD_LEGACY_CSV"
+    NSE_CM_EOD_UDIFF_CSV = "NSE_CM_EOD_UDIFF_CSV"
+    NSE_INDICES_DAILY_CSV = "NSE_INDICES_DAILY_CSV"
+    NSE_FO_MKTLOTS_CSV = "NSE_FO_MKTLOTS_CSV"
+    NSE_EQUITY_MASTER_CSV = "NSE_EQUITY_MASTER_CSV"
+    NSE_CIRCULAR_PDF = "NSE_CIRCULAR_PDF"
     UPSTOX_BOD_JSON = "UPSTOX_BOD_JSON"
     CANONICAL_JSON_BUNDLE = "CANONICAL_JSON_BUNDLE"
     NSE_CM_EOD_UNVERIFIED = "NSE_CM_EOD_UNVERIFIED"
