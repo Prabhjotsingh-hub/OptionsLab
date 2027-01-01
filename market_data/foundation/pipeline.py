@@ -30,9 +30,11 @@ from market_data.foundation.adapters import (
     parse_canonical_risk_free_rate_bundle,
     parse_legacy_fo_bhavcopy_adapter,
     parse_nse_cm_equity_eod_adapter,
+    parse_nse_corporate_actions_adapter,
     parse_nse_equity_master_adapter,
     parse_nse_fo_mktlots_adapter,
     parse_nse_indices_daily_adapter,
+    parse_rbi_wss_rates_adapter,
     parse_udiff_fo_bhavcopy_adapter,
     parse_upstox_bod_instruments_adapter,
 )
@@ -1401,4 +1403,298 @@ class FoundationIngestionPipeline:
                 parquet_write=pq_res,
             ),
             entries,
+        )
+
+    def ingest_rbi_wss_html_file(
+        self,
+        source_path: str | Path,
+        *,
+        manifest: SourceManifest,
+        ingestion_id: str | None = None,
+    ) -> tuple[FoundationIngestionOutcome, tuple[RiskFreeRateObservation, ...]]:
+        """Ingest one official RBI WSS Rates HTML file across Raw, SQLite, and Parquet."""
+        t0 = datetime.now(UTC)
+        ing_id = ingestion_id or f"ing_rbi_wss_{uuid.uuid4().hex[:12]}"
+        if manifest.dataset_kind != FoundationDatasetKind.RISK_FREE_RATE:
+            raise FoundationValidationError("manifest.dataset_kind must be RISK_FREE_RATE.")
+        if manifest.source_format != SourceFormatKind.RBI_WSS_RATES_HTML:
+            raise UnverifiedSourceFormatError("manifest.source_format must be RBI_WSS_RATES_HTML.")
+        archived = self._repo.raw_archive.seal_file(source_path, manifest=manifest)
+        self._repo.foundation_store.save_source_manifest(manifest)
+
+        rates = parse_rbi_wss_rates_adapter(archived.artifact_path, manifest=manifest)
+        pq_res = self._repo.parquet_store.write_records(
+            dataset_kind=FoundationDatasetKind.RISK_FREE_RATE,
+            dataset_version=manifest.dataset_version,
+            records=rates,
+            sort_keys=("observation_date", "benchmark", "tenor_days"),
+        )
+        try:
+            r_write = self._repo.foundation_store.save_risk_free_rates(rates)
+        except Exception:
+            if not pq_res.is_idempotent_replay:
+                shutil.rmtree(pq_res.parquet_path.parent, ignore_errors=True)
+            raise
+        q_rep = FoundationQualityReport(
+            report_id=f"qr_{ing_id}",
+            ingestion_id=ing_id,
+            dataset_kind=manifest.dataset_kind,
+            dataset_version=manifest.dataset_version,
+            evaluated_count=len(rates),
+            accepted_count=len(rates),
+            rejected_count=0,
+            duplicate_count=r_write["duplicates"],
+            passed_fail_closed_gate=True,
+        )
+        self._repo.foundation_store.save_quality_report(q_rep)
+        ing_rec = FoundationIngestionRecord(
+            ingestion_id=ing_id,
+            dataset_kind=manifest.dataset_kind,
+            dataset_version=manifest.dataset_version,
+            source_manifest_id=manifest.manifest_id,
+            raw_sha256=manifest.raw_sha256,
+            normalized_sha256=pq_res.canonical_content_sha256,
+            storage_tiers=(
+                FoundationStorageTier.RAW_IMMUTABLE,
+                FoundationStorageTier.CANONICAL_SQLITE,
+                FoundationStorageTier.NORMALIZED_PARQUET,
+            ),
+            submitted_count=len(rates),
+            accepted_count=len(rates),
+            rejected_count=0,
+            duplicate_count=r_write["duplicates"],
+            conflict_count=0,
+            persisted_count=r_write["inserted"],
+            is_idempotent_replay=archived.is_idempotent_replay and pq_res.is_idempotent_replay,
+            started_at_utc=t0,
+            completed_at_utc=datetime.now(UTC),
+            quality_report_checksum_sha256=q_rep.report_checksum_sha256,
+        )
+        self._repo.foundation_store.save_ingestion_record(ing_rec)
+        return (
+            FoundationIngestionOutcome(
+                ingestion_record=ing_rec,
+                quality_report=q_rep,
+                manifest=manifest,
+                parquet_write=pq_res,
+            ),
+            rates,
+        )
+
+    def ingest_rbi_wss_html_batch(
+        self,
+        bulletins: Sequence[tuple[str | Path, SourceManifest]],
+        *,
+        consolidated_dataset_version: str,
+        consolidated_manifest_id: str,
+        ingestion_id: str | None = None,
+    ) -> tuple[FoundationIngestionOutcome, tuple[RiskFreeRateObservation, ...]]:
+        """Seal every RBI WSS HTML file raw, deduplicate causally oldest->newest, and persist."""
+        if not bulletins:
+            raise FoundationValidationError("bulletins sequence cannot be empty.")
+        t0 = datetime.now(UTC)
+        ing_id = ingestion_id or f"ing_rbi_batch_{uuid.uuid4().hex[:12]}"
+        clean_ver = validate_dataset_version(
+            consolidated_dataset_version, "consolidated_dataset_version"
+        )
+        ordered_inputs = sorted(bulletins, key=lambda pair: pair[1].available_at_utc)
+        all_replays = True
+        latest_by_key: dict[tuple[str, int, date], RiskFreeRateObservation] = {}
+        canonical_list: list[RiskFreeRateObservation] = []
+        raw_eval_count = 0
+        last_manifest = ordered_inputs[-1][1]
+
+        for src_p, man in ordered_inputs:
+            if man.dataset_kind != FoundationDatasetKind.RISK_FREE_RATE:
+                raise FoundationValidationError(
+                    "All manifests must have dataset_kind RISK_FREE_RATE."
+                )
+            if man.source_format != SourceFormatKind.RBI_WSS_RATES_HTML:
+                raise UnverifiedSourceFormatError("All manifests must use RBI_WSS_RATES_HTML.")
+            archived = self._repo.raw_archive.seal_file(src_p, manifest=man)
+            all_replays = all_replays and archived.is_idempotent_replay
+            self._repo.foundation_store.save_source_manifest(man)
+            parsed_rows = parse_rbi_wss_rates_adapter(archived.artifact_path, manifest=man)
+            raw_eval_count += len(parsed_rows)
+            for obs in parsed_rows:
+                k = (obs.benchmark.value, obs.tenor_days, obs.observation_date)
+                prev = latest_by_key.get(k)
+                obs_iso = obs.observation_date.isoformat()
+                if prev is None:
+                    rec_out = obs.model_copy(
+                        update={
+                            "rate_id": f"rbi_wss_{obs.benchmark.value}_{obs_iso}_{clean_ver}",
+                            "dataset_version": clean_ver,
+                        }
+                    )
+                    latest_by_key[k] = rec_out
+                    canonical_list.append(rec_out)
+                elif prev.rate_annualized != obs.rate_annualized:
+                    if obs.available_at_utc <= prev.available_at_utc:
+                        raise FoundationValidationError(
+                            f"Conflicting RBI WSS rate values at identical availability "
+                            f"timestamp {obs.available_at_utc.isoformat()} for "
+                            f"({obs.benchmark.value}, {obs.observation_date}): "
+                            f"{prev.rate_annualized} vs {obs.rate_annualized}."
+                        )
+                    # Preserve initial causal print AND append revision with full UTC timestamp
+                    rev_tag = obs.available_at_utc.strftime("%Y%m%dT%H%M%SZ")
+                    rev_out = obs.model_copy(
+                        update={
+                            "rate_id": (
+                                f"rbi_wss_{obs.benchmark.value}_{obs_iso}_r{rev_tag}_{clean_ver}"
+                            ),
+                            "dataset_version": clean_ver,
+                        }
+                    )
+                    latest_by_key[k] = rev_out
+                    canonical_list.append(rev_out)
+
+        canonical_rates = tuple(
+            sorted(
+                canonical_list,
+                key=lambda item: (
+                    item.observation_date,
+                    item.benchmark.value,
+                    item.tenor_days,
+                    item.available_at_utc,
+                ),
+            )
+        )
+        pq_res = self._repo.parquet_store.write_records(
+            dataset_kind=FoundationDatasetKind.RISK_FREE_RATE,
+            dataset_version=clean_ver,
+            records=canonical_rates,
+            sort_keys=("observation_date", "benchmark", "tenor_days"),
+        )
+        try:
+            r_write = self._repo.foundation_store.save_risk_free_rates(canonical_rates)
+        except Exception:
+            if not pq_res.is_idempotent_replay:
+                shutil.rmtree(pq_res.parquet_path.parent, ignore_errors=True)
+            raise
+
+        q_rep = FoundationQualityReport(
+            report_id=f"qr_{ing_id}",
+            ingestion_id=ing_id,
+            dataset_kind=FoundationDatasetKind.RISK_FREE_RATE,
+            dataset_version=clean_ver,
+            evaluated_count=raw_eval_count,
+            accepted_count=len(canonical_rates),
+            rejected_count=0,
+            duplicate_count=r_write["duplicates"],
+            passed_fail_closed_gate=True,
+        )
+        self._repo.foundation_store.save_quality_report(q_rep)
+        rep_manifest = last_manifest.model_copy(
+            update={
+                "manifest_id": consolidated_manifest_id,
+            }
+        )
+        self._repo.foundation_store.save_source_manifest(rep_manifest)
+        ing_rec = FoundationIngestionRecord(
+            ingestion_id=ing_id,
+            dataset_kind=FoundationDatasetKind.RISK_FREE_RATE,
+            dataset_version=clean_ver,
+            source_manifest_id=rep_manifest.manifest_id,
+            raw_sha256=rep_manifest.raw_sha256,
+            normalized_sha256=pq_res.canonical_content_sha256,
+            storage_tiers=(
+                FoundationStorageTier.RAW_IMMUTABLE,
+                FoundationStorageTier.CANONICAL_SQLITE,
+                FoundationStorageTier.NORMALIZED_PARQUET,
+            ),
+            submitted_count=raw_eval_count,
+            accepted_count=len(canonical_rates),
+            rejected_count=0,
+            duplicate_count=r_write["duplicates"],
+            conflict_count=0,
+            persisted_count=r_write["inserted"],
+            is_idempotent_replay=all_replays and pq_res.is_idempotent_replay,
+            started_at_utc=t0,
+            completed_at_utc=datetime.now(UTC),
+            quality_report_checksum_sha256=q_rep.report_checksum_sha256,
+        )
+        self._repo.foundation_store.save_ingestion_record(ing_rec)
+        return (
+            FoundationIngestionOutcome(
+                ingestion_record=ing_rec,
+                quality_report=q_rep,
+                manifest=rep_manifest,
+                parquet_write=pq_res,
+            ),
+            canonical_rates,
+        )
+
+    def ingest_nse_corporate_actions_file(
+        self,
+        source_path: str | Path,
+        *,
+        manifest: SourceManifest,
+        target_symbols: Sequence[str] | None = None,
+        skip_underlying_action_dates: frozenset[tuple[str, str, date]] = frozenset(),
+        ingestion_id: str | None = None,
+    ) -> tuple[FoundationIngestionOutcome, tuple[Any, ...]]:
+        """Ingest official NSE corporates-corporateActions JSON across Raw & SQLite."""
+        t0 = datetime.now(UTC)
+        ing_id = ingestion_id or f"ing_ca_{uuid.uuid4().hex[:12]}"
+        if manifest.dataset_kind != FoundationDatasetKind.CORPORATE_ACTION:
+            raise FoundationValidationError("manifest.dataset_kind must be CORPORATE_ACTION.")
+        archived = self._repo.raw_archive.seal_file(source_path, manifest=manifest)
+        self._repo.foundation_store.save_source_manifest(manifest)
+
+        all_events = parse_nse_corporate_actions_adapter(
+            archived.artifact_path,
+            manifest=manifest,
+            target_symbols=target_symbols,
+        )
+        events = tuple(
+            ev
+            for ev in all_events
+            if (ev.action.underlying_id, ev.action.action_type.value, ev.action.ex_date)
+            not in skip_underlying_action_dates
+        )
+        res = self._repo.foundation_store.save_corporate_actions(events)
+        q_rep = FoundationQualityReport(
+            report_id=f"qr_{ing_id}",
+            ingestion_id=ing_id,
+            dataset_kind=manifest.dataset_kind,
+            dataset_version=manifest.dataset_version,
+            evaluated_count=len(all_events),
+            accepted_count=len(events),
+            rejected_count=0,
+            duplicate_count=res["duplicates"],
+            passed_fail_closed_gate=True,
+        )
+        self._repo.foundation_store.save_quality_report(q_rep)
+        ing_rec = FoundationIngestionRecord(
+            ingestion_id=ing_id,
+            dataset_kind=manifest.dataset_kind,
+            dataset_version=manifest.dataset_version,
+            source_manifest_id=manifest.manifest_id,
+            raw_sha256=manifest.raw_sha256,
+            normalized_sha256=None,
+            storage_tiers=(
+                FoundationStorageTier.RAW_IMMUTABLE,
+                FoundationStorageTier.CANONICAL_SQLITE,
+            ),
+            submitted_count=len(all_events),
+            accepted_count=len(events),
+            rejected_count=0,
+            duplicate_count=res["duplicates"],
+            conflict_count=0,
+            persisted_count=res["inserted"],
+            is_idempotent_replay=archived.is_idempotent_replay,
+            started_at_utc=t0,
+            completed_at_utc=datetime.now(UTC),
+            quality_report_checksum_sha256=q_rep.report_checksum_sha256,
+        )
+        self._repo.foundation_store.save_ingestion_record(ing_rec)
+        return (
+            FoundationIngestionOutcome(
+                ingestion_record=ing_rec,
+                quality_report=q_rep,
+                manifest=manifest,
+            ),
+            events,
         )

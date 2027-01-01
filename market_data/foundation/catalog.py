@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 from market_data.foundation._common import (
     MAX_IDENTIFIER_LENGTH,
@@ -33,6 +34,7 @@ from market_data.foundation.models import (
     FoundationIngestionRecord,
     Phase13DatasetQualityReport,
     SourceManifest,
+    WindowedCoverageAssessment,
 )
 from market_data.foundation.sqlite_store import HistoricalFoundationRepository
 from market_data.historical.calendars import HistoricalExchangeCalendar
@@ -88,6 +90,8 @@ def assess_dataset_quality(
     expected_underlyings: Sequence[str] = (),
     fee_exchange: str = "NSE",
     fee_segment: str = "FO",
+    continuous_window_start: date | None = None,
+    continuous_window_end: date | None = None,
 ) -> Phase13DatasetQualityReport:
     """Assess Stage 5 dataset completeness, cross-tier integrity, and research readiness."""
     clean_id = validate_bounded_text(report_id, "report_id", max_length=MAX_IDENTIFIER_LENGTH)
@@ -112,7 +116,8 @@ def assess_dataset_quality(
     cal_recs = fstore.list_trading_calendars()
     ca_recs = fstore.query_corporate_actions()
     fee_recs = fstore.list_fee_schedules()
-    rf_recs = fstore.list_risk_free_rates()
+    rf_cov = fstore.summarize_risk_free_rate_coverage()
+    rf_row_count = int(rf_cov["row_count"])
 
     bhav_dates = [date.fromisoformat(d) for d in bhav["trade_dates"]]
     eq_dates = {date.fromisoformat(d) for d in eq_cov["trade_dates"]}
@@ -262,7 +267,14 @@ def assess_dataset_quality(
     )
     l1_count = int(bhav["observed_l1_rows"])
     l1_status = CompletenessStatus.COMPLETE if l1_count > 0 else CompletenessStatus.UNAVAILABLE
-    rf_status = CompletenessStatus.COMPLETE if rf_recs else CompletenessStatus.UNAVAILABLE
+    if rf_row_count == 0:
+        rf_status = CompletenessStatus.UNAVAILABLE
+    elif "FBIL_OVERNIGHT_MIBOR" in rf_cov["benchmarks"] and not any(
+        "MIBOR" in b.source_name for b in blocked_sources
+    ):
+        rf_status = CompletenessStatus.COMPLETE
+    else:
+        rf_status = CompletenessStatus.PARTIALLY_COMPLETE
     session_status = (
         CompletenessStatus.UNAVAILABLE
         if obs_session_count == 0
@@ -317,9 +329,14 @@ def assess_dataset_quality(
             "Zero historical L1 bid/ask quotes available; all historical option prices are EOD "
             "settlement/OHLC records (EXCHANGE_SETTLEMENT) lacking OBSERVED_L1_SIZE fills."
         )
-    if not rf_recs:
+    if rf_row_count == 0:
         gaps.append(
             "Risk-free rate curve (RBI 91D T-Bill & FBIL MIBOR) unavailable via static HTTP."
+        )
+    elif rf_status == CompletenessStatus.PARTIALLY_COMPLETE:
+        gaps.append(
+            "FBIL Overnight MIBOR unavailable (reCAPTCHA-gated on fbil.org.in); "
+            "RBI WSS Call Money WAR & 91D/182D/364D T-Bill yields integrated cleanly."
         )
     if missing_underlyings:
         gaps.append(
@@ -343,7 +360,7 @@ def assess_dataset_quality(
         and fee_complete
         and provenance_ok
         and l1_count > 0
-        and bool(rf_recs)
+        and rf_status == CompletenessStatus.COMPLETE
         and not missing_underlyings
         and lot_consistent
         and ca_consistent
@@ -377,11 +394,85 @@ def assess_dataset_quality(
         zero_settle_option_rows=int(bhav["zero_settle_rows"]),
         eod_settlement_quote_count=int(bhav["eod_settlement_rows"]),
         observed_l1_quote_count=l1_count,
+        risk_free_rate_count=rf_row_count,
+        corporate_action_count=len(ca_recs),
         corporate_action_consistent=ca_consistent,
         contract_spec_consistent=lot_consistent and not missing_underlyings,
         fee_schedule_coverage_complete=fee_complete,
         provenance_integrity_verified=provenance_ok,
     )
+
+    continuous_window: WindowedCoverageAssessment | None = None
+    if continuous_window_start is not None and continuous_window_end is not None:
+        win_expected, win_cal_ok = _expected_trading_days(
+            calendar=calendar,
+            start_date=continuous_window_start,
+            end_date=continuous_window_end,
+        )
+        win_sum = fstore.summarize_window_coverage(
+            start_date=continuous_window_start,
+            end_date=continuous_window_end,
+        )
+        req_win_syms = (
+            {s.strip().upper() for s in expected_underlyings}
+            if expected_underlyings is not None
+            else set(found_u_set)
+        )
+        raw_win_obs_set = (
+            set(win_sum["bhav_dates"]) & set(win_sum["eq_dates"]) & set(win_sum["vix_dates"])
+        )
+        bhav_syms_by_dt: dict[str, tuple[str, ...]] = win_sum.get("bhav_symbols_by_date", {})
+        eq_syms_by_dt: dict[str, tuple[str, ...]] = win_sum.get("eq_symbols_by_date", {})
+        win_obs_set = {
+            d
+            for d in raw_win_obs_set
+            if not req_win_syms
+            or (
+                req_win_syms.issubset(set(bhav_syms_by_dt.get(d.isoformat(), ())))
+                and req_win_syms.issubset(set(eq_syms_by_dt.get(d.isoformat(), ())))
+            )
+        }
+        win_missing = tuple(d for d in win_expected if d not in win_obs_set)
+        if win_cal_ok and len(win_expected) > 0:
+            win_ratio = (
+                Decimal(len(win_expected) - len(win_missing)) / Decimal(len(win_expected))
+            ).quantize(_FOUR_PLACES)
+            if win_ratio > _ONE:
+                win_ratio = _ONE
+        else:
+            win_ratio = _ZERO
+        win_eod_complete = (
+            win_cal_ok
+            and len(win_expected) > 0
+            and len(win_missing) == 0
+            and win_ratio == _ONE
+            and not missing_underlyings
+            and int(win_sum["bhav_rows"]) > 0
+            and int(win_sum["eq_rows"]) > 0
+            and int(win_sum["vix_rows"]) > 0
+            and conflict_count == 0
+            and invalid_prices == 0
+            and provenance_ok
+            and fee_complete
+            and lot_consistent
+            and ca_consistent
+        )
+        win_l1_ready = win_eod_complete and int(win_sum["observed_l1_rows"]) > 0
+        continuous_window = WindowedCoverageAssessment(
+            window_start_date=continuous_window_start,
+            window_end_date=continuous_window_end,
+            expected_sessions=len(win_expected) if win_cal_ok else len(win_obs_set),
+            observed_sessions=len(win_obs_set),
+            missing_session_dates=win_missing,
+            session_completeness_ratio=win_ratio,
+            derivatives_rows_in_window=int(win_sum["bhav_rows"]),
+            equity_index_rows_in_window=int(win_sum["eq_rows"]),
+            india_vix_rows_in_window=int(win_sum["vix_rows"]),
+            risk_free_rate_observations_in_window=int(win_sum["rf_rows"]),
+            observed_l1_quotes_in_window=int(win_sum["observed_l1_rows"]),
+            continuous_eod_window_complete=win_eod_complete,
+            ready_for_observed_l1_walk_forward=win_l1_ready,
+        )
 
     ready_continuous_wf = (
         calendar_verified
@@ -420,6 +511,7 @@ def assess_dataset_quality(
         acceptance_thresholds=DEFAULT_STAGE5_ACCEPTANCE_THRESHOLDS,
         section_statuses=section_statuses,
         metrics=metrics,
+        continuous_window=continuous_window,
         gaps_and_blockers=tuple(gaps),
     )
 
@@ -451,6 +543,7 @@ def build_dataset_catalog(
     cal_recs = fstore.list_trading_calendars()
     ca_recs = fstore.query_corporate_actions()
     fee_recs = fstore.list_fee_schedules()
+    rf_cov = fstore.summarize_risk_free_rate_coverage()
 
     manifests_by_kind: dict[FoundationDatasetKind, list[SourceManifest]] = {}
     for m in manifests:
@@ -646,7 +739,7 @@ def build_dataset_catalog(
             FoundationDatasetKind.CORPORATE_ACTION,
             FoundationDatasetKind.TRANSACTION_FEE_SCHEDULE,
         )
-        circ_shas, _, _, _, circ_files = _collect_persisted_meta(circ_kinds)
+        circ_shas, circ_lic, circ_src, circ_fmt, circ_files = _collect_persisted_meta(circ_kinds)
         if not circ_shas:
             circ_shas = tuple(
                 dict.fromkeys(a.sha256 for k in circ_kinds for a in acq_by_kind.get(k, []))
@@ -662,8 +755,8 @@ def build_dataset_catalog(
             DatasetCatalogEntry(
                 dataset_identifier="NSE_OFFICIAL_CIRCULARS_RULES_2022_2026",
                 dataset_kind=FoundationDatasetKind.TRANSACTION_FEE_SCHEDULE,
-                source="nse_official_circulars_bundle",
-                source_format=SourceFormatKind.NSE_CIRCULAR_PDF,
+                source=circ_src,
+                source_format=circ_fmt,
                 date_range_start=min(r_dates) if r_dates else None,
                 date_range_end=max(r_dates) if r_dates else None,
                 instruments=rule_syms,
@@ -672,10 +765,11 @@ def build_dataset_catalog(
                 checksums_sha256=circ_shas,
                 provenance_grade=HistoricalDataGrade.SILVER,
                 data_quality_status=CompletenessStatus.COMPLETE,
-                licensing_restrictions="Official NSE public circular notices (FAOP/FATAX/FA/CMTR).",
+                licensing_restrictions=circ_lic,
                 known_gaps=(
-                    "Covers 2024-2026 NSE holiday circulars, Aug 2025 expiry shift "
-                    "(FAOP68685/68747), RELIANCE bonus (FAOP64621), and STT regimes (2022-2026+).",
+                    "Covers 2024-2026 NSE holiday circulars/JSON, Aug 2025 expiry shift "
+                    "(FAOP68685/68747), 2022-2026 corporate actions (incl. FAOP64621), and "
+                    "STT/exchange fee regimes (2022-2026+).",
                 ),
             )
         )
@@ -690,7 +784,17 @@ def build_dataset_catalog(
         im_accepted = sum(
             ir.accepted_count for ir in ing_by_kind.get(FoundationDatasetKind.INSTRUMENT_MASTER, [])
         )
-        im_versions = repository.query_instrument_versions(HistoricalQueryFilter(limit=25_000))
+        im_versions: list[Any] = []
+        im_offset = 0
+        im_page = 10_000
+        while True:
+            batch = repository.query_instrument_versions(
+                HistoricalQueryFilter(limit=im_page, offset=im_offset)
+            )
+            im_versions.extend(batch)
+            if len(batch) < im_page:
+                break
+            im_offset += len(batch)
         im_syms = tuple(
             sorted(
                 {
@@ -717,6 +821,41 @@ def build_dataset_catalog(
                 known_gaps=(
                     "Active BOD snapshot covers current active contracts, not expired historical "
                     "contracts (Bhavcopy derives historical contracts independently).",
+                ),
+            )
+        )
+
+    # 7. Risk-Free Reference Rates (RBI WSS Ratios & Rates, if ingested)
+    if rf_cov["row_count"] > 0:
+        rf_shas, rf_lic, rf_src, rf_fmt, rf_files = _collect_persisted_meta(
+            (FoundationDatasetKind.RISK_FREE_RATE,)
+        )
+        rf_dates = [date.fromisoformat(d) for d in rf_cov["observation_dates"]]
+        rf_stat = (
+            quality_report.section_statuses.get(
+                "risk_free_rates", CompletenessStatus.PARTIALLY_COMPLETE
+            )
+            if quality_report
+            else CompletenessStatus.PARTIALLY_COMPLETE
+        )
+        entries.append(
+            DatasetCatalogEntry(
+                dataset_identifier="RBI_WSS_RISK_FREE_RATES_2022_2026",
+                dataset_kind=FoundationDatasetKind.RISK_FREE_RATE,
+                source=rf_src,
+                source_format=rf_fmt,
+                date_range_start=rf_dates[0],
+                date_range_end=rf_dates[-1],
+                instruments=tuple(rf_cov["benchmarks"]),
+                record_count=int(rf_cov["row_count"]),
+                file_count=rf_files,
+                checksums_sha256=rf_shas,
+                provenance_grade=HistoricalDataGrade.SILVER,
+                data_quality_status=rf_stat,
+                licensing_restrictions=rf_lic,
+                known_gaps=(
+                    "Covers weekly RBI Call Money WAR & 91D/182D/364D T-Bill yields; '..' "
+                    "auction-holiday cells skipped honestly; FBIL MIBOR remains reCAPTCHA-blocked.",
                 ),
             )
         )

@@ -23,6 +23,7 @@ from core.enums import OptionType
 from market_data.foundation._common import compute_bytes_sha256, validate_safe_file_path
 from market_data.foundation.adapters import (
     derive_historical_contracts_from_bhavcopy,
+    parse_nse_holiday_master_adapter,
     parse_nse_indices_daily_adapter,
 )
 from market_data.foundation.catalog import (
@@ -46,6 +47,7 @@ from market_data.foundation.models import (
     DatasetCatalog,
     Phase13DatasetQualityReport,
     SourceManifest,
+    TradingSessionCalendarRecord,
 )
 from market_data.foundation.pipeline import (
     FoundationIngestionOutcome,
@@ -73,18 +75,26 @@ __all__ = [
     "DEFAULT_PHASE133_INDEX_NAMES",
     "DEFAULT_PHASE133_TARGET_UNDERLYINGS",
     "NSE_OFFICIAL_HOLIDAYS_2024_2026",
+    "PHASE134_CONTINUOUS_WINDOW_END",
+    "PHASE134_CONTINUOUS_WINDOW_START",
     "Phase133IntegrationResult",
+    "Phase134IntegrationResult",
     "build_default_blocked_sources",
     "build_nse_official_circulars_bundle",
     "build_nse_official_holidays",
     "build_nse_phase133_calendar",
+    "build_nse_phase134_calendar",
+    "build_phase134_blocked_sources",
     "integrate_historical_nse_sources",
+    "integrate_phase134_expanded_nse_sources",
     "resolve_legacy_nse_lot_size",
 ]
 
 _IST = ZoneInfo("Asia/Kolkata")
 _DEFAULT_EOD_CLOSE_IST = time(15, 30, 0)
 _DEFAULT_EOD_AVAIL_IST = time(18, 30, 0)
+PHASE134_CONTINUOUS_WINDOW_START = date(2026, 10, 1)
+PHASE134_CONTINUOUS_WINDOW_END = date(2026, 12, 29)
 
 DEFAULT_PHASE133_TARGET_UNDERLYINGS: tuple[str, ...] = (
     "NIFTY",
@@ -201,6 +211,32 @@ class Phase133IntegrationResult(BaseModel):
     upstox_readiness: UpstoxAuthReadinessReport
 
 
+class Phase134IntegrationResult(BaseModel):
+    """Complete deterministic output of Phase 13.4 expanded NSE + RBI WSS integration."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    manifest_count: int
+    acquired_sources: tuple[AcquisitionSourceRecord, ...]
+    blocked_sources: tuple[BlockedSourceRecord, ...]
+    bhavcopy_outcomes: tuple[FoundationIngestionOutcome, ...]
+    cm_equity_outcomes: tuple[FoundationIngestionOutcome, ...]
+    index_outcomes: tuple[FoundationIngestionOutcome, ...]
+    india_vix_outcomes: tuple[FoundationIngestionOutcome, ...]
+    lot_sizes_outcome: FoundationIngestionOutcome | None
+    circulars_outcome: FoundationIngestionOutcome | None
+    equity_master_outcome: FoundationIngestionOutcome | None = None
+    upstox_bod_outcome: FoundationIngestionOutcome | None
+    rbi_wss_outcome: FoundationIngestionOutcome | None = None
+    corporate_actions_outcome: FoundationIngestionOutcome | None = None
+    holiday_master_overrides_count: int = 0
+    continuous_window_start: date
+    continuous_window_end: date
+    quality_report: Phase13DatasetQualityReport
+    dataset_catalog: DatasetCatalog
+    upstox_readiness: UpstoxAuthReadinessReport
+
+
 def build_nse_official_holidays() -> tuple[CalendarDayOverride, ...]:
     """Build immutable `CalendarDayOverride` tuples from CMTR holiday circulars (2024-2026)."""
     return tuple(
@@ -261,6 +297,106 @@ def build_nse_phase133_calendar() -> HistoricalExchangeCalendar:
         holidays=build_nse_official_holidays(),
         expiry_rules=rules,
         is_authoritative_exchange_calendar=False,
+    )
+
+
+def build_nse_phase134_calendar(
+    holiday_master_manifest: tuple[Path, SourceManifest] | None = None,
+) -> HistoricalExchangeCalendar:
+    """Build Phase 13.4 NSE calendar incorporating 2024-2026 closures + election & Muhurat."""
+    by_date: dict[date, CalendarDayOverride] = {
+        ov.calendar_date: ov for ov in build_nse_official_holidays()
+    }
+    # Official 2026 closures/special sessions verified in NSE holiday-master JSON
+    by_date.setdefault(
+        date(2026, 1, 15),
+        CalendarDayOverride(
+            calendar_date=date(2026, 1, 15),
+            is_trading_day=False,
+            reason="Municipal Corporation Election - Maharashtra (NSE holiday-master)",
+            known_as_of_utc=datetime(2026, 1, 14, 12, 0, tzinfo=UTC),
+        ),
+    )
+    by_date.setdefault(
+        date(2026, 11, 8),
+        CalendarDayOverride(
+            calendar_date=date(2026, 11, 8),
+            is_trading_day=True,
+            reason="Diwali Laxmi Pujan* Muhurat Trading Session (NSE holiday-master)",
+            known_as_of_utc=datetime(2026, 10, 15, 12, 0, tzinfo=UTC),
+        ),
+    )
+    if holiday_master_manifest is not None:
+        hm_path, hm_man = holiday_master_manifest
+        for ov in parse_nse_holiday_master_adapter(hm_path, manifest=hm_man):
+            by_date.setdefault(ov.calendar_date, ov)
+
+    base_rules = build_nse_phase133_calendar().expiry_rules
+    ordered_overrides = tuple(by_date[d] for d in sorted(by_date))
+    return build_nse_default_session_calendar(
+        calendar_id="NSE_NFO_PHASE134_2022_2026",
+        holidays=ordered_overrides,
+        expiry_rules=base_rules,
+        is_authoritative_exchange_calendar=False,
+    )
+
+
+def build_phase134_blocked_sources(
+    attempted_at_utc: datetime | None = None,
+) -> tuple[BlockedSourceRecord, ...]:
+    """Return honest blocker inventory after Phase 13.4 RBI WSS HTML resolution."""
+    ts = attempted_at_utc or datetime(2026, 12, 30, 1, 10, 0, tzinfo=UTC)
+    return (
+        BlockedSourceRecord(
+            dataset_kind=FoundationDatasetKind.RISK_FREE_RATE,
+            source_name="FBIL Overnight MIBOR Benchmark Rates",
+            attempted_urls=("https://www.fbil.org.in/",),
+            attempted_at_utc=ts,
+            blocker_category="RECAPTCHA_AND_SPA_GATED",
+            blocker_details=(
+                "fbil.org.in embeds explicit Google reCAPTCHA (recaptcha/api.js) inside an "
+                "Angular UI without public unauthenticated historical JSON/CSV downloads. "
+                "Mitigated partially by integrating RBI WSS Call Money WAR & 91D/182D/364D T-Bills."
+            ),
+            resolution_requirement=(
+                "Export official FBIL CSV under interactive/licensed session or commercial feed; "
+                "never mislabel RBI_CALL_MONEY_WAR as FBIL_OVERNIGHT_MIBOR."
+            ),
+        ),
+        BlockedSourceRecord(
+            dataset_kind=FoundationDatasetKind.RISK_FREE_RATE,
+            source_name="RBI RBIDOCS 5T XLSX & DBIE SAP BI Archive",
+            attempted_urls=(
+                "https://dbie.rbi.org.in/",
+                "https://data.rbi.org.in/DBIE/",
+                "https://rbidocs.rbi.org.in/rdocs/Wss/DOCs/5T_25122026FF6868C759C5493D803B4A06BF71A0DE.XLSX",
+            ),
+            attempted_at_utc=ts,
+            blocker_category="WAF_HTML_AND_SAP_SPA_BLOCKED",
+            blocker_details=(
+                "dbie.rbi.org.in fails TLS SAN verification; data.rbi.org.in serves an SAP BI "
+                "Angular SPA; rbidocs.rbi.org.in returns HTML interstitials instead of XLSX bytes. "
+                "Resolved cleanly via official RBI WSS HTML tables (WSSView.aspx)."
+            ),
+            resolution_requirement=(
+                "Maintain RBI WSS HTML ingestion or supply verified DBIE CSV exports."
+            ),
+        ),
+        BlockedSourceRecord(
+            dataset_kind=FoundationDatasetKind.TRADING_CALENDAR,
+            source_name="NSE 2022-2023 CMTR Trading Holiday Circular PDFs",
+            attempted_urls=("https://nsearchives.nseindia.com/content/circulars/CMTR50681.pdf",),
+            attempted_at_utc=ts,
+            blocker_category="ARCHIVE_CIRCULAR_IDS_UNRESOLVED",
+            blocker_details=(
+                "2022-2023 NSE holiday circular numbers were not resolved from static nsearchives "
+                "URLs; 2024-2026 closures (CMTR59722/61518/65587/71775 + holiday-master) complete."
+            ),
+            resolution_requirement=(
+                "Archive verified 2022-2023 NSE holiday circulars before declaring 2022-2023 "
+                "exchange calendar authoritative."
+            ),
+        ),
     )
 
 
@@ -342,6 +478,7 @@ def build_nse_official_circulars_bundle(
     *,
     dataset_version: str = "nse-circulars-2022-2026-v1",
     source_identifier: str = "nse_official_circulars_bundle",
+    include_phase134_lot_updates: bool = False,
 ) -> dict[str, Any]:
     """Construct canonical JSON circular reference bundle verified from 13 NSE PDFs."""
     prov_stub = {"source": source_identifier, "data_origin": "EXCHANGE_SETTLEMENT"}
@@ -751,13 +888,33 @@ def build_nse_official_circulars_bundle(
             "underlying_symbol": "TCS",
             "lot_size": "175",
             "effective_from_date": "2023-03-01",
-            "effective_to_date": "2026-12-27",
+            "effective_to_date": "2026-09-30" if include_phase134_lot_updates else "2026-12-27",
             "applies_to_existing_contracts": False,
             "circular_reference": "TCS historical lot size series 2023-2026 (175)",
             "available_at_utc": "2023-03-01T00:00:00Z",
             "provenance": prov_stub,
             "dataset_version": dataset_version,
         },
+        *(
+            [
+                {
+                    "lot_record_id": "LOT_TCS_2026Q4_225",
+                    "underlying_symbol": "TCS",
+                    "lot_size": "225",
+                    "effective_from_date": "2026-10-01",
+                    "effective_to_date": "2026-12-27",
+                    "applies_to_existing_contracts": False,
+                    "circular_reference": (
+                        "TCS Q4 2026 UDiFF Bhavcopy & fo_mktlots DEC-26 contract lot size (225)"
+                    ),
+                    "available_at_utc": "2026-10-01T00:00:00Z",
+                    "provenance": prov_stub,
+                    "dataset_version": dataset_version,
+                }
+            ]
+            if include_phase134_lot_updates
+            else []
+        ),
         {
             "lot_record_id": "LOT_INFY_2022_300",
             "underlying_symbol": "INFY",
@@ -811,13 +968,34 @@ def build_nse_official_circulars_bundle(
             "underlying_symbol": "HDFCBANK",
             "lot_size": "550",
             "effective_from_date": "2025-10-30",
-            "effective_to_date": "2026-12-27",
+            "effective_to_date": "2026-09-30" if include_phase134_lot_updates else "2026-12-27",
             "applies_to_existing_contracts": False,
             "circular_reference": "HDFCBANK post-bonus lot normalization (550)",
             "available_at_utc": "2025-10-30T00:00:00Z",
             "provenance": prov_stub,
             "dataset_version": dataset_version,
         },
+        *(
+            [
+                {
+                    "lot_record_id": "LOT_HDFCBANK_2026Q4_650",
+                    "underlying_symbol": "HDFCBANK",
+                    "lot_size": "650",
+                    "effective_from_date": "2026-10-01",
+                    "effective_to_date": "2026-12-27",
+                    "applies_to_existing_contracts": False,
+                    "circular_reference": (
+                        "HDFCBANK Q4 2026 UDiFF Bhavcopy & fo_mktlots DEC-26 "
+                        "contract lot size (650)"
+                    ),
+                    "available_at_utc": "2026-10-01T00:00:00Z",
+                    "provenance": prov_stub,
+                    "dataset_version": dataset_version,
+                }
+            ]
+            if include_phase134_lot_updates
+            else []
+        ),
     ]
     return {
         "lot_sizes": lot_sizes,
@@ -832,17 +1010,20 @@ def _eod_available_utc(trade_date: date) -> datetime:
     return datetime.combine(trade_date, _DEFAULT_EOD_AVAIL_IST, tzinfo=_IST).astimezone(UTC)
 
 
-def integrate_historical_nse_sources(
+def _run_nse_integration(
     *,
     sources_dir: str | Path,
     store_dir: str | Path,
-    target_underlyings: Sequence[str] = DEFAULT_PHASE133_TARGET_UNDERLYINGS,
-    target_index_names: Sequence[str] = DEFAULT_PHASE133_INDEX_NAMES,
-    include_upstox_bod: bool = True,
-    max_trade_dates: int | None = None,
-    selected_trade_dates: Sequence[date] | None = None,
-) -> Phase133IntegrationResult:
-    """Ingest authentic multi-year NSE source datasets into Phase 13.2 stores & report."""
+    target_underlyings: Sequence[str],
+    target_index_names: Sequence[str],
+    include_upstox_bod: bool,
+    max_trade_dates: int | None,
+    selected_trade_dates: Sequence[date] | None,
+    include_expansion_manifest: bool,
+    continuous_window_start: date | None,
+    continuous_window_end: date | None,
+) -> dict[str, Any]:
+    """Execute deterministic multi-year NSE + optional Phase 13.4 expansion ingestion."""
     safe_sources = validate_safe_file_path(sources_dir)
     manifest_json_path = safe_sources / "manifests" / "nse_acquisition_manifest.json"
     if not manifest_json_path.exists():
@@ -852,13 +1033,22 @@ def integrate_historical_nse_sources(
     raw_meta = json.loads(manifest_json_path.read_text(encoding="utf-8"))
     files_list: list[dict[str, Any]] = list(raw_meta.get("files", ()))
 
+    exp_meta: dict[str, Any] | None = None
+    if include_expansion_manifest:
+        exp_json_path = safe_sources / "manifests" / "nse_phase134_expansion_manifest.json"
+        if not exp_json_path.exists():
+            raise FoundationValidationError(
+                f"Phase 13.4 expansion manifest does not exist: '{exp_json_path}'."
+            )
+        exp_meta = json.loads(exp_json_path.read_text(encoding="utf-8"))
+        files_list.extend(list(exp_meta.get("files", ())))
+
     repo = HistoricalFoundationRepository(store_dir)
-    cal = build_nse_phase133_calendar()
-    pipeline = FoundationIngestionPipeline(
-        repo,
-        conflict_policy=ConflictPolicy.QUARANTINE_AND_SKIP,
-        quality_policy=QualityPolicyConfig(reject_zero_price_options=False),
-        calendar=cal,
+    # Build preliminary calendar before loading optional holiday_master JSON from disk
+    cal = (
+        build_nse_phase134_calendar()
+        if include_expansion_manifest
+        else build_nse_phase133_calendar()
     )
 
     ref_targets = tuple(
@@ -874,13 +1064,15 @@ def integrate_historical_nse_sources(
     )
 
     acquired_records: list[AcquisitionSourceRecord] = []
-    # Map helper indices cleanly by category/relative_path
     fo_mktlots_item: dict[str, Any] | None = None
     eq_master_item: dict[str, Any] | None = None
     upstox_bod_item: dict[str, Any] | None = None
+    holiday_master_item: dict[str, Any] | None = None
+    corp_actions_item: dict[str, Any] | None = None
     cm_items: dict[date, dict[str, Any]] = {}
     fo_items: dict[date, dict[str, Any]] = {}
     idx_items: dict[date, dict[str, Any]] = {}
+    rbi_wss_items: list[dict[str, Any]] = []
     pdf_items: list[dict[str, Any]] = []
 
     for item in files_list:
@@ -907,6 +1099,18 @@ def integrate_historical_nse_sources(
             eq_master_item = item
             kind = FoundationDatasetKind.INSTRUMENT_MASTER
             fmt = SourceFormatKind.NSE_EQUITY_MASTER_CSV
+        elif rel.endswith("nse_holiday_master_2026.json"):
+            holiday_master_item = item
+            kind = FoundationDatasetKind.TRADING_CALENDAR
+            fmt = SourceFormatKind.NSE_HOLIDAY_MASTER_JSON
+        elif rel.endswith("nse_corporate_actions_2022_2026.json"):
+            corp_actions_item = item
+            kind = FoundationDatasetKind.CORPORATE_ACTION
+            fmt = SourceFormatKind.NSE_CORPORATE_ACTIONS_JSON
+        elif cat == "rates_rbi_wss" and pub_dt is not None:
+            rbi_wss_items.append(item)
+            kind = FoundationDatasetKind.RISK_FREE_RATE
+            fmt = SourceFormatKind.RBI_WSS_RATES_HTML
         elif rel.endswith(".pdf"):
             pdf_items.append(item)
             if "FATAX" in rel or "FA64232" in rel:
@@ -947,14 +1151,18 @@ def integrate_historical_nse_sources(
         else:
             continue
 
-        lic = (
-            "Upstox public instruments archive (BOD snapshot metadata)"
-            if fmt == SourceFormatKind.UPSTOX_BOD_JSON
-            else (
+        if fmt == SourceFormatKind.UPSTOX_BOD_JSON:
+            lic = "Upstox public instruments archive (BOD snapshot metadata)"
+        elif fmt == SourceFormatKind.RBI_WSS_RATES_HTML:
+            lic = (
+                "Official RBI Weekly Statistical Supplement public release "
+                "(research & attribution per RBI terms)"
+            )
+        else:
+            lic = (
                 "Official NSE public archive / circular (research & non-commercial "
                 "internal use per NSE ToS)"
             )
-        )
         acquired_records.append(
             AcquisitionSourceRecord(
                 source_id=f"src_{rel.replace('/', '_').replace('.', '_')[:64]}",
@@ -975,6 +1183,57 @@ def integrate_historical_nse_sources(
                 notes=str(item.get("note")) if item.get("note") else None,
             )
         )
+
+    hm_overrides_count = 0
+    if include_expansion_manifest and holiday_master_item is not None:
+        hm_path = safe_sources / str(holiday_master_item["relative_path"])
+        hm_dl = datetime.fromisoformat(str(holiday_master_item["downloaded_at_utc"]))
+        hm_man = SourceManifest(
+            manifest_id="man_nse_holiday_master_2026",
+            dataset_kind=FoundationDatasetKind.TRADING_CALENDAR,
+            source_format=SourceFormatKind.NSE_HOLIDAY_MASTER_JSON,
+            support_status=FormatSupportStatus.VERIFIED_SUPPORTED,
+            source_identifier="nse_holiday_master",
+            dataset_version="nse-holidays-2026-v1",
+            raw_relative_path=str(holiday_master_item["relative_path"]),
+            raw_sha256=str(holiday_master_item["sha256"]),
+            byte_size=int(holiday_master_item["byte_size"]),
+            retrieved_at_utc=hm_dl,
+            available_at_utc=datetime(2026, 12, 29, 13, 0, tzinfo=UTC),
+            data_origin=DataOrigin.EXCHANGE_SETTLEMENT,
+            circular_or_doc_reference=str(holiday_master_item["url"]),
+        )
+        repo.raw_archive.seal_file(hm_path, manifest=hm_man)
+        repo.foundation_store.save_source_manifest(hm_man)
+        cal = build_nse_phase134_calendar(holiday_master_manifest=(hm_path, hm_man))
+        hm_overrides = parse_nse_holiday_master_adapter(hm_path, manifest=hm_man)
+        hm_overrides_count = len(hm_overrides)
+        repo.foundation_store.save_trading_calendars(
+            [
+                TradingSessionCalendarRecord(
+                    record_id="CAL_NSE_HOLIDAY_MASTER_2026",
+                    calendar=cal,
+                    circular_reference=(
+                        "NSE holiday-master 2026 (incl. Jan 15 election & Nov 8 Muhurat)"
+                    ),
+                    known_as_of_utc=datetime(2026, 12, 29, 13, 0, tzinfo=UTC),
+                    provenance=HistoricalDataProvenance(
+                        source=hm_man.source_identifier,
+                        data_origin=hm_man.data_origin,
+                        dataset_id=hm_man.dataset_version,
+                        raw_checksum_sha256=hm_man.raw_sha256,
+                    ),
+                    dataset_version="nse-holidays-2026-v1",
+                )
+            ]
+        )
+
+    pipeline = FoundationIngestionPipeline(
+        repo,
+        conflict_policy=ConflictPolicy.QUARANTINE_AND_SKIP,
+        quality_policy=QualityPolicyConfig(reject_zero_price_options=False),
+        calendar=cal,
+    )
 
     # 1. Ingest fo_mktlots.csv snapshot
     lot_sizes_outcome: FoundationIngestionOutcome | None = None
@@ -1004,16 +1263,27 @@ def integrate_historical_nse_sources(
         )
 
     # 2. Ingest NSE circular bundle (holidays, FAOP68685, FAOP64621, FA64232/FATAX fees, lots)
-    circ_bundle = build_nse_official_circulars_bundle()
+    circ_ver = (
+        "nse-circulars-2022-2026-v2" if include_expansion_manifest else "nse-circulars-2022-2026-v1"
+    )
+    circ_man_id = (
+        "man_nse_circulars_2022_2026_v2"
+        if include_expansion_manifest
+        else "man_nse_circulars_2022_2026_v1"
+    )
+    circ_bundle = build_nse_official_circulars_bundle(
+        dataset_version=circ_ver,
+        include_phase134_lot_updates=include_expansion_manifest,
+    )
 
     circ_bytes = canonical_json_dumps(circ_bundle).encode("utf-8")
     circ_man = SourceManifest(
-        manifest_id="man_nse_circulars_2022_2026_v1",
+        manifest_id=circ_man_id,
         dataset_kind=FoundationDatasetKind.TRANSACTION_FEE_SCHEDULE,
         source_format=SourceFormatKind.CANONICAL_JSON_BUNDLE,
         support_status=FormatSupportStatus.VERIFIED_SUPPORTED,
         source_identifier="nse_official_circulars_bundle",
-        dataset_version="nse-circulars-2022-2026-v1",
+        dataset_version=circ_ver,
         raw_relative_path="reference/nse_official_circulars_bundle.json",
         raw_sha256=compute_bytes_sha256(circ_bytes),
         byte_size=len(circ_bytes),
@@ -1106,27 +1376,34 @@ def integrate_historical_nse_sources(
         u_id = _FO_SYMBOL_TO_INDEX_ID.get(sym, f"NSE:EQ:{sym}")
         idx_uid = f"NSE:INDEX:{sym}"
         for cand_uid in dict.fromkeys((u_id, idx_uid)):
-            for ex_c in repo.query_option_contracts(
-                HistoricalQueryFilter(underlying_id=cand_uid, limit=25_000)
-            ):
-                ex_key = (
-                    sym.upper(),
-                    ex_c.expiration_date,
-                    ex_c.option_type,
-                    ex_c.strike_price.normalize(),
+            page_limit = 10_000
+            offset = 0
+            while True:
+                batch = repo.query_option_contracts(
+                    HistoricalQueryFilter(underlying_id=cand_uid, limit=page_limit, offset=offset)
                 )
-                revs = known_revisions.setdefault(ex_key, [])
-                if all(
-                    existing.canonical_contract_id != ex_c.canonical_contract_id
-                    for existing in revs
-                ):
-                    revs.append(ex_c)
-                    revs.sort(
-                        key=lambda item: (
-                            item.instrument.effective_from_utc,
-                            item.canonical_contract_id,
-                        )
+                for ex_c in batch:
+                    ex_key = (
+                        sym.upper(),
+                        ex_c.expiration_date,
+                        ex_c.option_type,
+                        ex_c.strike_price.normalize(),
                     )
+                    revs = known_revisions.setdefault(ex_key, [])
+                    if all(
+                        existing.canonical_contract_id != ex_c.canonical_contract_id
+                        for existing in revs
+                    ):
+                        revs.append(ex_c)
+                        revs.sort(
+                            key=lambda item: (
+                                item.instrument.effective_from_utc,
+                                item.canonical_contract_id,
+                            )
+                        )
+                if len(batch) < page_limit:
+                    break
+                offset += len(batch)
 
     for date_idx, td in enumerate(ordered_dates):
         is_last_date = date_idx == len(ordered_dates) - 1
@@ -1168,7 +1445,10 @@ def integrate_historical_nse_sources(
 
             # Build underlying spot observations cleanly for single stocks from CM close
             eq_rows = repo.foundation_store.query_equity_eod_records(
-                clock_utc=avail_utc, is_adjusted=False, limit=25_000
+                clock_utc=avail_utc,
+                is_adjusted=False,
+                trade_date=td,
+                limit=5_000,
             )
             for er in eq_rows:
                 if (
@@ -1356,19 +1636,92 @@ def integrate_historical_nse_sources(
         bhav_outcomes.append(bhav_out)
 
     # 5-7. Stage 5 Quality, Stage 6 Catalog, Stage 7 L1 Readiness
-    report_ts = datetime.fromisoformat(str(raw_meta["acquired_at_utc"])).astimezone(UTC)
-    blocked = build_default_blocked_sources(attempted_at_utc=report_ts)
+    ca_outcome: FoundationIngestionOutcome | None = None
+    if include_expansion_manifest and corp_actions_item is not None and eq_ref_targets:
+        ca_path = safe_sources / str(corp_actions_item["relative_path"])
+        ca_dl = datetime.fromisoformat(str(corp_actions_item["downloaded_at_utc"]))
+        ca_man = SourceManifest(
+            manifest_id="man_nse_corporate_actions_2022_2026",
+            dataset_kind=FoundationDatasetKind.CORPORATE_ACTION,
+            source_format=SourceFormatKind.NSE_CORPORATE_ACTIONS_JSON,
+            support_status=FormatSupportStatus.VERIFIED_SUPPORTED,
+            source_identifier="nse_corporate_actions",
+            dataset_version="nse-ca-2022-2026-v1",
+            raw_relative_path=str(corp_actions_item["relative_path"]),
+            raw_sha256=str(corp_actions_item["sha256"]),
+            byte_size=int(corp_actions_item["byte_size"]),
+            retrieved_at_utc=ca_dl,
+            available_at_utc=datetime(2026, 12, 30, 0, 0, tzinfo=UTC),
+            data_origin=DataOrigin.EXCHANGE_SETTLEMENT,
+            circular_or_doc_reference=str(corp_actions_item["url"]),
+        )
+        ca_outcome, _ = pipeline.ingest_nse_corporate_actions_file(
+            ca_path,
+            manifest=ca_man,
+            target_symbols=eq_ref_targets,
+            skip_underlying_action_dates=frozenset(
+                {("NSE:EQ:RELIANCE", "BONUS", date(2024, 10, 28))}
+            ),
+        )
+
+    rbi_wss_outcome: FoundationIngestionOutcome | None = None
+    if include_expansion_manifest and rbi_wss_items:
+        rbi_pairs: list[tuple[Path, SourceManifest]] = []
+        for item in rbi_wss_items:
+            p_dt = date.fromisoformat(str(item["publication_date"]))
+            p_tag = p_dt.strftime("%Y%m%d")
+            r_man = SourceManifest(
+                manifest_id=f"man_rbi_wss_{p_tag}",
+                dataset_kind=FoundationDatasetKind.RISK_FREE_RATE,
+                source_format=SourceFormatKind.RBI_WSS_RATES_HTML,
+                support_status=FormatSupportStatus.VERIFIED_SUPPORTED,
+                source_identifier="rbi_wss_ratios_and_rates",
+                dataset_version=f"rbi-wss-{p_tag}-v1",
+                raw_relative_path=str(item["relative_path"]),
+                raw_sha256=str(item["sha256"]),
+                byte_size=int(item["byte_size"]),
+                retrieved_at_utc=datetime.fromisoformat(str(item["downloaded_at_utc"])),
+                available_at_utc=datetime.combine(p_dt, time(12, 0), tzinfo=UTC),
+                data_origin=DataOrigin.EXCHANGE_SETTLEMENT,
+                circular_or_doc_reference=str(item["url"]),
+            )
+            rbi_pairs.append((safe_sources / str(item["relative_path"]), r_man))
+        rbi_wss_outcome, _ = pipeline.ingest_rbi_wss_html_batch(
+            rbi_pairs,
+            consolidated_dataset_version="rbi-wss-2022-2026-v1",
+            consolidated_manifest_id="man_rbi_wss_2022_2026_v1",
+        )
+
+    meta_for_ts = exp_meta if (include_expansion_manifest and exp_meta is not None) else raw_meta
+    report_ts = datetime.fromisoformat(str(meta_for_ts["acquired_at_utc"])).astimezone(UTC)
+    blocked = (
+        build_phase134_blocked_sources(attempted_at_utc=report_ts)
+        if include_expansion_manifest
+        else build_default_blocked_sources(attempted_at_utc=report_ts)
+    )
+    rep_id = (
+        "phase134_nse_quality_report_v1"
+        if include_expansion_manifest
+        else "phase133_nse_quality_report_v1"
+    )
+    cat_id = (
+        "phase134_nse_dataset_catalog_v1"
+        if include_expansion_manifest
+        else "phase133_nse_dataset_catalog_v1"
+    )
     q_report = assess_dataset_quality(
         repo,
-        report_id="phase133_nse_quality_report_v1",
+        report_id=rep_id,
         generated_at_utc=report_ts,
         calendar=cal,
         blocked_sources=blocked,
         expected_underlyings=target_underlyings,
+        continuous_window_start=continuous_window_start,
+        continuous_window_end=continuous_window_end,
     )
     catalog = build_dataset_catalog(
         repo,
-        catalog_id="phase133_nse_dataset_catalog_v1",
+        catalog_id=cat_id,
         repository_root=Path(store_dir).as_posix(),
         acquired_sources=acquired_records,
         blocked_sources=blocked,
@@ -1377,19 +1730,111 @@ def integrate_historical_nse_sources(
     )
     readiness = inspect_upstox_l1_readiness(explicit_user_authorization=False)
 
+    return {
+        "manifest_count": len(files_list),
+        "acquired_sources": tuple(acquired_records),
+        "blocked_sources": blocked,
+        "bhavcopy_outcomes": tuple(bhav_outcomes),
+        "cm_equity_outcomes": tuple(cm_outcomes),
+        "index_outcomes": tuple(idx_outcomes),
+        "india_vix_outcomes": tuple(vix_outcomes),
+        "lot_sizes_outcome": lot_sizes_outcome,
+        "circulars_outcome": circulars_outcome,
+        "equity_master_outcome": equity_master_outcome,
+        "upstox_bod_outcome": upstox_bod_outcome,
+        "rbi_wss_outcome": rbi_wss_outcome,
+        "corporate_actions_outcome": ca_outcome,
+        "holiday_master_overrides_count": hm_overrides_count,
+        "quality_report": q_report,
+        "dataset_catalog": catalog,
+        "upstox_readiness": readiness,
+    }
+
+
+def integrate_historical_nse_sources(
+    *,
+    sources_dir: str | Path,
+    store_dir: str | Path,
+    target_underlyings: Sequence[str] = DEFAULT_PHASE133_TARGET_UNDERLYINGS,
+    target_index_names: Sequence[str] = DEFAULT_PHASE133_INDEX_NAMES,
+    include_upstox_bod: bool = True,
+    max_trade_dates: int | None = None,
+    selected_trade_dates: Sequence[date] | None = None,
+) -> Phase133IntegrationResult:
+    """Ingest authentic multi-year Phase 13.3 NSE source datasets into Phase 13.2 stores."""
+    out = _run_nse_integration(
+        sources_dir=sources_dir,
+        store_dir=store_dir,
+        target_underlyings=target_underlyings,
+        target_index_names=target_index_names,
+        include_upstox_bod=include_upstox_bod,
+        max_trade_dates=max_trade_dates,
+        selected_trade_dates=selected_trade_dates,
+        include_expansion_manifest=False,
+        continuous_window_start=None,
+        continuous_window_end=None,
+    )
     return Phase133IntegrationResult(
-        manifest_count=len(files_list),
-        acquired_sources=tuple(acquired_records),
-        blocked_sources=blocked,
-        bhavcopy_outcomes=tuple(bhav_outcomes),
-        cm_equity_outcomes=tuple(cm_outcomes),
-        index_outcomes=tuple(idx_outcomes),
-        india_vix_outcomes=tuple(vix_outcomes),
-        lot_sizes_outcome=lot_sizes_outcome,
-        circulars_outcome=circulars_outcome,
-        equity_master_outcome=equity_master_outcome,
-        upstox_bod_outcome=upstox_bod_outcome,
-        quality_report=q_report,
-        dataset_catalog=catalog,
-        upstox_readiness=readiness,
+        manifest_count=out["manifest_count"],
+        acquired_sources=out["acquired_sources"],
+        blocked_sources=out["blocked_sources"],
+        bhavcopy_outcomes=out["bhavcopy_outcomes"],
+        cm_equity_outcomes=out["cm_equity_outcomes"],
+        index_outcomes=out["index_outcomes"],
+        india_vix_outcomes=out["india_vix_outcomes"],
+        lot_sizes_outcome=out["lot_sizes_outcome"],
+        circulars_outcome=out["circulars_outcome"],
+        equity_master_outcome=out["equity_master_outcome"],
+        upstox_bod_outcome=out["upstox_bod_outcome"],
+        quality_report=out["quality_report"],
+        dataset_catalog=out["dataset_catalog"],
+        upstox_readiness=out["upstox_readiness"],
+    )
+
+
+def integrate_phase134_expanded_nse_sources(
+    *,
+    sources_dir: str | Path,
+    store_dir: str | Path,
+    target_underlyings: Sequence[str] = DEFAULT_PHASE133_TARGET_UNDERLYINGS,
+    target_index_names: Sequence[str] = DEFAULT_PHASE133_INDEX_NAMES,
+    include_upstox_bod: bool = True,
+    max_trade_dates: int | None = None,
+    selected_trade_dates: Sequence[date] | None = None,
+    continuous_window_start: date = PHASE134_CONTINUOUS_WINDOW_START,
+    continuous_window_end: date = PHASE134_CONTINUOUS_WINDOW_END,
+) -> Phase134IntegrationResult:
+    """Ingest combined Phase 13.3 + 13.4 NSE continuous EOD, CA, holiday & RBI WSS datasets."""
+    out = _run_nse_integration(
+        sources_dir=sources_dir,
+        store_dir=store_dir,
+        target_underlyings=target_underlyings,
+        target_index_names=target_index_names,
+        include_upstox_bod=include_upstox_bod,
+        max_trade_dates=max_trade_dates,
+        selected_trade_dates=selected_trade_dates,
+        include_expansion_manifest=True,
+        continuous_window_start=continuous_window_start,
+        continuous_window_end=continuous_window_end,
+    )
+    return Phase134IntegrationResult(
+        manifest_count=out["manifest_count"],
+        acquired_sources=out["acquired_sources"],
+        blocked_sources=out["blocked_sources"],
+        bhavcopy_outcomes=out["bhavcopy_outcomes"],
+        cm_equity_outcomes=out["cm_equity_outcomes"],
+        index_outcomes=out["index_outcomes"],
+        india_vix_outcomes=out["india_vix_outcomes"],
+        lot_sizes_outcome=out["lot_sizes_outcome"],
+        circulars_outcome=out["circulars_outcome"],
+        equity_master_outcome=out["equity_master_outcome"],
+        upstox_bod_outcome=out["upstox_bod_outcome"],
+        rbi_wss_outcome=out["rbi_wss_outcome"],
+        corporate_actions_outcome=out["corporate_actions_outcome"],
+        holiday_master_overrides_count=out["holiday_master_overrides_count"],
+        continuous_window_start=continuous_window_start,
+        continuous_window_end=continuous_window_end,
+        quality_report=out["quality_report"],
+        dataset_catalog=out["dataset_catalog"],
+        upstox_readiness=out["upstox_readiness"],
     )

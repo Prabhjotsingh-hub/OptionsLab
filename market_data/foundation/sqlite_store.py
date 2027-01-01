@@ -6,10 +6,11 @@ import json
 import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from market_data.foundation._common import (
     compute_foundation_sha256,
@@ -475,6 +476,7 @@ class FoundationSQLiteStore:
         underlying_symbol: str | None = None,
         clock_utc: datetime | None = None,
         is_adjusted: bool | None = None,
+        trade_date: date | None = None,
         limit: int = 1_000,
     ) -> tuple[EquityIndexEodRecord, ...]:
         """Query equity/index EOD records respecting causal `available_at_utc <= clock_utc`."""
@@ -490,6 +492,13 @@ class FoundationSQLiteStore:
         if is_adjusted is not None:
             clauses.append("is_adjusted = ?")
             params.append(1 if is_adjusted else 0)
+        if trade_date is not None:
+            td_valid = validate_strict_date_field(trade_date, "trade_date")
+            ist = ZoneInfo("Asia/Kolkata")
+            day_start_utc = datetime.combine(td_valid, time.min, tzinfo=ist).astimezone(UTC)
+            day_end_utc = datetime.combine(td_valid, time.max, tzinfo=ist).astimezone(UTC)
+            clauses.append("obs_ts_us BETWEEN ? AND ?")
+            params.extend((_dt_us(day_start_utc), _dt_us(day_end_utc)))
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._connection() as conn:
             rows = conn.execute(
@@ -1237,6 +1246,106 @@ class FoundationSQLiteStore:
             "trade_dates": tuple(sorted(trade_dates)),
             "underlyings": tuple(sorted(underlyings)),
             "invalid_price_count": invalid_prices,
+        }
+
+    def summarize_risk_free_rate_coverage(self) -> dict[str, Any]:
+        """Aggregate risk-free rate coverage metrics cleanly from risk_free_rates."""
+        row_count = 0
+        obs_dates: set[str] = set()
+        benchmarks: set[str] = set()
+        with self._connection() as conn:
+            for r in conn.execute("SELECT payload_json FROM risk_free_rates"):
+                row_count += 1
+                obj = json.loads(str(r["payload_json"]))
+                if obj.get("observation_date"):
+                    obs_dates.add(str(obj["observation_date"]))
+                if obj.get("benchmark"):
+                    benchmarks.add(str(obj["benchmark"]))
+        sorted_dts = sorted(obs_dates)
+        return {
+            "row_count": row_count,
+            "observation_dates": tuple(sorted_dts),
+            "benchmarks": tuple(sorted(benchmarks)),
+            "date_range_start": sorted_dts[0] if sorted_dts else None,
+            "date_range_end": sorted_dts[-1] if sorted_dts else None,
+        }
+
+    def summarize_window_coverage(self, *, start_date: date, end_date: date) -> dict[str, Any]:
+        """Compute exact EOD, F&O, VIX, and rate coverage inside `[start_date, end_date]`."""
+        s_int = _date_int(validate_strict_date_field(start_date, "start_date"))
+        e_int = _date_int(validate_strict_date_field(end_date, "end_date"))
+        ist = ZoneInfo("Asia/Kolkata")
+        bhav_dates: set[date] = set()
+        bhav_syms_by_date: dict[str, set[str]] = {}
+        bhav_rows = 0
+        observed_l1 = 0
+        eq_dates: set[date] = set()
+        eq_syms_by_date: dict[str, set[str]] = {}
+        eq_rows = 0
+        vix_dates: set[date] = set()
+        vix_rows = 0
+        rf_rows = 0
+        rf_dates: set[date] = set()
+        with self._connection() as conn:
+            for r in conn.execute(
+                "SELECT trade_date_int, underlying_symbol, payload_json FROM derivatives_bhavcopy "
+                "WHERE trade_date_int BETWEEN ? AND ?",
+                (s_int, e_int),
+            ):
+                bhav_rows += 1
+                td_i = int(r["trade_date_int"])
+                dt_obj = date(td_i // 10_000, (td_i // 100) % 100, td_i % 100)
+                bhav_dates.add(dt_obj)
+                bhav_syms_by_date.setdefault(dt_obj.isoformat(), set()).add(
+                    str(r["underlying_symbol"]).upper()
+                )
+                obj = json.loads(str(r["payload_json"]))
+                if (obj.get("provenance") or {}).get("data_origin") == "OBSERVED":
+                    observed_l1 += 1
+
+            for r in conn.execute("SELECT underlying_symbol, obs_ts_us FROM equity_index_eod"):
+                d_ist = (
+                    datetime.fromtimestamp(int(r["obs_ts_us"]) // 1_000_000, tz=UTC)
+                    .astimezone(ist)
+                    .date()
+                )
+                if start_date <= d_ist <= end_date:
+                    eq_rows += 1
+                    eq_dates.add(d_ist)
+                    eq_syms_by_date.setdefault(d_ist.isoformat(), set()).add(
+                        str(r["underlying_symbol"]).upper()
+                    )
+
+            for r in conn.execute("SELECT obs_ts_us FROM india_vix"):
+                d_ist = (
+                    datetime.fromtimestamp(int(r["obs_ts_us"]) // 1_000_000, tz=UTC)
+                    .astimezone(ist)
+                    .date()
+                )
+                if start_date <= d_ist <= end_date:
+                    vix_rows += 1
+                    vix_dates.add(d_ist)
+
+            for r in conn.execute(
+                "SELECT obs_date_int FROM risk_free_rates WHERE obs_date_int BETWEEN ? AND ?",
+                (s_int, e_int),
+            ):
+                rf_rows += 1
+                rd_i = int(r["obs_date_int"])
+                rf_dates.add(date(rd_i // 10_000, (rd_i // 100) % 100, rd_i % 100))
+
+        return {
+            "bhav_rows": bhav_rows,
+            "bhav_dates": tuple(sorted(bhav_dates)),
+            "bhav_symbols_by_date": {k: tuple(sorted(v)) for k, v in bhav_syms_by_date.items()},
+            "observed_l1_rows": observed_l1,
+            "eq_rows": eq_rows,
+            "eq_dates": tuple(sorted(eq_dates)),
+            "eq_symbols_by_date": {k: tuple(sorted(v)) for k, v in eq_syms_by_date.items()},
+            "vix_rows": vix_rows,
+            "vix_dates": tuple(sorted(vix_dates)),
+            "rf_rows": rf_rows,
+            "rf_dates": tuple(sorted(rf_dates)),
         }
 
     def verify_foundation_integrity(self) -> tuple[int, list[CorruptRecordEntry]]:

@@ -5,8 +5,10 @@ from __future__ import annotations
 import csv
 import gzip
 import hashlib
+import html
 import io
 import json
+import re
 import zipfile
 import zlib
 from collections.abc import Callable, Mapping, Sequence
@@ -35,6 +37,7 @@ from market_data.foundation._common import (
 from market_data.foundation.enums import (
     FormatSupportStatus,
     FoundationDatasetKind,
+    ReferenceRateBenchmark,
     SourceFormatKind,
 )
 from market_data.foundation.exceptions import (
@@ -122,13 +125,16 @@ __all__ = [
     "parse_canonical_risk_free_rate_bundle",
     "parse_legacy_fo_bhavcopy_adapter",
     "parse_nse_cm_equity_eod_adapter",
+    "parse_nse_corporate_actions_adapter",
     "parse_nse_equity_master_adapter",
     "parse_nse_fo_mktlots_adapter",
+    "parse_nse_holiday_master_adapter",
     "parse_nse_indices_daily_adapter",
     "parse_raw_india_vix_csv",
     "parse_raw_nse_circular_csv",
     "parse_raw_nse_equity_eod_csv",
     "parse_raw_rbi_fbil_rates_csv",
+    "parse_rbi_wss_rates_adapter",
     "parse_udiff_fo_bhavcopy_adapter",
     "parse_upstox_bod_instruments_adapter",
 ]
@@ -413,6 +419,42 @@ def list_source_format_support() -> tuple[SourceFormatCapability, ...]:
             verified_sample_in_repo="data/historical_nse/sources/reference/FAOP68685.pdf",
             blocker_or_notes=(
                 "Official NSE PDF circular archived & hashed; rules projected into bundles."
+            ),
+        ),
+        SourceFormatCapability(
+            source_format=SourceFormatKind.RBI_WSS_RATES_HTML,
+            dataset_kind=FoundationDatasetKind.RISK_FREE_RATE,
+            support_status=FormatSupportStatus.VERIFIED_SUPPORTED,
+            verified_sample_in_repo=(
+                "data/historical_nse/sources/rates_rbi_wss/rbi_wss_rates_2026-12-25_id28927.html"
+            ),
+            blocker_or_notes=(
+                "Verified official RBI Weekly Statistical Supplement Ratios and Rates HTML table "
+                "(Call Money WAR + 91D/182D/364D T-Bill primary yields). Skips '..' sentinels."
+            ),
+        ),
+        SourceFormatCapability(
+            source_format=SourceFormatKind.NSE_HOLIDAY_MASTER_JSON,
+            dataset_kind=FoundationDatasetKind.TRADING_CALENDAR,
+            support_status=FormatSupportStatus.VERIFIED_SUPPORTED,
+            verified_sample_in_repo=(
+                "data/historical_nse/sources/reference/nse_holiday_master_2026.json"
+            ),
+            blocker_or_notes=(
+                "Verified official NSE holiday-master JSON covering regular & election closures "
+                "plus Muhurat special trading sessions."
+            ),
+        ),
+        SourceFormatCapability(
+            source_format=SourceFormatKind.NSE_CORPORATE_ACTIONS_JSON,
+            dataset_kind=FoundationDatasetKind.CORPORATE_ACTION,
+            support_status=FormatSupportStatus.VERIFIED_SUPPORTED,
+            verified_sample_in_repo=(
+                "data/historical_nse/sources/reference/nse_corporate_actions_2022_2026.json"
+            ),
+            blocker_or_notes=(
+                "Verified official NSE corporate actions JSON covering bonus, demerger & "
+                "cash dividends across 2022-2026."
             ),
         ),
         SourceFormatCapability(
@@ -1998,6 +2040,453 @@ def parse_nse_equity_master_adapter(
                 face_value=coerce_pos_decimal_field(row["FACE VALUE"], "FACE VALUE"),
             )
         )
+    return tuple(out)
+
+
+def parse_rbi_wss_rates_adapter(
+    file_or_html: str | Path,
+    *,
+    manifest: SourceManifest,
+    is_raw_html: bool = False,
+) -> tuple[RiskFreeRateObservation, ...]:
+    """Parse verified RBI WSS Ratios & Rates HTML bulletin into RiskFreeRateObservations."""
+    if manifest.dataset_kind != FoundationDatasetKind.RISK_FREE_RATE:
+        raise FoundationValidationError("Manifest dataset_kind must be RISK_FREE_RATE.")
+    if manifest.source_format != SourceFormatKind.RBI_WSS_RATES_HTML:
+        raise UnverifiedSourceFormatError(
+            f"Expected RBI_WSS_RATES_HTML, got '{manifest.source_format.value}'."
+        )
+
+    if is_raw_html:
+        raw_text = str(file_or_html)
+        fname = Path(manifest.raw_relative_path).name
+    else:
+        path = validate_safe_file_path(
+            file_or_html, allowed_extensions=frozenset({".html", ".htm"})
+        )
+        if not path.exists() or not path.is_file():
+            raise FoundationValidationError(f"RBI WSS HTML file does not exist: '{file_or_html}'.")
+        raw_bytes = _read_bounded_bytes(path)
+        try:
+            raw_text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            raw_text = raw_bytes.decode("latin-1")
+        fname = path.name
+
+    m_pub = re.search(
+        r"Date\s*:\s*(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z.]*\s+"
+        r"(\d{1,2}),\s+(20\d{2})",
+        raw_text,
+        re.IGNORECASE,
+    )
+    if not m_pub:
+        raise FoundationValidationError(f"RBI WSS bulletin '{fname}' missing publication Date.")
+    pub_dt = date(
+        int(m_pub.group(3)),
+        _MONTH_ABBR_NUM[m_pub.group(1)[:3].upper()],
+        int(m_pub.group(2)),
+    )
+
+    def _extract_td_cells(tr_html: str) -> list[tuple[int, str]]:
+        out: list[tuple[int, str]] = []
+        for match in re.finditer(r"<t[dh]([^>]*)>(.*?)</t[dh]>", tr_html, re.S | re.I):
+            attrs = match.group(1)
+            m_cs = re.search(r'colspan\s*=\s*["\']?(\d+)', attrs, re.I)
+            cs = int(m_cs.group(1)) if m_cs else 1
+            txt = html.unescape(re.sub(r"<[^>]+>", "", match.group(2))).replace("\xa0", " ")
+            txt = re.sub(r"\s+", " ", txt).strip()
+            out.append((cs, txt))
+        return out
+
+    row_map: Mapping[str, tuple[ReferenceRateBenchmark, int]] = {
+        "Call Money Rate (Weighted Average)": (ReferenceRateBenchmark.RBI_CALL_MONEY_WAR, 1),
+        "91-Day Treasury Bill (Primary) Yield": (ReferenceRateBenchmark.RBI_91D_TBILL, 91),
+        "182-Day Treasury Bill (Primary) Yield": (ReferenceRateBenchmark.RBI_182D_TBILL, 182),
+        "364-Day Treasury Bill (Primary) Yield": (ReferenceRateBenchmark.RBI_364D_TBILL, 364),
+    }
+
+    trs = re.findall(r"<tr[^>]*>(.*?)</tr>", raw_text, re.S | re.I)
+    years_row: list[tuple[int, str]] | None = None
+    dates_row: list[tuple[int, str]] | None = None
+    rate_rows: dict[tuple[ReferenceRateBenchmark, int], list[str]] = {}
+    md_pattern = re.compile(r"^([A-Za-z]+)\.?\s*(\d{1,2})$")
+
+    for idx_r, tr in enumerate(trs):
+        cells = _extract_td_cells(tr)
+        if not cells:
+            continue
+        first = cells[0][1]
+        if "Item/Week Ended" in first or "Item / Week Ended" in first:
+            years_row = cells
+            if len(cells) >= 7 and all(md_pattern.match(c[1]) for c in cells[1:7]):
+                dates_row = cells
+            else:
+                for look_ahead in range(idx_r + 1, min(idx_r + 4, len(trs))):
+                    nxt = _extract_td_cells(trs[look_ahead])
+                    if len([c for c in nxt if md_pattern.match(c[1])]) >= 6:
+                        dates_row = nxt
+                        break
+        for prefix, spec in row_map.items():
+            if first.startswith(prefix):
+                rate_rows[spec] = [c[1] for c in cells]
+
+    if years_row is None or dates_row is None or not rate_rows:
+        raise FoundationValidationError(
+            f"RBI WSS bulletin '{fname}' missing expected Ratios and Rates headers or rate rows."
+        )
+
+    md_cells = [c[1] for c in dates_row if md_pattern.match(c[1])]
+    if len(md_cells) != 6:
+        raise FoundationValidationError(
+            f"RBI WSS bulletin '{fname}' expected 6 weekly column dates, found {len(md_cells)}."
+        )
+
+    col_years: list[int] = []
+    if len(years_row) >= 2 and all(re.fullmatch(r"20\d{2}", c[1]) for c in years_row[1:]):
+        for cs, y_txt in years_row[1:]:
+            col_years.extend([int(y_txt)] * cs)
+
+    def _safe_date(y: int, m: int, d: int) -> date | None:
+        try:
+            return date(y, m, d)
+        except ValueError:
+            return None
+
+    if len(col_years) != 6:
+        col_years = []
+        for idx_c, md in enumerate(md_cells):
+            m_md = md_pattern.match(md)
+            if m_md is None:
+                raise FoundationValidationError(f"Malformed RBI column date '{md}' in '{fname}'.")
+            mon_lookup = _MONTH_ABBR_NUM.get(m_md.group(1)[:3].upper())
+            if mon_lookup is None:
+                raise FoundationValidationError(
+                    f"Unknown RBI month '{m_md.group(1)}' in '{fname}'."
+                )
+            mon_val: int = mon_lookup
+            day_num = int(m_md.group(2))
+            if idx_c == 0:
+                target_ago = pub_dt - timedelta(days=365)
+                valid_cands = [
+                    cy
+                    for cy in (pub_dt.year - 2, pub_dt.year - 1, pub_dt.year)
+                    if _safe_date(cy, mon_val, day_num) is not None
+                ]
+                if not valid_cands:
+                    raise FoundationValidationError(
+                        f"Invalid calendar date '{md}' relative to {pub_dt} in '{fname}'."
+                    )
+                yr = min(
+                    valid_cands,
+                    key=lambda cy: abs((date(cy, mon_val, day_num) - target_ago).days),
+                )
+            else:
+                recent_cands = [
+                    cy
+                    for cy in range(pub_dt.year, pub_dt.year - 5, -1)
+                    if (cand_dt := _safe_date(cy, mon_val, day_num)) is not None
+                    and cand_dt <= pub_dt
+                ]
+                if not recent_cands:
+                    raise FoundationValidationError(
+                        f"Invalid calendar date '{md}' relative to {pub_dt} in '{fname}'."
+                    )
+                yr = recent_cands[0]
+            col_years.append(yr)
+
+    col_dates: list[date] = []
+    for yr, md in zip(col_years, md_cells, strict=True):
+        m_md = md_pattern.match(md)
+        if m_md is None:
+            raise FoundationValidationError(f"Invalid RBI column date '{md}' in '{fname}'.")
+        mon_num = _MONTH_ABBR_NUM.get(m_md.group(1)[:3].upper())
+        if mon_num is None:
+            raise FoundationValidationError(f"Unknown RBI month '{m_md.group(1)}' in '{fname}'.")
+        resolved_dt = _safe_date(yr, mon_num, int(m_md.group(2)))
+        if resolved_dt is None:
+            raise FoundationValidationError(
+                f"Invalid calendar date '{md}' for inferred year {yr} in '{fname}'."
+            )
+        col_dates.append(resolved_dt)
+
+    prov = HistoricalDataProvenance(
+        source=manifest.source_identifier,
+        data_origin=manifest.data_origin,
+        dataset_id=manifest.dataset_version,
+        raw_checksum_sha256=manifest.raw_sha256,
+        is_adjusted=False,
+    )
+    hundred = Decimal("100")
+    out: list[RiskFreeRateObservation] = []
+    for (benchmark, tenor), vals in sorted(rate_rows.items(), key=lambda p: p[0][1]):
+        if len(vals) != 7:
+            raise FoundationValidationError(
+                f"RBI WSS row '{vals[:1]}' in '{fname}' expected 7 cells, got {len(vals)}."
+            )
+        for obs_dt, raw_val in zip(col_dates, vals[1:], strict=True):
+            cleaned = raw_val.strip()
+            if cleaned in ("..", "-", ""):
+                continue
+            try:
+                pct = Decimal(cleaned)
+            except Exception as exc:
+                raise FoundationValidationError(
+                    f"Non-numeric RBI WSS yield '{cleaned}' in '{fname}'."
+                ) from exc
+            avail_dt = max(pub_dt, obs_dt)
+            base_avail_utc = datetime.combine(avail_dt, time(12, 0), tzinfo=UTC)
+            avail_utc = (
+                max(base_avail_utc, manifest.available_at_utc)
+                if manifest.available_at_utc.date() == avail_dt
+                else base_avail_utc
+            )
+            out.append(
+                RiskFreeRateObservation(
+                    rate_id=f"rbi_wss_{benchmark.value}_{obs_dt.isoformat()}_{manifest.dataset_version}",
+                    benchmark=benchmark,
+                    tenor_days=tenor,
+                    rate_annualized=pct / hundred,
+                    day_count_basis="ACT/365",
+                    currency="INR",
+                    observation_date=obs_dt,
+                    available_at_utc=avail_utc,
+                    provenance=prov,
+                    dataset_version=manifest.dataset_version,
+                )
+            )
+    if not out:
+        raise FoundationValidationError(
+            f"RBI WSS bulletin '{fname}' yielded zero numeric rate observations."
+        )
+    return tuple(out)
+
+
+def parse_nse_holiday_master_adapter(
+    file_or_json: str | Path,
+    *,
+    manifest: SourceManifest,
+    is_raw_json: bool = False,
+) -> tuple[CalendarDayOverride, ...]:
+    """Parse verified NSE `holiday-master?type=trading` JSON into CalendarDayOverrides."""
+    if manifest.dataset_kind != FoundationDatasetKind.TRADING_CALENDAR:
+        raise FoundationValidationError("Manifest dataset_kind must be TRADING_CALENDAR.")
+    if manifest.source_format != SourceFormatKind.NSE_HOLIDAY_MASTER_JSON:
+        raise UnverifiedSourceFormatError(
+            f"Expected NSE_HOLIDAY_MASTER_JSON, got '{manifest.source_format.value}'."
+        )
+
+    if is_raw_json:
+        raw_text = str(file_or_json)
+        fname = Path(manifest.raw_relative_path).name
+    else:
+        path = validate_safe_file_path(file_or_json, allowed_extensions=frozenset({".json"}))
+        if not path.exists() or not path.is_file():
+            raise FoundationValidationError(f"NSE holiday JSON not found: '{file_or_json}'.")
+        raw_text = _read_bounded_bytes(path).decode("utf-8")
+        fname = path.name
+
+    try:
+        payload = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise FoundationValidationError(f"Malformed NSE holiday JSON '{fname}': {exc}") from exc
+    if not isinstance(payload, Mapping) or not isinstance(payload.get("FO"), list):
+        raise FoundationValidationError(
+            f"NSE holiday JSON '{fname}' must contain an object with an 'FO' list."
+        )
+
+    overrides: dict[date, CalendarDayOverride] = {}
+    for entry in payload["FO"]:
+        if not isinstance(entry, Mapping):
+            continue
+        dt = _parse_nse_dd_mmm_yyyy(str(entry.get("tradingDate", "")), "tradingDate")
+        desc = validate_bounded_text(
+            str(entry.get("description", "NSE Holiday")), "description", max_length=256
+        )
+        is_muhurat = "MUHURAT" in desc.upper() or "*" in desc
+        # Skip Saturday/Sunday regular holidays unless Muhurat special trading session
+        if dt.weekday() >= 5 and not is_muhurat:
+            continue
+        overrides[dt] = CalendarDayOverride(
+            calendar_date=dt,
+            is_trading_day=is_muhurat,
+            reason=f"{desc} (NSE holiday-master)",
+            known_as_of_utc=min(
+                manifest.available_at_utc, datetime.combine(dt, time(0, 0), tzinfo=UTC)
+            ),
+        )
+    return tuple(overrides[d] for d in sorted(overrides))
+
+
+def parse_nse_corporate_actions_adapter(
+    file_or_json: str | Path,
+    *,
+    manifest: SourceManifest,
+    target_symbols: Sequence[str] | None = None,
+    is_raw_json: bool = False,
+) -> tuple[CorporateActionEvent, ...]:
+    """Parse verified NSE `corporates-corporateActions` JSON into CorporateActionEvents."""
+    if manifest.dataset_kind != FoundationDatasetKind.CORPORATE_ACTION:
+        raise FoundationValidationError("Manifest dataset_kind must be CORPORATE_ACTION.")
+    if manifest.source_format != SourceFormatKind.NSE_CORPORATE_ACTIONS_JSON:
+        raise UnverifiedSourceFormatError(
+            f"Expected NSE_CORPORATE_ACTIONS_JSON, got '{manifest.source_format.value}'."
+        )
+
+    if is_raw_json:
+        raw_text = str(file_or_json)
+        fname = Path(manifest.raw_relative_path).name
+    else:
+        path = validate_safe_file_path(file_or_json, allowed_extensions=frozenset({".json"}))
+        if not path.exists() or not path.is_file():
+            raise FoundationValidationError(
+                f"NSE corporate actions JSON not found: '{file_or_json}'."
+            )
+        raw_text = _read_bounded_bytes(path).decode("utf-8")
+        fname = path.name
+
+    try:
+        payload = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise FoundationValidationError(
+            f"Malformed NSE corporate actions JSON '{fname}': {exc}"
+        ) from exc
+    if not isinstance(payload, Mapping):
+        raise FoundationValidationError(
+            f"NSE corporate actions JSON '{fname}' root must be a symbol->records mapping."
+        )
+
+    sym_filter = {s.strip().upper() for s in target_symbols} if target_symbols is not None else None
+    out: list[CorporateActionEvent] = []
+    seen_subjects_by_id: dict[str, set[str]] = {}
+
+    for raw_sym, rows in sorted(payload.items()):
+        sym = str(raw_sym).strip().upper()
+        if sym_filter is not None and sym not in sym_filter:
+            continue
+        if not isinstance(rows, list):
+            raise FoundationValidationError(
+                f"Corporate action rows for '{sym}' in '{fname}' must be a list."
+            )
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            subject = str(row.get("subject", "")).strip()
+            ex_raw = str(row.get("exDate", "")).strip()
+            if not subject or not ex_raw or ex_raw == "-":
+                continue
+            ex_dt = _parse_nse_dd_mmm_yyyy(ex_raw, "exDate")
+            subj_u = subject.upper()
+            price_f: Decimal | None = None
+            strike_f: Decimal | None = None
+            mult_f: Decimal | None = None
+            cash_adj: Decimal | None = None
+
+            if "BONUS" in subj_u:
+                action_t = CorporateActionType.BONUS
+                m_ratio = re.search(r"(\d+)\s*:\s*(\d+)", subject)
+                if m_ratio is None:
+                    raise FoundationValidationError(
+                        f"Missing bonus ratio in subject '{subject}' for {sym} on {ex_dt}."
+                    )
+                new_sh = Decimal(m_ratio.group(1))
+                old_sh = Decimal(m_ratio.group(2))
+                if new_sh <= Decimal("0") or old_sh <= Decimal("0"):
+                    raise FoundationValidationError(
+                        f"Bonus ratio must have positive components in '{subject}' for {sym}."
+                    )
+                price_f = old_sh / (old_sh + new_sh)
+                strike_f = price_f
+                mult_f = (old_sh + new_sh) / old_sh
+            elif "DEMERGER" in subj_u:
+                action_t = CorporateActionType.DEMERGER
+            elif "SPLIT" in subj_u:
+                action_t = CorporateActionType.SPLIT
+                m_fv = re.search(
+                    r"FROM\s+(?:RS\.?|RE\.?|INR)?\s*(\d+(?:\.\d+)?)\s*(?:/-)?\s*"
+                    r"(?:PER\s+SHARE)?\s+TO\s+(?:RS\.?|RE\.?|INR)?\s*(\d+(?:\.\d+)?)",
+                    subj_u,
+                )
+                if m_fv is not None:
+                    old_fv = Decimal(m_fv.group(1))
+                    new_fv = Decimal(m_fv.group(2))
+                    if old_fv <= Decimal("0") or new_fv <= Decimal("0"):
+                        raise FoundationValidationError(
+                            f"Split face values must be positive in '{subject}' for {sym}."
+                        )
+                    price_f = new_fv / old_fv
+                    strike_f = price_f
+                    mult_f = old_fv / new_fv
+                else:
+                    m_split_ratio = re.search(r"(\d+)\s*:\s*(\d+)", subject)
+                    if m_split_ratio is None:
+                        raise FoundationValidationError(
+                            f"Cannot parse SPLIT factor from subject '{subject}' for {sym}."
+                        )
+                    new_sh = Decimal(m_split_ratio.group(1))
+                    old_sh = Decimal(m_split_ratio.group(2))
+                    if new_sh <= Decimal("0") or old_sh <= Decimal("0"):
+                        raise FoundationValidationError(
+                            f"Split ratio must be positive in '{subject}' for {sym}."
+                        )
+                    price_f = old_sh / new_sh
+                    strike_f = price_f
+                    mult_f = new_sh / old_sh
+            elif "DIVIDEND" in subj_u:
+                amt_matches = re.findall(r"Rs\.?\s*(\d+(?:\.\d+)?)", subject, re.I)
+                if not amt_matches:
+                    continue
+                cash_adj = sum((Decimal(x) for x in amt_matches), Decimal("0"))
+                action_t = (
+                    CorporateActionType.EXTRAORDINARY_DIVIDEND
+                    if "SPECIAL" in subj_u
+                    else CorporateActionType.ORDINARY_DIVIDEND
+                )
+            else:
+                continue
+
+            eff_utc = datetime.combine(ex_dt, time(3, 45), tzinfo=UTC)
+            rec_raw = str(row.get("recDate", "")).strip()
+            rec_dt = (
+                _parse_nse_dd_mmm_yyyy(rec_raw, "recDate") if rec_raw and rec_raw != "-" else None
+            )
+            base_ca_id = f"CA_NSE_CORP_{sym}_{action_t.value}_{ex_dt.strftime('%Y%m%d')}"
+            norm_subj = " ".join(subj_u.split())
+            existing_subjs = seen_subjects_by_id.setdefault(base_ca_id, set())
+            if norm_subj in existing_subjs:
+                continue
+            existing_subjs.add(norm_subj)
+            ca_id = (
+                base_ca_id if len(existing_subjs) == 1 else f"{base_ca_id}_{len(existing_subjs)}"
+            )
+            rec = CorporateActionRecord(
+                corporate_action_id=ca_id,
+                underlying_id=f"NSE:EQ:{sym}",
+                action_type=action_t,
+                ex_date=ex_dt,
+                announcement_available_at_utc=eff_utc,
+                effective_from_utc=eff_utc,
+                price_adjustment_factor=price_f,
+                strike_adjustment_factor=strike_f,
+                multiplier_adjustment_factor=mult_f,
+                cash_adjustment_per_unit=cash_adj,
+                source=manifest.source_identifier,
+            )
+            ca_prov = HistoricalDataProvenance(
+                source=manifest.source_identifier,
+                data_origin=manifest.data_origin,
+                dataset_id=manifest.dataset_version,
+                raw_checksum_sha256=manifest.raw_sha256,
+                is_adjusted=False,
+            )
+            out.append(
+                CorporateActionEvent(
+                    action=rec,
+                    record_date=rec_dt,
+                    remarks=subject[:256],
+                    provenance=ca_prov,
+                    dataset_version=manifest.dataset_version,
+                )
+            )
     return tuple(out)
 
 

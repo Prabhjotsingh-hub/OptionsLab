@@ -105,6 +105,7 @@ __all__ = [
     "SourceManifest",
     "TradingSessionCalendarRecord",
     "VersionedTransactionFeeRecord",
+    "WindowedCoverageAssessment",
 ]
 
 _ZERO = Decimal("0")
@@ -1594,6 +1595,8 @@ class DatasetQualityMetrics(BaseModel):
     zero_settle_option_rows: int = 0
     eod_settlement_quote_count: int = 0
     observed_l1_quote_count: int = 0
+    risk_free_rate_count: int = 0
+    corporate_action_count: int = 0
     corporate_action_consistent: bool
     contract_spec_consistent: bool
     fee_schedule_coverage_complete: bool
@@ -1614,6 +1617,8 @@ class DatasetQualityMetrics(BaseModel):
         "zero_settle_option_rows",
         "eod_settlement_quote_count",
         "observed_l1_quote_count",
+        "risk_free_rate_count",
+        "corporate_action_count",
         mode="before",
     )
     @classmethod
@@ -1640,6 +1645,92 @@ class DatasetQualityMetrics(BaseModel):
         return validate_strict_bool(value, str(info.field_name))
 
 
+class WindowedCoverageAssessment(BaseModel):
+    """Fail-closed completeness telemetry for a contiguous target walk-forward window."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    window_start_date: date
+    window_end_date: date
+    expected_sessions: int
+    observed_sessions: int
+    missing_session_dates: tuple[date, ...] = ()
+    session_completeness_ratio: Decimal
+    derivatives_rows_in_window: int
+    equity_index_rows_in_window: int
+    india_vix_rows_in_window: int
+    risk_free_rate_observations_in_window: int
+    observed_l1_quotes_in_window: int = 0
+    continuous_eod_window_complete: bool
+    ready_for_observed_l1_walk_forward: bool
+
+    @field_validator("window_start_date", "window_end_date", mode="before")
+    @classmethod
+    def _val_win_dates(cls, value: object, info: Any) -> date:
+        return validate_strict_date_field(value, str(info.field_name))
+
+    @field_validator(
+        "expected_sessions",
+        "observed_sessions",
+        "derivatives_rows_in_window",
+        "equity_index_rows_in_window",
+        "india_vix_rows_in_window",
+        "risk_free_rate_observations_in_window",
+        "observed_l1_quotes_in_window",
+        mode="before",
+    )
+    @classmethod
+    def _val_win_ints(cls, value: object, info: Any) -> int:
+        return validate_strict_int(value, str(info.field_name), minimum=0)
+
+    @field_validator("missing_session_dates", mode="before")
+    @classmethod
+    def _val_missing_dates(cls, value: object) -> tuple[date, ...]:
+        raw = validate_seq(value, "missing_session_dates", max_items=5_000)
+        return tuple(validate_strict_date_field(x, "missing_session_dates[]") for x in raw)
+
+    @field_validator("session_completeness_ratio", mode="before")
+    @classmethod
+    def _val_win_ratio(cls, value: object) -> Decimal:
+        d = coerce_nonneg_decimal_field(value, "session_completeness_ratio")
+        if d > _ONE:
+            raise FoundationValidationError("session_completeness_ratio cannot exceed 1.")
+        return d
+
+    @field_validator(
+        "continuous_eod_window_complete", "ready_for_observed_l1_walk_forward", mode="before"
+    )
+    @classmethod
+    def _val_win_bools(cls, value: object, info: Any) -> bool:
+        return validate_strict_bool(value, str(info.field_name))
+
+    @model_validator(mode="after")
+    def _val_window_gates(self) -> WindowedCoverageAssessment:
+        if self.window_end_date < self.window_start_date:
+            raise FoundationValidationError("window_end_date cannot precede window_start_date.")
+        if self.continuous_eod_window_complete and (
+            self.expected_sessions == 0
+            or self.observed_sessions != self.expected_sessions
+            or len(self.missing_session_dates) > 0
+            or self.session_completeness_ratio != _ONE
+            or self.derivatives_rows_in_window == 0
+            or self.equity_index_rows_in_window == 0
+            or self.india_vix_rows_in_window == 0
+        ):
+            raise FoundationValidationError(
+                "continuous_eod_window_complete=True requires 100% expected session alignment, "
+                "zero missing_session_dates, and non-empty F&O, equity/index, and VIX coverage."
+            )
+        if self.ready_for_observed_l1_walk_forward and (
+            not self.continuous_eod_window_complete or self.observed_l1_quotes_in_window == 0
+        ):
+            raise FoundationValidationError(
+                "ready_for_observed_l1_walk_forward=True requires continuous_eod_window_complete "
+                "and observed L1 quotes."
+            )
+        return self
+
+
 class Phase13DatasetQualityReport(BaseModel):
     """Comprehensive Stage 5 dataset-level quality assessment report."""
 
@@ -1656,6 +1747,7 @@ class Phase13DatasetQualityReport(BaseModel):
     acceptance_thresholds: Mapping[str, str]
     section_statuses: Mapping[str, CompletenessStatus]
     metrics: DatasetQualityMetrics
+    continuous_window: WindowedCoverageAssessment | None = None
     gaps_and_blockers: tuple[str, ...] = ()
     report_checksum_sha256: str = ""
 
